@@ -1,0 +1,34 @@
+# 参考资料（不纳入版本控制）
+Library/
+
+# KAgent
+.kagent/
+
+# SDD 台账 / brainstorm 视觉会话产物
+.superpowers/
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# 临时文件
+*.tmp
+*.temp
+*.log
+*.bak
+~$*
+
+# 所有 logs 目录（DPS、HIT、XFLOW 等项目的日志输出）
+**/logs/
+
+# 所有 output 目录（DPS、HIT、XFLOW 等项目的导出输出）
+**/output/
+**/Output/
+
+# Excel 临时文件
+~$*.xlsx
+~$*.xlsm
+
+# 会话凭据（含登录 cookies + XSRF-TOKEN，禁止入库）——所有 *tokens.json
+**/*tokens.json
