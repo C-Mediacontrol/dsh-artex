@@ -5,6 +5,7 @@ import { createMemoryStore } from '../src/store.js'
 import { buildEntity, buildNode, buildTask, newId } from '../src/model.js'
 import { assetCoverageIndex, coverageGraph, taskCoverage } from '../src/coverage.js'
 import { snapshotOf } from '../src/snapshot.js'
+import { registerTools } from '../src/tools.js'
 import { apply } from '../src/plugin.js'
 import { codeAuditProfile } from '../src/profiles/code-audit.js'
 import { docResearchProfile } from '../src/profiles/doc-research.js'
@@ -111,6 +112,38 @@ function setup() {
   const { ctx, routes } = createFakeContext(domain)
   apply(ctx, { digest: false })
   return { domain, routes }
+}
+
+/**
+ * Register the kernel tools against a fresh in-memory store so tool-level
+ * cases can execute the model-facing definition directly.
+ * @returns {{store: object, definitions: object[]}} store and captured tools.
+ */
+function setupTools() {
+  const store = createMemoryStore()
+  const definitions = []
+  registerTools({
+    ctx: { tools: { register(definition) { definitions.push(definition) } } },
+    settings: {},
+    storePromise: Promise.resolve(store),
+    profiles: { 'code-audit': codeAuditProfile, 'doc-research': docResearchProfile },
+    engine: { start: async () => false, running: () => false },
+  })
+  return { store, definitions }
+}
+
+/**
+ * Execute one registered model-facing tool and parse its JSON text output.
+ * @param {object[]} definitions - captured definitions.
+ * @param {string} name - tool name.
+ * @param {object} args - tool arguments.
+ * @param {string} [agentId] - calling agent id.
+ * @returns {Promise<object>} parsed tool output.
+ */
+async function callTool(definitions, name, args, agentId = 'worker-1') {
+  const definition = definitions.find((candidate) => candidate.name === name)
+  assert.ok(definition, `missing tool ${name}`)
+  return JSON.parse(await definition.execute(args, { agent: { id: agentId, session: {} } }))
 }
 
 function insertTask(domain, overrides = {}) {
@@ -427,6 +460,88 @@ test('taskCoverage / coverageGraph：无任务时返回空口径而不抛错', a
     unit: 'file',
   })
   assert.deepEqual(coverageGraph(store, null, codeAuditProfile), { nodes: [], edges: [], groups: [] })
+})
+
+// ── explore_coverage tool: must read taskCoverage scope semantics ────────────
+
+test('explore_coverage：total=scope 命中、covered=confirmed fact 锚定、uncovered 只列 scope 内', async () => {
+  const { store, definitions } = setupTools()
+  // Declared out of order so the reported uncovered list proves its own sort.
+  const task = makeTask({ scope: [
+    { kind: 'file', key: 'c.js' },
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'b.js' },
+  ] })
+  await store.putTask(task)
+  const a = await seedEntity(store, task.id, 'file', 'a.js')
+  await seedEntity(store, task.id, 'file', 'b.js')
+  await seedEntity(store, task.id, 'file', 'c.js')
+  // Discovered but never declared: outside the scope, so it must not appear.
+  const outside = await seedEntity(store, task.id, 'file', 'z-outside.js')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+  await seedAnchor(store, task.id, fact.id, outside.id)
+
+  const out = await callTool(definitions, 'explore_coverage', { taskId: task.id })
+  assert.equal(out.unit, 'file')
+  assert.equal(out.total, 3)
+  assert.equal(out.covered, 1)
+  assert.equal(out.ratio, 0.333)
+  assert.deepEqual(out.uncovered, ['b.js', 'c.js'])
+  assert.equal(out.uncoveredTruncated, false)
+
+  // The tool is a read of taskCoverage, not a parallel implementation.
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(out.total, cov.denominator)
+  assert.equal(out.covered, cov.tested)
+  assert.equal(out.ratio, cov.pct)
+
+  const truncated = await callTool(definitions, 'explore_coverage', { taskId: task.id, limit: 1 })
+  assert.equal(truncated.total, 3)
+  assert.deepEqual(truncated.uncovered, ['b.js'])
+  assert.equal(truncated.uncoveredTruncated, true)
+})
+
+test('explore_coverage：无 scope 时 total=0、ratio=null，不回退全量', async () => {
+  const { store, definitions } = setupTools()
+  const task = makeTask({ scope: [] })
+  await store.putTask(task)
+  const a = await seedEntity(store, task.id, 'file', 'a.js')
+  await seedEntity(store, task.id, 'file', 'b.js')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+
+  const out = await callTool(definitions, 'explore_coverage', { taskId: task.id })
+  assert.equal(out.total, 0)
+  assert.equal(out.covered, 0)
+  assert.equal(out.ratio, null)
+  assert.deepEqual(out.uncovered, [])
+  assert.equal(out.uncoveredTruncated, false)
+})
+
+test('explore_coverage：跨 kind 只统计 scope 内实体；无任务时 coverage=null', async () => {
+  const { store, definitions } = setupTools()
+
+  const missing = await callTool(definitions, 'explore_coverage', { taskId: 'task_missing' })
+  assert.equal(missing.task, null)
+  assert.equal(missing.coverage, null)
+
+  const task = makeTask({ scope: [{ kind: 'dir', key: 'src' }] })
+  await store.putTask(task)
+  const src = await seedEntity(store, task.id, 'dir', 'src')
+  await seedEntity(store, task.id, 'file', 'src/a.js')
+  await seedEntity(store, task.id, 'dependency', 'left-pad')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, src.id)
+
+  const out = await callTool(definitions, 'explore_coverage', { taskId: task.id })
+  assert.equal(out.total, 1)
+  assert.equal(out.covered, 1)
+  assert.equal(out.ratio, 1)
+  assert.deepEqual(out.uncovered, [])
+  // The out-of-scope file and dependency are absent from every field.
+  assert.ok(!JSON.stringify(out).includes('src/a.js'))
+  assert.ok(!JSON.stringify(out).includes('left-pad'))
 })
 
 // ── coverageGraph: grouping, containment edges, folds ───────────────────────

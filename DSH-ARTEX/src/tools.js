@@ -1,5 +1,6 @@
 /** Model-facing kernel tools: five-node exploration graph, domain-neutral. */
 import { buildEntity, buildNode, clampInt, isObservationFact, newId, nowIso } from './model.js'
+import { assetCoverageIndex, taskCoverage } from './coverage.js'
 import { getFinding, putFinding } from './findings.js'
 import { isRetestVerdict, recordVerdict, retestForSession, retestView } from './retests.js'
 import { addGoalNode, createTask } from './taskops.js'
@@ -313,43 +314,40 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
 
     {
       name: 'explore_coverage',
-      description: 'Report coverage for the task coverage unit: covered entities versus total discovered entities.',
+      description:
+        'Report scope-backed coverage for the task: total = entities matched by the task scope, covered = those '
+        + 'anchored by a confirmed fact, ratio = covered / total (null when the scope matches nothing). Uncovered '
+        + 'lists in-scope entity keys; entities outside the scope never appear in either number.',
       parameters: objectSchema({
         taskId: str('Task id; omit to use the task bound to the calling session.'),
-        limit: num('Maximum uncovered keys to return; default 50.'),
+        limit: num('Maximum in-scope uncovered keys to return; default 50, maximum 200.'),
       }),
       output: textOutput(),
       async execute(args, exec) {
         const { store, task } = await resolve(exec, args.taskId)
-        if (!task) return dump({ task: null, coverage: null })
-        const profile = profiles[task.profile]
-        const unit = profile?.coverageUnit ?? 'file'
-        const entities = store.listEntities(task.id).filter((entity) => entity.kind === unit)
-        const edges = store.listEdges(task.id)
-        const doneIntents = new Set(
-          store
-            .listNodes(task.id)
-            .filter((node) => node.kind === 'intent' && node.state === 'done')
-            .map((node) => node.id),
-        )
-        const nodeById = new Map(store.listNodes(task.id).map((node) => [node.id, node]))
-        const entityIdSet = new Set(entities.map((entity) => entity.id))
-        const covered = new Set()
-        for (const edge of edges) {
-          if (edge.relation !== 'anchors') continue
-          const source = nodeById.get(edge.from)
-          const counted = doneIntents.has(edge.from)
-            || (source?.ownerIntentId !== undefined && doneIntents.has(source.ownerIntentId))
-          if (!counted) continue
-          if (entityIdSet.has(edge.to)) covered.add(edge.to)
+        if (!task) {
+          return dump({
+            task: null,
+            coverage: null,
+            note: 'No exploration task here; scope coverage needs a task bound to the session or a taskId.',
+          })
         }
-        const uncovered = entities.filter((entity) => !covered.has(entity.id)).map((entity) => entity.key)
+        const profile = profiles[task.profile]
+        // Read the exact projection the panel and snapshot read, so the
+        // model-facing numbers can never drift from their scope semantics.
+        const coverage = taskCoverage(store, task, profile)
+        const { inScope, tested } = assetCoverageIndex(store, task)
+        const uncovered = store
+          .listEntities(task.id)
+          .filter((entity) => inScope.has(entity.id) && !tested.has(entity.id))
+          .map((entity) => String(entity.key))
+          .sort((left, right) => (left === right ? 0 : left < right ? -1 : 1))
         const limit = clampInt(args.limit, 50, 1, 200)
         return dump({
-          unit,
-          total: entities.length,
-          covered: covered.size,
-          ratio: entities.length === 0 ? 0 : Number((covered.size / entities.length).toFixed(3)),
+          unit: coverage.unit,
+          total: coverage.denominator,
+          covered: coverage.tested,
+          ratio: coverage.pct,
           uncovered: uncovered.slice(0, limit),
           uncoveredTruncated: uncovered.length > limit,
         })
