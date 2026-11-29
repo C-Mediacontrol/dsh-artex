@@ -7866,10 +7866,10 @@ window.__ModuleLoader__.load({
             style: { ...fieldStyle, resize: 'vertical', fontFamily: 'inherit' },
           })),
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-          h('label', { style: labelStyle }, 'Profile',
+          h('label', { style: labelStyle }, '任务类型（Profile 模板）',
             h('select', {
               value: form.profile,
-              'aria-label': 'Profile',
+              'aria-label': '任务类型',
               onChange: (event) => update('profile', event.target.value),
               style: fieldStyle,
             }, (config?.profiles ?? [{ id: 'code-audit', title: '代码审计' }, { id: 'doc-research', title: '文档调研' }, { id: 'generic', title: '通用任务' }])
