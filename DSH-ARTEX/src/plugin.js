@@ -661,12 +661,15 @@ export function apply(ctx, config) {
 
     // ── sessions: ledger, transcript, steer and kill ──────────────────────
     // The ledger is a pure store projection (engine's live-run bit included),
-    // so it is a `resource` route. The transcript reads the host session log
-    // through `sessionQuery`; an absent/broken service degrades to an explicit
-    // `{events: [], unavailable: true}` instead of failing the tab. Every
-    // ref-addressed route is task-scoped: the ref must be a row of *that*
-    // task's ledger, so a caller holding taskId A cannot read or steer a child
-    // session that only appears in task B's ledger.
+    // so it is a `resource` route. It groups main/planner/worker/verifier/
+    // system; `verifier` rows are the retest child sessions (Task 4), which is
+    // what lets the transcript route resolve a retest's `sessionRef`. The
+    // transcript reads the host session log through `sessionQuery`; an
+    // absent/broken service degrades to an explicit `{events: [],
+    // unavailable: true}` instead of failing the tab. Every ref-addressed route
+    // is task-scoped: the ref must be a row of *that* task's ledger, so a
+    // caller holding taskId A cannot read or steer a child session that only
+    // appears in task B's ledger.
     scoped.effect(() => scoped.webServer.register({
       kind: 'exact',
       path: '/dsh-explore/api/sessions',
@@ -707,7 +710,8 @@ export function apply(ctx, config) {
           const store = await state.storePromise
           const found = sessionInTask(state, store, taskId, ref)
           // The task's own main session is a real host log and stays readable;
-          // engine audit buckets are not host sessions.
+          // a retest verifier child session is readable too (the retests tab
+          // jumps here); engine audit buckets are not host sessions.
           if (!READABLE_SESSION_ROLES.has(found.session.role)) {
             throw httpError(404, `unknown session ${ref} for task ${taskId}`)
           }
@@ -1395,7 +1399,10 @@ async function loadTranscript(sessionQuery, ref) {
 }
 
 /** Ledger roles that name a real host session the transcript route can read. */
-const READABLE_SESSION_ROLES = Object.freeze(new Set(['main', 'planner', 'worker']))
+// `verifier` is the retest child session (Task 4): it is a real host log like a
+// worker, so it is readable, but a retest is not an intent and is never
+// steerable (see STEERABLE_SESSION_ROLES).
+const READABLE_SESSION_ROLES = Object.freeze(new Set(['main', 'planner', 'worker', 'verifier']))
 
 /** Ledger roles the steer/kill routes may address; the main session is not. */
 const STEERABLE_SESSION_ROLES = Object.freeze(new Set(['planner', 'worker']))
@@ -1407,6 +1414,10 @@ const STEERABLE_SESSION_ROLES = Object.freeze(new Set(['planner', 'worker']))
  * addressable through the task that recorded it, never through another task's
  * id. A row without a recorded child id (`refKnown: false`) names no host
  * session and can never match.
+ *
+ * The row may be any ledger role, including the retest `verifier` child a
+ * finding's retest recorded; what a caller may *do* with it is decided by the
+ * role gates in the routes, not here.
  * @param {object} state - plugin state.
  * @param {object} store - kernel store.
  * @param {string} taskId - owning task id from the query/body.
@@ -1424,8 +1435,8 @@ function sessionInTask(state, store, taskId, ref) {
 /**
  * Resolve one steer/kill target and enforce the shared preconditions: the ref
  * belongs to the named task's ledger, it is a planner/worker row (the task
- * session itself is refused explicitly), and its child session is still
- * `running` or `paused` (spec §2.6).
+ * session itself and a retest verifier are refused explicitly), and its child
+ * session is still `running` or `paused` (spec §2.6).
  * @param {object} state - plugin state.
  * @param {object} store - kernel store.
  * @param {string} taskId - owning task id.
@@ -1436,6 +1447,9 @@ function steerableSession(state, store, taskId, ref) {
   const found = sessionInTask(state, store, taskId, ref)
   if (found.session.role === 'main') {
     throw httpError(400, 'the task session cannot be steered or interrupted through itself')
+  }
+  if (found.session.role === 'verifier') {
+    throw httpError(400, 'a retest verifier session cannot be steered or interrupted')
   }
   if (!STEERABLE_SESSION_ROLES.has(found.session.role)) {
     throw httpError(404, `unknown session ${ref} for task ${found.task.id}`)

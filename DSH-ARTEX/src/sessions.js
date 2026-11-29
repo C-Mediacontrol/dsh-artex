@@ -12,11 +12,19 @@
  * live `sessionQuery`/`subagents` handles and the engine's abort hook, so the
  * ledger and every control action stay unit-testable against the memory store.
  */
+import { listFindings } from './findings.js'
 import { nowIso } from './model.js'
 import { resolveTaskStatus } from './task-status.js'
 
-/** Ledger groups, in display order (spec §2.6). */
-export const SESSION_ROLES = Object.freeze(['main', 'planner', 'worker', 'system'])
+/**
+ * Ledger groups, in display order (spec §2.6 plus the Task 4 verifier row).
+ *
+ * `verifier` is the retest child session: a retest is not an intent (spec
+ * §2.4), so it owns its own group instead of pretending to be a worker. Its
+ * session still has to be in the ledger, because a ref is only addressable
+ * through the task's ledger (`sessionInTask` in `plugin.js`).
+ */
+export const SESSION_ROLES = Object.freeze(['main', 'planner', 'worker', 'verifier', 'system'])
 
 /** Kinds `normalizeEvents` folds host/legacy records into. */
 export const EVENT_KINDS = Object.freeze([
@@ -50,6 +58,13 @@ const CONTROL_ALLOWED = Object.freeze({
 const WORKER_SETTLED_STATES = Object.freeze(new Set([
   'done', 'blocked', 'exhausted', 'stopped', 'deleted',
 ]))
+
+/**
+ * Retest statuses that prove the verifier child session ended. The five-state
+ * retest vocabulary is `pending|running|completed|failed|stopped`; only the
+ * last three carry a `finishedAt`.
+ */
+const RETEST_SETTLED_STATUSES = Object.freeze(new Set(['completed', 'failed', 'stopped']))
 
 const TERMINAL_TASK_STATUSES = Object.freeze(new Set(['done', 'failed', 'timeout']))
 
@@ -447,6 +462,11 @@ function currentCycleEnd(payload, updatedAt, cutoffMs) {
 /**
  * Build one normalized ledger row: identity, status, span, duration and the
  * most recent activity for that session.
+ *
+ * `id` is derived from the role plus the row's owning node/ref, except for a
+ * verifier row: a retest is addressed by its own retest id, so its caller
+ * passes a stable `id` instead. `retestId`/`findingId` are null on every other
+ * role.
  * @param {object} input - row fields.
  * @returns {object} ledger row.
  */
@@ -454,6 +474,7 @@ function buildSessionRow(input) {
   const requestedRef = nonEmpty(input.ref)
   const refKnown = requestedRef !== null && requestedRef !== 'unknown'
   const ref = refKnown ? requestedRef : 'unknown'
+  const id = nonEmpty(input.id) ?? `${input.role}:${input.intentId ?? ref}`
   const startedAt = typeof input.startedAt === 'string' && input.startedAt !== '' ? input.startedAt : null
   const endedAt = typeof input.endedAt === 'string' && input.endedAt !== '' ? input.endedAt : null
   const startMs = toMillis(startedAt)
@@ -466,11 +487,14 @@ function buildSessionRow(input) {
     else if (live) durationMs = Math.max(0, now - startMs)
   }
   return {
-    id: `${input.role}:${input.intentId ?? ref}`,
+    id,
     role: input.role,
     ref,
     refKnown,
     intentId: input.intentId ?? null,
+    // Retest identity of a verifier row; null for every other role.
+    retestId: nonEmpty(input.retestId),
+    findingId: nonEmpty(input.findingId),
     label: typeof input.label === 'string' && input.label !== '' ? input.label : '',
     status: input.status,
     startedAt,
@@ -497,9 +521,66 @@ function emptyLedger(taskId) {
   return {
     taskId,
     sessions: [],
-    groups: { main: [], planner: [], worker: [], system: [] },
-    counts: { main: 0, planner: 0, worker: 0, system: 0, total: 0 },
+    groups: { main: [], planner: [], worker: [], verifier: [], system: [] },
+    counts: { main: 0, planner: 0, worker: 0, verifier: 0, system: 0, total: 0 },
   }
+}
+
+/**
+ * Ledger rows for one task's retest verifier sessions.
+ *
+ * A retest row has no `taskId` of its own (spec §2.4); the finding's business
+ * row is the join path, so the loop walks the task's findings and their retest
+ * history. Only a retest that recorded a `sessionRef` names a host child
+ * session: a `pending` row that was never dispatched is queue state, exactly
+ * like an `open` intent, and would be an unaddressable `unknown` row here.
+ *
+ * The row's status is the retest's own five-state value (`pending|running|
+ * completed|failed|stopped`), never an intent state, and the span/duration come
+ * from the retest timestamps: `createdAt` → `startedAt` (dispatch) →
+ * `finishedAt` (terminal settle). This keeps a verifier transcript reachable
+ * through the same ledger the sessions tab renders.
+ * @param {object} store - kernel store.
+ * @param {string} taskId - owning task id.
+ * @param {number} now - clock in epoch milliseconds.
+ * @returns {object[]} verifier rows.
+ */
+function verifierSessionRows(store, taskId, now) {
+  const rows = []
+  for (const finding of listFindings(store, taskId)) {
+    for (const retest of store.listRetestRows(finding.id)) {
+      const ref = nonEmpty(retest.sessionRef)
+      if (ref === null) continue
+      const status = nonEmpty(retest.status) ?? 'unknown'
+      const startedAt = nonEmpty(retest.startedAt) ?? nonEmpty(retest.createdAt)
+      const finishedAt = nonEmpty(retest.finishedAt)
+      const summary = nonEmpty(retest.summary)
+      const error = nonEmpty(retest.error)
+      const findingName = clipText(finding.name, 60)
+      rows.push(buildSessionRow({
+        // A retest is addressed by its own id, not by the child session id.
+        id: `verifier:${retest.id}`,
+        role: 'verifier',
+        ref,
+        retestId: retest.id,
+        findingId: finding.id,
+        label: findingName === null ? '复测 Verifier' : `复测 ${findingName}`,
+        status,
+        // A settled retest ends at its `finishedAt`; an active one keeps its
+        // span open so a running verifier gets a live duration.
+        startedAt,
+        endedAt: RETEST_SETTLED_STATUSES.has(status) ? finishedAt : null,
+        lastActivityAt: finishedAt ?? startedAt,
+        lastActivity: summary !== null ? clipText(summary, 80) : clipText(error, 80),
+        // The activity table records planner/worker/system rows, not retest
+        // rows; reporting a count here would be a fabricated measurement.
+        activityCount: 0,
+        error,
+        now,
+      }))
+    }
+  }
+  return rows
 }
 
 /**
@@ -594,12 +675,15 @@ function plannerStatus(bucket, taskStatus) {
 /**
  * Aggregate the session ledger of one task.
  *
- * Groups (spec §2.6):
+ * Groups (spec §2.6, plus the Task 4 verifier row):
  * - `main`: the task session (`task.sessionId`) with the derived task status;
  * - `planner`: one row per planner child id recorded on an activity, with
  *   `start`/`end` phases for its span (legacy rows collapse to `unknown`);
  * - `worker`: one row per dispatched intent via `payload.workerSessionRef`,
  *   plus orphan worker activities whose intent was hard-deleted;
+ * - `verifier`: one row per retest that recorded a `sessionRef`, carrying its
+ *   `retestId`/`findingId` and the retest's own five-state status (a retest is
+ *   not an intent, spec §2.4);
  * - `system`: engine audit activities (`kind: 'system'`).
  *
  * Old data without a ref is labeled `unknown` and `refKnown: false`; routes
@@ -754,17 +838,33 @@ export function listSessions(store, taskOrId, options = {}) {
     }))
   }
 
-  const groups = { main: [main], planner: planners, worker: workers, system }
+  // Retest verifier child sessions are recorded on the retest row, so they can
+  // only be discovered through the task's findings: a ref must still resolve
+  // inside this task's ledger for the transcript route to accept it.
+  const verifiers = verifierSessionRows(store, taskId, now)
+
+  const groups = { main: [main], planner: planners, worker: workers, verifier: verifiers, system }
   return {
     taskId,
-    sessions: [...groups.main, ...groups.planner, ...groups.worker, ...groups.system],
+    sessions: [
+      ...groups.main,
+      ...groups.planner,
+      ...groups.worker,
+      ...groups.verifier,
+      ...groups.system,
+    ],
     groups,
     counts: {
       main: groups.main.length,
       planner: groups.planner.length,
       worker: groups.worker.length,
+      verifier: groups.verifier.length,
       system: groups.system.length,
-      total: groups.main.length + groups.planner.length + groups.worker.length + groups.system.length,
+      total: groups.main.length
+        + groups.planner.length
+        + groups.worker.length
+        + groups.verifier.length
+        + groups.system.length,
     },
   }
 }

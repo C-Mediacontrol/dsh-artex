@@ -156,6 +156,51 @@ function insertEdge(domain, overrides) {
   return edge
 }
 
+function insertFinding(domain, taskId, overrides = {}) {
+  const row = {
+    id: `finding_${Math.random().toString(36).slice(2)}`,
+    taskId,
+    nodeId: null,
+    name: 'auth bypass',
+    vulnclass: null,
+    severity: 'high',
+    summary: '',
+    evidence: '',
+    report: '',
+    assetIds: [],
+    worker: null,
+    reportStale: false,
+    status: 'confirmed',
+    statusChangedBy: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  }
+  domain.table('findings').put(row.id, row)
+  return row
+}
+
+function insertRetest(domain, findingId, overrides = {}) {
+  const row = {
+    id: `retest_${Math.random().toString(36).slice(2)}`,
+    findingId,
+    sessionRef: null,
+    status: 'pending',
+    verdict: '',
+    notes: '',
+    snapshot: null,
+    summary: '',
+    evidence: '',
+    error: '',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    startedAt: null,
+    finishedAt: null,
+    ...overrides,
+  }
+  domain.table('retests').put(row.id, row)
+  return row
+}
+
 async function post(routes, path, body, headerOverrides = {}) {
   const route = routes.find((item) => item.path === path.split('?')[0])
   assert.ok(route?.handler, `missing handler route ${path}`)
@@ -752,6 +797,130 @@ test('listSessions 的 main 行按暂停位与终态派生状态', async () => {
   assert.deepEqual(listSessions(store, 'task_missing').sessions, [])
 })
 
+test('listSessions 把 retest verifier 会话作为独立组并入台账', async () => {
+  const store = createMemoryStore()
+  const task = {
+    ...buildTask({
+      sessionId: 's-verify',
+      profile: 'code-audit',
+      target: 't',
+      budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    }),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    startedAt: '2026-01-01T00:00:00.000Z',
+  }
+  const otherTask = {
+    ...buildTask({
+      sessionId: 's-other',
+      profile: 'code-audit',
+      target: 't',
+      budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    }),
+  }
+  await store.putTask(task)
+  await store.putTask(otherTask)
+  const finding = {
+    id: 'finding_auth', taskId: task.id, nodeId: 'finding_auth', name: 'auth bypass',
+    vulnclass: null, severity: 'high', summary: '', evidence: '', report: '', assetIds: [],
+    worker: null, reportStale: false, status: 'confirmed', statusChangedBy: null,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+  }
+  await store.putFindingRow(finding)
+  // A finding of another task: its verifier must never enter this ledger.
+  await store.putFindingRow({
+    ...finding, id: 'finding_other', taskId: otherTask.id, name: 'other finding',
+  })
+
+  const retest = (overrides) => ({
+    id: 'retest_x',
+    findingId: finding.id,
+    sessionRef: null,
+    status: 'pending',
+    verdict: '',
+    notes: '',
+    snapshot: null,
+    summary: '',
+    evidence: '',
+    error: '',
+    createdAt: '2026-01-01T00:00:05.000Z',
+    startedAt: null,
+    finishedAt: null,
+    ...overrides,
+  })
+
+  await store.putRetestRow(retest({
+    id: 'retest-running', sessionRef: 'verifier-run', status: 'running',
+    startedAt: '2026-01-01T00:00:10.000Z', summary: '按证据复核鉴权分支',
+  }))
+  await store.putRetestRow(retest({
+    id: 'retest-done', sessionRef: 'verifier-done', status: 'completed', verdict: 'fixed',
+    startedAt: '2026-01-01T00:00:10.000Z', finishedAt: '2026-01-01T00:00:40.000Z',
+  }))
+  await store.putRetestRow(retest({
+    id: 'retest-failed', sessionRef: 'verifier-failed', status: 'failed',
+    startedAt: '2026-01-01T00:00:10.000Z', finishedAt: '2026-01-01T00:00:20.000Z',
+    error: 'verifier crashed',
+  }))
+  await store.putRetestRow(retest({
+    id: 'retest-stopped', sessionRef: 'verifier-stopped', status: 'stopped',
+    startedAt: '2026-01-01T00:00:10.000Z', finishedAt: '2026-01-01T00:00:15.000Z',
+    error: 'interrupted by restart',
+  }))
+  // Never dispatched: no host session, so no ledger row (like an open intent).
+  await store.putRetestRow(retest({ id: 'retest-pending' }))
+  await store.putRetestRow(retest({
+    id: 'retest-other', findingId: 'finding_other', sessionRef: 'verifier-other', status: 'running',
+  }))
+
+  const ledger = listSessions(store, task, { now: Date.parse('2026-01-01T00:02:00.000Z') })
+  const verifiers = new Map(ledger.groups.verifier.map((row) => [row.ref, row]))
+  assert.equal(verifiers.size, 4)
+  assert.equal(verifiers.has('verifier-other'), false)
+  assert.equal(verifiers.has('verifier-pending'), false)
+
+  const running = verifiers.get('verifier-run')
+  assert.equal(running.role, 'verifier')
+  assert.equal(running.refKnown, true)
+  assert.equal(running.retestId, 'retest-running')
+  assert.equal(running.findingId, finding.id)
+  assert.equal(running.intentId, null)
+  assert.equal(running.status, 'running')
+  assert.match(running.label, /auth bypass/)
+  assert.equal(running.startedAt, '2026-01-01T00:00:10.000Z')
+  assert.equal(running.endedAt, null)
+  // A live verifier is still running: its duration follows the injected clock.
+  assert.equal(running.durationMs, 110_000)
+  assert.equal(running.lastActivityAt, '2026-01-01T00:00:10.000Z')
+  assert.equal(running.lastActivity, '按证据复核鉴权分支')
+  assert.equal(running.activityCount, 0)
+  assert.equal(running.error, null)
+
+  const done = verifiers.get('verifier-done')
+  assert.equal(done.status, 'completed')
+  assert.equal(done.retestId, 'retest-done')
+  assert.equal(done.endedAt, '2026-01-01T00:00:40.000Z')
+  assert.equal(done.durationMs, 30_000)
+  assert.equal(done.lastActivityAt, '2026-01-01T00:00:40.000Z')
+  assert.equal(done.error, null)
+
+  assert.equal(verifiers.get('verifier-failed').status, 'failed')
+  assert.match(verifiers.get('verifier-failed').error, /crashed/)
+  assert.equal(verifiers.get('verifier-failed').durationMs, 10_000)
+  assert.equal(verifiers.get('verifier-stopped').status, 'stopped')
+  assert.equal(verifiers.get('verifier-stopped').endedAt, '2026-01-01T00:00:15.000Z')
+
+  // The rows live in the ledger projection (`sessions`), which is what
+  // `sessionInTask` scans to resolve a transcript ref.
+  assert.ok(ledger.sessions.some((row) => row.role === 'verifier' && row.ref === 'verifier-done'))
+  assert.equal(ledger.counts.verifier, 4)
+  assert.equal(ledger.counts.total, ledger.sessions.length)
+
+  // A task with no retest keeps the same five groups, verifier empty.
+  const empty = listSessions(store, 'task_missing')
+  assert.deepEqual(empty.groups.verifier, [])
+  assert.equal(empty.counts.verifier, 0)
+})
+
 // ── GET /sessions ───────────────────────────────────────────────────────
 
 test('GET /sessions：200 台账，缺 taskId 400，未知任务 404', async () => {
@@ -1043,6 +1212,148 @@ test('sessions 路由按 taskId 隔离 ref：跨任务注入 404，main 仍拒�
     (await post(routes, MESSAGE, { taskId: taskA.id, ref: taskA.sessionId, message: 'x' })).status,
     400,
   )
+})
+
+test('GET /sessions/events：带 taskId 可读 retest verifier ref，空日志仍 available', async () => {
+  const calls = []
+  const sessionQuery = {
+    async listEvents(ref) {
+      calls.push(ref)
+      if (ref === 'verifier-1') {
+        return [
+          {
+            type: 'user/message',
+            seq: 1,
+            time: 1700000000000,
+            data: { message: { content: '复核 finding finding_auth' } },
+          },
+          {
+            type: 'assistant/message',
+            seq: 2,
+            time: 1700000001000,
+            data: { message: { content: [{ type: 'text', text: '已复现' }] } },
+          },
+        ]
+      }
+      return []
+    },
+    async readSession() {
+      return { events: [] }
+    },
+  }
+  const { domain, routes } = await setup({ sessionQuery })
+  const task = insertTask(domain)
+  insertFinding(domain, task.id, { id: 'finding_auth' })
+  insertRetest(domain, 'finding_auth', {
+    id: 'retest_1',
+    sessionRef: 'verifier-1',
+    status: 'running',
+    startedAt: '2026-01-01T00:00:10.000Z',
+  })
+  insertRetest(domain, 'finding_auth', {
+    id: 'retest_empty',
+    sessionRef: 'verifier-empty',
+    status: 'completed',
+    verdict: 'inconclusive',
+    startedAt: '2026-01-01T00:00:10.000Z',
+    finishedAt: '2026-01-01T00:00:20.000Z',
+  })
+
+  const page = await getJson(routes, `${EVENTS}?taskId=${task.id}&ref=verifier-1`)
+  assert.equal(page.status, 200)
+  assert.equal(page.payload.unavailable, false)
+  assert.deepEqual(calls, ['verifier-1'])
+  assert.equal(page.payload.total, 2)
+  // Newest first, exactly like a worker transcript.
+  assert.deepEqual(page.payload.events.map((row) => row.kind), ['text', 'user'])
+  assert.equal(page.payload.events[0].detail, '已复现')
+  assert.equal(page.payload.events[0].summary, '已复现')
+  assert.equal(page.payload.events[1].summary, '复核 finding finding_auth')
+
+  // A verifier whose log read succeeded with no events is an empty transcript:
+  // available, never a missing session.
+  const empty = await getJson(routes, `${EVENTS}?taskId=${task.id}&ref=verifier-empty`)
+  assert.equal(empty.status, 200)
+  assert.deepEqual(empty.payload.events, [])
+  assert.equal(empty.payload.total, 0)
+  assert.equal(empty.payload.hasMore, false)
+  assert.equal(empty.payload.unavailable, false)
+
+  // Without a sessionQuery service the read degrades like any other ref: the
+  // ref still resolves in the task ledger, so the answer is a 200 with the
+  // explicit unavailable flag, not a 404.
+  const bare = await setup()
+  const bareTask = insertTask(bare.domain)
+  insertFinding(bare.domain, bareTask.id, { id: 'finding_bare' })
+  insertRetest(bare.domain, 'finding_bare', {
+    id: 'retest_bare',
+    sessionRef: 'verifier-bare',
+    status: 'running',
+    startedAt: '2026-01-01T00:00:10.000Z',
+  })
+  const degraded = await getJson(bare.routes, `${EVENTS}?taskId=${bareTask.id}&ref=verifier-bare`)
+  assert.equal(degraded.status, 200)
+  assert.deepEqual(degraded.payload, { events: [], unavailable: true })
+})
+
+test('verifier ref 可读但不可 steer，跨任务仍 404', async () => {
+  const agent = makeAgent('s1')
+  const sends = []
+  const subagents = {
+    async sendMessage(...args) {
+      sends.push(args)
+      return 'msg_1'
+    },
+    interrupt(...args) {
+      sends.push(['interrupt', ...args])
+    },
+  }
+  const { domain, routes } = await setup({
+    agents: { get: () => agent },
+    subagents,
+    sessionQuery: {
+      async listEvents() {
+        return []
+      },
+    },
+  })
+  const taskA = insertTask(domain)
+  const taskB = insertTask(domain)
+  insertFinding(domain, taskA.id, { id: 'finding_a' })
+  insertRetest(domain, 'finding_a', {
+    id: 'retest_a',
+    sessionRef: 'verifier-a',
+    status: 'running',
+    startedAt: '2026-01-01T00:00:10.000Z',
+  })
+
+  // Readable through the task that owns the finding.
+  assert.equal((await getJson(routes, `${EVENTS}?taskId=${taskA.id}&ref=verifier-a`)).status, 200)
+
+  // A retest is not an intent: steer and interrupt refuse the verifier child
+  // (400), and no host message/interrupt is ever attempted.
+  const steer = await post(routes, MESSAGE, {
+    taskId: taskA.id,
+    ref: 'verifier-a',
+    message: '把结论改一下',
+  })
+  assert.equal(steer.status, 400)
+  assert.match(steer.payload.error, /verifier/)
+  const kill = await post(routes, INTERRUPT, { taskId: taskA.id, ref: 'verifier-a' })
+  assert.equal(kill.status, 400)
+  assert.match(kill.payload.error, /verifier/)
+  assert.deepEqual(sends, [])
+
+  // Cross-task isolation: the ref is only addressable through the task whose
+  // finding recorded it, so taskB answers 404 on all three routes.
+  assert.equal((await getJson(routes, `${EVENTS}?taskId=${taskB.id}&ref=verifier-a`)).status, 404)
+  assert.equal(
+    (await post(routes, MESSAGE, { taskId: taskB.id, ref: 'verifier-a', message: 'x' })).status,
+    404,
+  )
+  assert.equal((await post(routes, INTERRUPT, { taskId: taskB.id, ref: 'verifier-a' })).status, 404)
+  // taskId stays mandatory even for a verifier ref.
+  assert.equal((await getJson(routes, `${EVENTS}?ref=verifier-a`)).status, 400)
 })
 
 // ── POST /sessions/message ──────────────────────────────────────────────
