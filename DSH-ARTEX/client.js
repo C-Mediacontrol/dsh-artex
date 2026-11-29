@@ -49,7 +49,10 @@ window.__ModuleLoader__.load({
         done: ['已完成', 'green'], blocked: ['执行出错', 'red'], exhausted: ['预算耗尽', 'violet'],
         stopped: ['已停止', 'slate'], deleted: ['已删除', 'slate'],
       },
-      goal: { open: ['进行中', 'blue'], met: ['已达成', 'green'], abandoned: ['已放弃', 'slate'] },
+      goal: {
+        open: ['进行中', 'blue'], met: ['已达成', 'green'],
+        asserted: ['未证实', 'amber'], abandoned: ['已放弃', 'slate'],
+      },
       severity: { critical: ['严重', 'rose'], high: ['高危', 'red'], medium: ['中危', 'amber'], low: ['低危', 'blue'] },
       finding: {
         pending: ['待处理', 'amber'], in_progress: ['处理中', 'blue'], confirmed: ['已确认', 'red'],
@@ -1106,7 +1109,7 @@ window.__ModuleLoader__.load({
 
       const task = snap.task
       const goals = Array.isArray(snap.goals) ? snap.goals : []
-      const metGoals = goals.filter((goal) => goal.state === 'met').length
+      const metGoals = goals.filter((goal) => goal.state === 'met' || goal.state === 'proven').length
       const pendingApprovals = pendingApprovalsOf(snap)
       const activeTabMeta = TABS.find((tab) => tab.id === activeTab) ?? TABS[0]
       return h('div', { style: { height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', color: ink, fontSize: '12px', boxSizing: 'border-box' } },

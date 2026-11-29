@@ -36,7 +36,12 @@ export const STATUS = Object.freeze({
     done: ['已完成', 'green'], blocked: ['执行出错', 'red'], exhausted: ['预算耗尽', 'violet'],
     stopped: ['已停止', 'slate'], deleted: ['已删除', 'slate'],
   },
-  goal: { open: ['进行中', 'blue'], met: ['已达成', 'green'], abandoned: ['已放弃', 'slate'] },
+  // `met` is the snapshot's label for a graph goal that is `proven`;
+  // `asserted` is a real, distinct state (proved with no evidence).
+  goal: {
+    open: ['进行中', 'blue'], met: ['已达成', 'green'],
+    asserted: ['未证实', 'amber'], abandoned: ['已放弃', 'slate'],
+  },
   severity: { critical: ['严重', 'rose'], high: ['高危', 'red'], medium: ['中危', 'amber'], low: ['低危', 'blue'] },
   finding: {
     pending: ['待处理', 'amber'], in_progress: ['处理中', 'blue'], confirmed: ['已确认', 'red'],

@@ -1,15 +1,28 @@
 /** Compact task snapshot shared by the panel route and future report output. */
 import { isObservationFact } from './model.js'
+import { resolveTaskStatus } from './task-status.js'
+
+/**
+ * Graph goal states projected onto the shared status vocabulary. The graph
+ * records proof as `proven`; the panel calls that `met`. `asserted` is a real
+ * state and passes through unchanged.
+ */
+const GOAL_STATE = Object.freeze({ proven: 'met' })
 
 /**
  * Project one task's graph into the bounded shape the panel renders.
  * @param {object} store - kernel store.
  * @param {object|null} task - task record, or null when the session has none.
  * @param {object|null} profile - active profile.
+ * @param {object} [options] - optional derived-status inputs.
+ * @param {boolean} [options.running] - whether the engine holds a live run for
+ *   this task. Omitted callers fall back to the paused/queued/created
+ *   derivation, so report writers and tests need no engine handle.
  * @returns {object} snapshot.
  */
-export function snapshotOf(store, task, profile) {
+export function snapshotOf(store, task, profile, options = {}) {
   if (!task) return { task: null }
+  const running = options?.running === true
   const nodes = store.listNodes(task.id)
   const pick = (kind) => nodes.filter((node) => node.kind === kind)
   const entities = store.listEntities(task.id)
@@ -35,6 +48,12 @@ export function snapshotOf(store, task, profile) {
     task: {
       id: task.id,
       state: task.state,
+      status: task.status,
+      paused: task.paused === true,
+      queued: task.queued === true,
+      // Derived label (terminal > paused > live run > queued > created) so the
+      // panel never has to know the priority rules.
+      displayStatus: resolveTaskStatus(task, running),
       target: task.target,
       profile: task.profile,
       rounds: task.rounds,
@@ -48,7 +67,7 @@ export function snapshotOf(store, task, profile) {
     todo: Array.isArray(task.todo) ? task.todo : [],
     goals: pick('goal').map((node) => ({
       id: node.id,
-      state: node.state,
+      state: GOAL_STATE[node.state] ?? node.state,
       text: node.payload?.text ?? node.id,
     })),
     counts: {

@@ -11,6 +11,14 @@ test('task/engine 状态与 tone', () => {
   assert.equal(statusTone('severity', 'critical'), 'rose')
 })
 
+test('goal 词表：met 保持已达成，asserted 为未证实', () => {
+  assert.equal(statusLabel('goal', 'met'), '已达成')
+  assert.equal(statusTone('goal', 'met'), 'green')
+  assert.equal(statusLabel('goal', 'asserted'), '未证实')
+  assert.equal(statusTone('goal', 'asserted'), 'amber')
+  assert.equal(statusLabel('goal', 'open'), '进行中')
+})
+
 test('复测、结论与播报板节点状态域', () => {
   // retest 行状态
   assert.equal(statusLabel('retest', 'pending'), '待执行')
