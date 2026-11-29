@@ -53,6 +53,10 @@ window.__ModuleLoader__.load({
       },
       goal: {
         open: ['进行中', 'blue'], met: ['已达成', 'green'],
+        // The snapshot projects a proven goal to `met`, but the graph keeps the
+        // node's raw `proven`, so both spellings must resolve to the same word
+        // instead of leaking a raw key into a card or a badge.
+        proven: ['已达成', 'green'],
         asserted: ['未证实', 'amber'], abandoned: ['已放弃', 'slate'],
       },
       // `info` is not in src/status.js (it only tones four levels); the client
@@ -113,6 +117,57 @@ window.__ModuleLoader__.load({
     /** Tone name for one domain value; unknown values fall back to neutral. */
     function statusTone(domain, value) {
       return CLIENT_STATUS[domain]?.[value]?.[1] ?? 'neutral'
+    }
+
+    /**
+     * Status text of one graph card.
+     *
+     * A graph node carries two different vocabularies: a goal's proof state
+     * (`proven` / `asserted`) and a finding's severity (`high` / …). Printing
+     * `node.state`/`node.severity` raw is what surfaced "proven" and "high" as
+     * untranslated keys in the cards, so each kind resolves through its domain.
+     * @param {object} node - snapshot graph node.
+     * @returns {string} Chinese label, or '' when the node carries no state.
+     */
+    function graphCardStatus(node) {
+      const kind = typeof node?.kind === 'string' ? node.kind : ''
+      if (kind === 'finding') {
+        const severity = node?.severity ?? node?.state ?? ''
+        return severity === '' ? '' : statusLabel('severity', severity)
+      }
+      const state = node?.state ?? ''
+      if (state === '') return ''
+      // goal / intent / fact / hint / digest share a client domain table; a kind
+      // without one echoes its own value instead of inventing a word for it.
+      return CLIENT_STATUS[kind]?.[state] ? statusLabel(kind, state) : String(state)
+    }
+
+    /**
+     * Kind candidates for an asset / scope editor.
+     *
+     * This file cannot read the active profile, so the only honest sources are
+     * kinds the task already carries: the snapshot's coverage lanes (the
+     * profile's declared kinds), the task's scope rows and the asset rows on
+     * screen. A hard-coded `file/module/dependency/doc/section` list would push
+     * one profile's vocabulary into every other profile's editor.
+     * @param {...Array<string>} lists - observed kind lists.
+     * @returns {string[]} distinct non-empty kinds, sorted.
+     */
+    function kindCandidates(...lists) {
+      const seen = new Set()
+      for (const list of lists) {
+        for (const value of Array.isArray(list) ? list : []) {
+          const kind = String(value ?? '').trim()
+          if (kind !== '') seen.add(kind)
+        }
+      }
+      return [...seen].sort((left, right) => left.localeCompare(right))
+    }
+
+    /** Entity kinds already visible in the snapshot (coverage lanes carry them). */
+    function snapshotKinds(snap) {
+      const lanes = snap?.coverage?.byKind
+      return Array.isArray(lanes) ? lanes.map((lane) => lane?.kind) : []
     }
 
     /**
@@ -178,12 +233,6 @@ window.__ModuleLoader__.load({
 
     function row(label, value) {
       return h('div', { style: styles.row }, h('span', { style: styles.label }, label), h('span', null, String(value)))
-    }
-
-    function severityColor(severity) {
-      if (severity === 'critical' || severity === 'high') return '#e5484d'
-      if (severity === 'medium') return '#f5a524'
-      return muted
     }
 
     /**
@@ -324,15 +373,23 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Count chip for the 拦截审批 tab. */
+    /**
+     * Count chip for the 拦截审批 tab.
+     *
+     * A pending approval is work waiting for a human, not a failure, so the chip
+     * carries the same amber tone as the `approval.pending` badge. A solid red
+     * count read as an error surfaced by the engine.
+     */
     function pendingBadgeStyle() {
+      const palette = TONES.amber
       return {
         minWidth: '16px',
         height: '16px',
         padding: '0 4px',
         borderRadius: '999px',
-        background: '#e5484d',
-        color: '#ffffff',
+        background: palette.bg,
+        border: `1px solid ${palette.border}`,
+        color: palette.text,
         fontSize: '10px',
         fontWeight: 700,
         lineHeight: '1',
@@ -363,7 +420,10 @@ window.__ModuleLoader__.load({
         children.push(
           h('div', { key: 'target', style: styles.target }, task.target),
           h('div', { key: 'meta', style: styles.card },
-            h('div', { style: styles.header }, h('span', { style: styles.title }, task.state), badge(task.profile)),
+            h('div', { style: styles.header },
+              h('span', { style: styles.title }, '任务'),
+              h(StatusBadge, { domain: 'task', value: task.displayStatus ?? task.state }),
+              badge(task.profile)),
             row('轮次', `${task.rounds} / ${task.budget.maxRounds}`),
             row('意图', `${snap.counts.intents} / ${task.budget.maxIntents}`),
             row('事实', snap.counts.facts),
@@ -384,7 +444,9 @@ window.__ModuleLoader__.load({
               ? h('div', { style: styles.empty }, '暂无目标')
               : h('ul', { style: styles.list }, snap.goals.map((goal) =>
                 h('li', { key: goal.id, style: styles.item },
-                  h('div', { style: styles.row }, h('span', null, goal.text), h('span', { style: styles.label }, goal.state))))),
+                  h('div', { style: styles.row },
+                    h('span', { style: { minWidth: 0, wordBreak: 'break-word' } }, goal.text),
+                    h(StatusBadge, { domain: 'goal', value: goal.state }))))),
           ),
           h('div', { key: 'todo', style: styles.card },
             h('div', { style: styles.sectionTitle }, '待办'),
@@ -400,8 +462,8 @@ window.__ModuleLoader__.load({
               : h('ul', { style: styles.list }, snap.findings.slice().reverse().map((finding) =>
                 h('li', { key: finding.id, style: styles.item },
                   h('div', { style: styles.row },
-                    h('span', null, finding.title),
-                    h('span', { style: { color: severityColor(finding.severity) } }, finding.severity))))),
+                    h('span', { style: { minWidth: 0, wordBreak: 'break-word' } }, finding.title),
+                    h(StatusBadge, { domain: 'severity', value: finding.severity ?? 'info' }))))),
           ),
           h('div', { key: 'footer', style: { color: muted } },
             '自动刷新 · ' + new Date(snap.generatedAt).toLocaleTimeString()),
@@ -886,7 +948,7 @@ window.__ModuleLoader__.load({
             })
             : null,
           h('span', { style: { marginLeft: 'auto', fontSize: '10px', color: muted, whiteSpace: 'nowrap' } },
-            node.severity ?? node.state ?? ''),
+            graphCardStatus(node)),
         ),
         h('div', {
           style: {
@@ -1024,6 +1086,7 @@ window.__ModuleLoader__.load({
       selectedNode
         ? (() => {
           const meta = CARD_META[selectedNode.kind] ?? CARD_META.fact
+          const statusText = graphCardStatus(selectedNode)
           return h('div', {
             style: {
               position: 'absolute', left: 12, bottom: 34, maxWidth: '420px', background: surface,
@@ -1032,7 +1095,7 @@ window.__ModuleLoader__.load({
           },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 } },
             h('span', { style: { width: '8px', height: '8px', borderRadius: '3px', background: meta.color } }),
-            `${meta.label} · ${selectedNode.state ?? ''}`),
+            meta.label + (statusText === '' ? '' : ' · ' + statusText)),
           h('div', { style: { marginTop: '4px', whiteSpace: 'pre-wrap' } }, selectedNode.label ?? selectedNode.id),
           selectedNode.members && selectedNode.members.length > 0
             ? h('div', { style: { marginTop: '4px', color: muted } },
@@ -1860,11 +1923,14 @@ window.__ModuleLoader__.load({
 
     /**
      * Register or remove one scope asset. Task 7's route spells the removal
-     * action `remove`; the Task 1 scope fallback spells it `delete`. While
-     * `/api/assets` is unmounted (404/405) or rejects the body (400), the
-     * fallback performs the identical registration, so the tab stays usable
-     * instead of reporting a false failure. Removal only unmaps scope; the
-     * entity itself is kept (spec §2.7).
+     * action `remove`; the Task 1 scope fallback spells it `delete`.
+     *
+     * Only an *absent* route (404/405) falls back to `/api/scope`, because that
+     * fallback performs the identical registration. A 400 is a real rejection of
+     * this body (unknown kind for the active profile, unusable key, missing
+     * field): replaying it against the older route would either fail again or
+     * register something the caller did not ask for, so the error is surfaced.
+     * Removal only unmaps scope; the entity itself is kept (spec §2.7).
      * @param {string} taskId - task id.
      * @param {'add'|'delete'} action - registration direction (UI vocabulary).
      * @param {string} kind - entity kind.
@@ -1876,7 +1942,7 @@ window.__ModuleLoader__.load({
       try {
         return await postJson(API + '/assets', { taskId, action: assetAction, kind, key })
       } catch (error) {
-        if (error && (error.status === 400 || error.status === 404 || error.status === 405)) {
+        if (error && (error.status === 404 || error.status === 405)) {
           return await postJson(API + '/scope', { taskId, action, kind, key })
         }
         throw error
@@ -1944,6 +2010,54 @@ window.__ModuleLoader__.load({
       return [...counts.entries()]
         .map(([kind, count]) => ({ kind, count }))
         .sort((left, right) => left.kind.localeCompare(right.kind))
+    }
+
+    /**
+     * Incident lineage of one snapshot-graph node.
+     *
+     * The snapshot graph is already digest-collapsed and bounded, so this is the
+     * same parent/child relation the 探索链路 tab draws — a read-only view, never
+     * a claim about filesystem or runtime causality.
+     * @param {object} graph - `snap.graph` (`{nodes, edges}`).
+     * @param {string} nodeId - node to inspect.
+     * @returns {{upstream: object[], downstream: object[]}} neighbours.
+     */
+    function nodeLineage(graph, nodeId) {
+      const id = String(nodeId ?? '')
+      const nodes = Array.isArray(graph?.nodes) ? graph.nodes : []
+      const edges = Array.isArray(graph?.edges) ? graph.edges : []
+      const byId = new Map(nodes.filter((node) => node && node.id).map((node) => [String(node.id), node]))
+      const upstream = []
+      const downstream = []
+      const seenUp = new Set()
+      const seenDown = new Set()
+      const entryOf = (otherId, relation) => {
+        const node = byId.get(String(otherId))
+        if (!node) return null
+        return {
+          id: String(node.id),
+          kind: String(node.kind ?? ''),
+          label: String(node.label ?? node.id),
+          relation: String(relation ?? ''),
+        }
+      }
+      for (const edge of edges) {
+        if (!edge || id === '') continue
+        if (edge.to === id) {
+          const entry = entryOf(edge.from, edge.relation)
+          if (entry && !seenUp.has(entry.id)) {
+            seenUp.add(entry.id)
+            upstream.push(entry)
+          }
+        } else if (edge.from === id) {
+          const entry = entryOf(edge.to, edge.relation)
+          if (entry && !seenDown.has(entry.id)) {
+            seenDown.add(entry.id)
+            downstream.push(entry)
+          }
+        }
+      }
+      return { upstream, downstream }
     }
 
     /** Three coverage states fixed by spec §4.2: covered / uncovered / out of scope. */
@@ -2365,7 +2479,9 @@ window.__ModuleLoader__.load({
       const [goalDelete, setGoalDelete] = React.useState(null)
       const [constraintKind, setConstraintKind] = React.useState('allow')
       const [constraintText, setConstraintText] = React.useState('')
-      const [scopeKind, setScopeKind] = React.useState('file')
+      // Empty by default: the kind is typed or picked from the task's own kinds,
+      // never pre-filled with another profile's vocabulary.
+      const [scopeKind, setScopeKind] = React.useState('')
       const [scopeKey, setScopeKey] = React.useState('')
       const [busy, setBusy] = React.useState('')
       const [notice, setNotice] = React.useState(null)
@@ -2400,18 +2516,16 @@ window.__ModuleLoader__.load({
       const constraints = Array.isArray(taskMeta?.constraints) ? taskMeta.constraints : []
       const scope = Array.isArray(taskMeta?.scope) ? taskMeta.scope : []
       const description = taskMeta?.description || task?.description || ''
-      const metGoals = goals.filter((goal) => goal.state === 'met').length
+      const metGoals = goals.filter((goal) => goal.state === 'met' || goal.state === 'proven').length
       const activities = recentActivityOf(snap)
       const perRound = perRoundEstimate(taskMeta, task)
       const elapsed = elapsedOf(taskMeta, task)
-      const scopeKindOptions = [...new Set([
-        ...scope.map((item) => String(item?.kind ?? '')).filter(Boolean),
-        'file',
-        'module',
-        'dependency',
-        'doc',
-        'section',
-      ])]
+      // Only kinds this task already knows: its scope rows plus the profile's
+      // coverage lanes (`snap.coverage.byKind`). See `kindCandidates`.
+      const scopeKindOptions = kindCandidates(
+        scope.map((item) => String(item?.kind ?? '')),
+        snapshotKinds(snap),
+      )
 
       const runAction = async (label, job, successText) => {
         setBusy(label)
@@ -2623,7 +2737,7 @@ window.__ModuleLoader__.load({
         h(TextInput, {
           value: scopeKind,
           list: 'dsh-explore-scope-kinds',
-          placeholder: 'kind',
+          placeholder: 'kind（该任务的实体类型）',
           onChange: setScopeKind,
           style: { width: '130px' },
         }),
@@ -2777,7 +2891,7 @@ window.__ModuleLoader__.load({
      * active (spec §4.3).
      */
     function FindingsTab(props) {
-      const { active, task } = props
+      const { active, task, snap, findingFocus } = props
       const taskId = task.id
       const [rows, setRows] = React.useState([])
       const [loaded, setLoaded] = React.useState(false)
@@ -2809,6 +2923,28 @@ window.__ModuleLoader__.load({
       const reload = useActivePoll(active, 3000, load, taskId + '|' + severity + '|' + status)
 
       React.useEffect(() => { setPage(1) }, [taskId, severity, status])
+
+      // A retest's 「漏洞详情」 asks this tab to open one exact finding. The
+      // request is applied once: the row arrives with the next list read, and
+      // the tab's own filters may hide it, so they are cleared first.
+      const appliedFindingFocus = React.useRef(0)
+      React.useEffect(() => {
+        const requested = findingFocus?.findingId
+        if (!requested) return
+        if (appliedFindingFocus.current === findingFocus.nonce) return
+        if (severity !== '' || status !== '') {
+          setSeverity('')
+          setStatus('')
+          return
+        }
+        const index = rows.findIndex((item) => item.id === requested)
+        if (index < 0) return
+        appliedFindingFocus.current = findingFocus.nonce
+        setSelected(rows[index])
+        // Land on the page that actually holds the row, so closing the Sheet
+        // leaves the requested finding visible in the list.
+        setPage(Math.floor(index / pageSize) + 1)
+      }, [findingFocus, rows, severity, status, pageSize])
 
       const total = rows.length
       const pageCount = Math.max(1, Math.ceil(total / pageSize))
@@ -2964,7 +3100,13 @@ window.__ModuleLoader__.load({
             onPageSize: (value) => { setPageSize(value); setPage(1) },
           }),
         }),
-      h(FindingSheet, { open: Boolean(selected), finding: selected, taskId, onClose: () => setSelected(null) }))
+      h(FindingSheet, {
+        open: Boolean(selected),
+        finding: selected,
+        taskId,
+        graph: snap?.graph ?? null,
+        onClose: () => setSelected(null),
+      }))
     }
 
     /**
@@ -2973,7 +3115,7 @@ window.__ModuleLoader__.load({
      * one failed route degrades only its own section.
      */
     function FindingSheet(props) {
-      const { open, finding, taskId, onClose } = props
+      const { open, finding, taskId, graph, onClose } = props
       const findingId = finding?.id ?? ''
       const [detail, setDetail] = React.useState(null)
       const [approvals, setApprovals] = React.useState([])
@@ -3081,6 +3223,41 @@ window.__ModuleLoader__.load({
             ? h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
               record.assetIds.map((id) => h(Chip, { key: String(id), mono: true }, String(id))))
             : h('div', { style: { color: muted } }, '无锚定资产')),
+          section('血缘', (() => {
+            const lineage = nodeLineage(graph, findingId)
+            if (lineage.upstream.length === 0 && lineage.downstream.length === 0) {
+              return h('div', { style: { color: muted } }, '快照中没有与该发现相连的上 / 下游节点')
+            }
+            const linkLine = (entry, bucket) => h('div', {
+              key: bucket + ':' + entry.id + ':' + entry.relation,
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '3px 0',
+                borderTop: '1px dashed ' + line,
+                minWidth: 0,
+              },
+            },
+            h(Chip, { tone: 'slate', title: entry.relation }, REL_LABELS[entry.relation] ?? entry.relation),
+            h('span', { style: { color: muted, fontSize: '10.5px', flexShrink: 0 } },
+              (CARD_META[entry.kind] ?? CARD_META.fact).label),
+            h('span', {
+              title: entry.id,
+              style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, entry.label))
+            return h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '8px' } },
+              h('div', null,
+                h('div', { style: { color: muted, fontSize: '10.5px' } }, '上游 · 由此而来（' + lineage.upstream.length + '）'),
+                lineage.upstream.length === 0
+                  ? h('div', { style: { color: muted } }, '无上游')
+                  : lineage.upstream.map((entry) => linkLine(entry, 'up'))),
+              h('div', null,
+                h('div', { style: { color: muted, fontSize: '10.5px' } }, '下游 · 由此产生（' + lineage.downstream.length + '）'),
+                lineage.downstream.length === 0
+                  ? h('div', { style: { color: muted } }, '无下游')
+                  : lineage.downstream.map((entry) => linkLine(entry, 'down'))))
+          })()),
           section('复核记录', retests.length === 0
             ? h('div', { style: { color: muted } }, '暂无复测记录')
             : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none' } }, retests.map((item) => h('li', {
@@ -3175,7 +3352,15 @@ window.__ModuleLoader__.load({
       const pageCount = Math.max(1, Math.ceil(total / pageSize))
       const currentPage = Math.min(page, pageCount)
       const pageRows = visible.slice((currentPage - 1) * pageSize, currentPage * pageSize)
-      const defaultKind = kindFilter === 'all' ? (kinds[0]?.kind ?? 'file') : kindFilter
+      // Kind choices come from what this task already carries (asset rows, the
+      // profile's coverage lanes, scope rows) — never a hard-coded list, and an
+      // empty list is a valid state: the editor then asks for a free-form kind.
+      const kindChoices = kindCandidates(
+        kinds.map((entry) => entry.kind),
+        snapshotKinds(snap),
+        scopeRows.map((entry) => entry.kind),
+      )
+      const defaultKind = kindFilter === 'all' ? (kindChoices[0] ?? '') : kindFilter
 
       const runAssetWrite = async (action, kind, key) => {
         setBusy(action)
@@ -3192,7 +3377,14 @@ window.__ModuleLoader__.load({
           reloadTaskMeta?.()
           return { ok: true, error: '' }
         } catch (exc) {
-          const message = '动作失败：' + (exc?.message || exc)
+          // A 400 is the route refusing this exact kind/key (unknown kind for the
+          // active profile, unusable path): it is reported, never replayed.
+          const reason = exc?.message || exc
+          const message = exc?.status === 400
+            ? (action === 'add'
+              ? '资产接口拒绝了该登记（400）：' + reason
+              : '资产接口拒绝了该移出（400）：' + reason)
+            : '动作失败：' + reason
           setNotice({ tone: 'error', text: message })
           return { ok: false, error: message }
         } finally {
@@ -3320,7 +3512,7 @@ window.__ModuleLoader__.load({
           empty: kindFilter === 'all' ? '暂无测试资产' : '该类型暂无资产',
           emptyHint: missingRoute
             ? '资产接口待接入；在总览的范围管理登记实体后会在此回显。'
-            : '用「新增范围」登记文件 / 模块 / 依赖，覆盖分母随之变化。',
+            : '用「新增范围」登记实体，覆盖分母随之变化。',
           rowKey: (item) => item.id,
           footer: h(Pager, {
             page: currentPage,
@@ -3370,7 +3562,7 @@ window.__ModuleLoader__.load({
       h(AssetAddSheet, {
         open: addOpen,
         defaultKind,
-        kinds: kinds.map((entry) => entry.kind),
+        kinds: kindChoices,
         busy: busy === 'add',
         error: addError,
         onClose: () => setAddOpen(false),
@@ -3404,12 +3596,15 @@ window.__ModuleLoader__.load({
     /** 新增范围 Sheet: free-form kind (with datalist) + key, POST /api/assets. */
     function AssetAddSheet(props) {
       const { open, defaultKind, kinds, busy, error, onClose, onSubmit } = props
-      const [kind, setKind] = React.useState(defaultKind || 'file')
+      // No default kind is invented: the task's own kinds are offered when it
+      // has any, otherwise the field stays empty and `kind` must be typed. A
+      // hard-coded `file` would register the wrong kind on every other profile.
+      const [kind, setKind] = React.useState(defaultKind || '')
       const [key, setKey] = React.useState('')
       const [localError, setLocalError] = React.useState('')
       React.useEffect(() => {
         if (!open) return
-        setKind(defaultKind || 'file')
+        setKind(defaultKind || '')
         setKey('')
         setLocalError('')
       }, [open, defaultKind])
@@ -3439,7 +3634,7 @@ window.__ModuleLoader__.load({
             value: kind,
             onChange: setKind,
             list: listId,
-            placeholder: 'file / module / dependency / doc / section',
+            placeholder: kinds.length > 0 ? '该任务已登记的类型，或自定义' : '该 profile 的实体类型',
           }),
           h('datalist', { id: listId }, kinds.map((value) => h('option', { key: value, value })))),
         h('div', null,
@@ -4021,7 +4216,15 @@ window.__ModuleLoader__.load({
         ? h(EmptyState, { title: '报告为空', hint: '报告由 profile.report 生成；任务尚无 finding 时可能为空。' })
         : null,
       text
-        ? h('pre', {
+        ? h(React.Fragment, null,
+          // Zero-dependency client: no Markdown renderer is pulled in, so the
+          // body is shown as source and the UI says so instead of pretending to
+          // be a rendered document.
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flexShrink: 0 } },
+            h(Chip, { tone: 'slate', title: '零依赖：不解析 Markdown，按源码显示' }, 'Markdown 源码'),
+            h('span', { style: { color: muted, fontSize: '10.5px' } },
+              '未渲染：标题 / 表格 / 代码块按原始语法显示，复制与下载保留原文')),
+          h('pre', {
           style: {
             flex: 1,
             minHeight: 0,
@@ -4038,7 +4241,7 @@ window.__ModuleLoader__.load({
             padding: '12px 14px',
             boxSizing: 'border-box',
           },
-        }, text)
+        }, text))
         : null)
     }
 
@@ -4062,17 +4265,22 @@ window.__ModuleLoader__.load({
      *
      * A ledger row mixes three vocabularies: `main` carries a task status,
      * planner/worker rows carry intent states (plus the task terminal states a
-     * failing round degrades to), and audit rows are `unknown`. The intent
-     * table is checked first because it owns blocked/exhausted/stopped.
+     * failing round degrades to), and audit rows are `unknown`. The domain is
+     * chosen by role first: the main Agent's `running` must read as the task
+     * word (运行中), while a planner/worker `running` is its intent (执行中).
      * @param {string} state - row status.
+     * @param {string} [role] - ledger group (main / planner / worker / system).
      * @returns {{label: string, tone: string}} display metadata.
      */
-    function sessionStateMeta(state) {
+    function sessionStateMeta(state, role) {
       const value = String(state ?? '')
-      const intentMeta = CLIENT_STATUS.intent[value]
-      if (intentMeta) return { label: intentMeta[0], tone: intentMeta[1] }
-      const taskMeta = CLIENT_STATUS.task[value]
-      if (taskMeta) return { label: taskMeta[0], tone: taskMeta[1] }
+      const tables = role === 'main'
+        ? [CLIENT_STATUS.task, CLIENT_STATUS.intent]
+        : [CLIENT_STATUS.intent, CLIENT_STATUS.task]
+      for (const table of tables) {
+        const meta = table[value]
+        if (meta) return { label: meta[0], tone: meta[1] }
+      }
       const extra = SESSION_STATE_EXTRA[value]
       if (extra) return { label: extra[0], tone: extra[1] }
       return { label: value === '' ? EM_DASH : value, tone: 'neutral' }
@@ -4080,7 +4288,7 @@ window.__ModuleLoader__.load({
 
     /** Compact session-state badge (tinted dot + label). */
     function SessionStateBadge(props) {
-      const meta = sessionStateMeta(props.value)
+      const meta = sessionStateMeta(props.value, props.role)
       const palette = TONES[meta.tone] ?? TONES.neutral
       return h('span', {
         title: props.title ?? ('会话状态：' + String(props.value ?? '')),
@@ -4770,8 +4978,11 @@ window.__ModuleLoader__.load({
         return transcriptPage(payload)
       }, [taskId, ref])
 
-      // Reset + first page whenever the ref changes, the tab becomes active again
-      // or an action asks for a fresh read (`transcriptVersion`).
+      // Reset + first page whenever the ref changes or an action asks for a
+      // fresh read (`transcriptVersion`). `active` is deliberately NOT a
+      // dependency: this tab stays mounted across tab switches, so re-entering
+      // it must keep every older page the user already paged in. Liveness is the
+      // tail poll's job (below), not the reset's.
       React.useEffect(() => {
         streamRef.current = ref
         setEvents([])
@@ -4811,13 +5022,16 @@ window.__ModuleLoader__.load({
         }
         void run()
         return () => { cancelled = true }
-      }, [ref, active, transcriptVersion, fetchNewest])
+      }, [ref, transcriptVersion, fetchNewest])
 
       // Tail poll: the newest page is merged into the loaded window, never
-      // replacing older pages the user already paged in.
+      // replacing older pages the user already paged in. It only runs while this
+      // tab is active, and returning to the tab pulls once immediately (same ref
+      // only — a new ref already got its first page from the reset effect).
+      const tailRef = React.useRef('')
       React.useEffect(() => {
         if (!active || !ref) return undefined
-        const timer = setInterval(() => {
+        const pull = () => {
           if (streamRef.current !== ref) return
           void fetchNewest().then((page) => {
             if (streamRef.current !== ref) return
@@ -4827,7 +5041,10 @@ window.__ModuleLoader__.load({
             }
             setEvents((current) => mergeTranscriptTail(current, page.rows.slice().reverse()))
           }).catch(() => {})
-        }, 10000)
+        }
+        if (tailRef.current === ref) pull()
+        else tailRef.current = ref
+        const timer = setInterval(pull, 10000)
         return () => clearInterval(timer)
       }, [active, ref, fetchNewest])
 
@@ -4898,7 +5115,7 @@ window.__ModuleLoader__.load({
             : viewing.role === 'main'
               ? '主 Agent 会话不能通过该面板 steer 或中断。'
               : (viewing.status !== 'running' && viewing.status !== 'paused')
-                  ? '仅运行中 / 暂停中的子会话可 steer 或中断（当前：' + sessionStateMeta(viewing.status).label + '）。'
+                  ? '仅运行中 / 暂停中的子会话可 steer 或中断（当前：' + sessionStateMeta(viewing.status, viewing.role).label + '）。'
                   : 'Enter 发送；中断会把输入框内容作为原因（留空则记 user）。'
 
       const sendMessage = async () => {
@@ -5006,7 +5223,7 @@ window.__ModuleLoader__.load({
       }
 
       const renderSessionItem = (row) => {
-        const meta = sessionStateMeta(row.status)
+        const meta = sessionStateMeta(row.status, row.role)
         const palette = TONES[meta.tone] ?? TONES.neutral
         const isSelected = manualRef === '' && viewing?.id === row.id
         return h('button', {
@@ -5106,7 +5323,7 @@ window.__ModuleLoader__.load({
           },
         },
         h('span', { style: { color: muted, fontSize: '10.5px' } }, '意图控制'),
-        h(SessionStateBadge, { value: workerState }),
+        h(SessionStateBadge, { value: workerState, role: 'worker' }),
         h(ActionButton, {
           disabled: !canControlIntent(workerState, 'pause') || busy !== '',
           title: '暂停运行中的意图（会中止当前执行）',
@@ -5166,7 +5383,7 @@ window.__ModuleLoader__.load({
           manualRef !== ''
             ? h(Chip, { tone: 'slate' }, '外部会话')
             : h(Chip, { tone: 'slate' }, sessionGroupLabel(viewing.role)),
-          h(SessionStateBadge, { value: viewing.status }),
+          h(SessionStateBadge, { value: viewing.status, role: viewing.role }),
           viewing.error ? h(Chip, { tone: 'red', title: viewing.error }, '异常返回') : null),
         h('div', {
           style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', color: muted, fontSize: '10.5px' },
@@ -5329,8 +5546,12 @@ window.__ModuleLoader__.load({
       },
       !ref
         ? h(EmptyState, {
-          title: '选择左侧一个会话',
-          hint: '主 Agent / Planner / Workers / 系统审计都可查看；没有 session ref 的旧记录无法读取宿主日志。',
+          // A selected legacy row has no host ref, which is a different state
+          // from "nothing selected": saying 选择左侧一个会话 would be false.
+          title: viewing && viewing.refKnown === false ? '该会话没有可用的 session ref' : '选择左侧一个会话',
+          hint: viewing && viewing.refKnown === false
+            ? '宿主未记录该子会话的 session id（旧记录），因此读不到它的 transcript；其他会话不受影响。'
+            : '主 Agent / Planner / Workers / 系统审计都可查看；没有 session ref 的旧记录无法读取宿主日志。',
         })
         : eventsUnavailable
           ? h(EmptyState, {
@@ -5437,6 +5658,9 @@ window.__ModuleLoader__.load({
 
     /** Node states that are not task/intent states (broadcast board §1.3). */
     const BROADCAST_STATE_META = Object.freeze({
+      // Goals are broadcast nodes too, and their vocabulary is the goal domain
+      // (met / proven / asserted / abandoned), never the raw graph state.
+      goal: Object.freeze({ ...CLIENT_STATUS.goal }),
       finding: { confirmed: ['已确认', 'red'], dismissed: ['已排除', 'slate'] },
       fact: { confirmed: ['已确认', 'green'], dismissed: ['已否定', 'slate'], origin: ['起点', 'slate'] },
       hint: { active: ['待采纳', 'violet'], consumed: ['已采纳', 'slate'] },
@@ -5760,11 +5984,19 @@ window.__ModuleLoader__.load({
         setOrder('desc')
       }, [taskId, resetStream])
 
-      // Search is debounced so typing does not page-hit on every keystroke.
+      // Search is debounced so typing does not page-hit on every keystroke; a
+      // different query is a different stream, so it always folds back to page 1
+      // (otherwise a page number from the previous query would stick).
       React.useEffect(() => {
-        const timer = setTimeout(() => setQ(search.trim()), 300)
+        const timer = setTimeout(() => {
+          const next = search.trim()
+          if (next === q) return
+          resetStream()
+          setPage(1)
+          setQ(next)
+        }, 300)
         return () => clearTimeout(timer)
-      }, [search])
+      }, [search, q, resetStream])
 
       const fetchPage = React.useCallback(async (pageNumber, pageSize, orderValue, kindValue, query) => {
         const params = new URLSearchParams({
@@ -6062,7 +6294,7 @@ window.__ModuleLoader__.load({
      * row) is reported as such instead of pretending a second run started.
      */
     function RetestsTab(props) {
-      const { active, task, onOpenSession, onOpenTab } = props
+      const { active, task, onOpenSession, onOpenTab, onOpenFinding } = props
       const taskId = task.id
       const [findings, setFindings] = React.useState([])
       const [findingsError, setFindingsError] = React.useState('')
@@ -6341,8 +6573,13 @@ window.__ModuleLoader__.load({
           h(StatusBadge, { domain: 'finding', value: selected.status ?? 'pending' }),
           h('span', { style: { marginLeft: 'auto' } },
             h(ActionButton, {
-              title: '切到「发现」tab 查看该记录',
-              onClick: () => onOpenTab?.('findings'),
+              title: '切到「发现」tab 并选中该记录',
+              onClick: () => {
+                // Selecting the finding is the point of the link; opening the tab
+                // without it would leave the user hunting the list again.
+                if (typeof onOpenFinding === 'function') onOpenFinding(selected.id)
+                else onOpenTab?.('findings')
+              },
             }, '漏洞详情 ↗'))),
         h('div', {
           title: selected.summary || '',
@@ -6925,11 +7162,18 @@ window.__ModuleLoader__.load({
             ? h(React.Fragment, null,
               h(TextInput, {
                 value: notes[row.id] ?? '',
-                placeholder: '备注（可选，写入审批理由）',
+                placeholder: '备注（可选，写入审批理由）· Ctrl/Cmd+Enter 允许',
                 ariaLabel: '审批备注',
                 onChange: (value) => setNotes((current) => ({ ...current, [row.id]: value })),
                 onKeyDown: (event) => {
-                  if (event.key === 'Enter') void decide(row, 'allowed')
+                  // A bare Enter never decides anything. The note is free text,
+                  // and approving is a destructive, audit-relevant action that
+                  // must stay an explicit click (the 允许 button) or an explicit
+                  // Ctrl/Cmd+Enter — never an accidental newline keypress.
+                  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                    event.preventDefault()
+                    void decide(row, 'allowed')
+                  }
                 },
                 style: { flex: 1, minWidth: '180px' },
               }),
@@ -6942,7 +7186,10 @@ window.__ModuleLoader__.load({
                 tone: 'danger',
                 disabled: busyId !== '',
                 onClick: () => { void decide(row, 'denied') },
-              }, '拒绝'))
+              }, '拒绝'),
+              h('span', { style: { flexBasis: '100%', color: muted, fontSize: '10px' } },
+                '回车不会放行：只有点「允许」或按 Ctrl/Cmd+Enter 才会批准；'
+                + '高危 / 严重 finding 建议显式点按钮后再核对备注。'))
             : h('span', { style: { color: muted, fontSize: '10.5px' } },
               '该审批已结束（' + statusLabel('approval', row.status) + '），不可再次决定。'))))
 
@@ -7138,6 +7385,16 @@ window.__ModuleLoader__.load({
         setActiveTab('sessions')
         setVisitedTabs((current) => (current.has('sessions') ? current : new Set([...current, 'sessions'])))
       }, [])
+      // A finding handed over by the 复测 tab: 发现 opens on that exact record.
+      const [findingFocus, setFindingFocus] = React.useState(null)
+      const findingFocusSeq = React.useRef(0)
+      const openFinding = React.useCallback((findingId) => {
+        if (typeof findingId !== 'string' || findingId.trim() === '') return
+        findingFocusSeq.current += 1
+        setFindingFocus({ findingId: findingId.trim(), nonce: findingFocusSeq.current })
+        setActiveTab('findings')
+        setVisitedTabs((current) => (current.has('findings') ? current : new Set([...current, 'findings'])))
+      }, [])
       // The snapshot carries no approval count, so the tab-bar badge is fed by
       // this small poll (and refreshed by the approvals tab after a decision).
       React.useEffect(() => {
@@ -7180,8 +7437,15 @@ window.__ModuleLoader__.load({
         }
       }
 
-      if (error) return h('div', { style: { padding: '16px', color: '#e5484d' } }, '读取任务快照失败：' + error)
-      if (!snap) return h('div', { style: { padding: '16px', color: muted } }, '读取中…')
+      // Only a session that has never produced a snapshot may show the full-page
+      // error. Once one good snapshot exists, a failing poll keeps the whole
+      // mounted tab tree (filters, pages, selected session, transcript scroll)
+      // and reports the failure as an in-page strip instead of unmounting it.
+      if (!snap) {
+        return error
+          ? h('div', { style: { padding: '16px', color: '#e5484d' } }, '读取任务快照失败：' + error)
+          : h('div', { style: { padding: '16px', color: muted } }, '读取中…')
+      }
       if (!snap.task) {
         return h('div', { style: { padding: '24px', color: muted, fontSize: '13px' } },
           h('div', { style: { marginBottom: '8px', color: ink, fontWeight: 600 } }, '探索引擎'),
@@ -7278,6 +7542,43 @@ window.__ModuleLoader__.load({
             : null)),
         ),
         ),
+        // In-page failure strip: the snapshot poll failed but an older snapshot
+        // is still rendered, so the page (tabs, graph, filters, scroll) stays
+        // mounted and this line reports the stale read instead of replacing it.
+        error
+          ? h('div', {
+            role: 'status',
+            style: {
+              flexShrink: 0,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '5px 16px',
+              borderBottom: '1px solid rgba(239,68,68,0.35)',
+              background: 'rgba(239,68,68,0.10)',
+              color: '#dc2626',
+              fontSize: '11.5px',
+            },
+          },
+          h('span', {
+            title: '快照刷新失败：' + error,
+            style: { minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+          },
+          '快照刷新失败，正在显示 ' + formatTime(snap.generatedAt) + ' 的数据：' + error),
+          h('button', {
+            type: 'button',
+            onClick: () => reloadSnapshot?.(),
+            style: {
+              ...CONTROL_BUTTON_STYLE,
+              height: '22px',
+              padding: '0 8px',
+              fontSize: '11px',
+              borderColor: 'rgba(239,68,68,0.45)',
+              color: '#dc2626',
+              cursor: 'pointer',
+            },
+          }, '立即重试'))
+          : null,
         showHistory
           ? h('div', {
             style: {
@@ -7341,7 +7642,9 @@ window.__ModuleLoader__.load({
               reloadSnapshot,
               onOpenTab: openTab,
               onOpenSession: openSession,
+              onOpenFinding: openFinding,
               focus: sessionFocus,
+              findingFocus,
               onPendingChange: setPendingApprovalOverride,
             }))
             : null)),
