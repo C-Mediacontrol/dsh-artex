@@ -26,7 +26,7 @@ const ACTIVATION_MAX_DEPTH = 4
  * Create the per-task engine. Each run owns an AbortController and is removed
  * from the registry when its loop settles.
  * @param {object} state - plugin state (ctx, settings, profiles, storePromise).
- * @returns {{start: Function, stop: Function, running: Function, pause: Function, finalize: Function, startRetest: Function, shutdown: Function}} engine API.
+ * @returns {{start: Function, stop: Function, running: Function, pause: Function, finalize: Function, startRetest: Function, abortWorker: Function, shutdown: Function}} engine API.
  */
 export function createEngine(state) {
   const runs = new Map()
@@ -62,7 +62,15 @@ export function createEngine(state) {
       if (pending && !pending.controller.signal.aborted) return false
       if (pending) runs.delete(taskId)
       const controller = new AbortController()
-      const run = { taskId, agent, controller, workers: new Set() }
+      const run = {
+        taskId,
+        agent,
+        controller,
+        workers: new Set(),
+        // One intent-level controller per in-flight worker so the sessions tab
+        // can pause exactly one intent without aborting the whole task run.
+        workerControllers: new Map(),
+      }
       runs.set(taskId, run)
       try {
         await store.putTask({
@@ -81,6 +89,9 @@ export function createEngine(state) {
       // Resume reopens the claims an explicit pause parked. Best effort: a
       // storage hiccup must not strand an otherwise valid run.
       await reopenPausedIntents(store, taskId).catch(() => {})
+      // Engine-level audit row: the sessions tab's `system` group has no host
+      // child session, so it is identified by its role and labelled `unknown`.
+      await recordActivity(store, taskId, 'system', 'engine run started')
       loop(state, run)
         .catch((error) => fail(state, run, error))
         // Only remove this exact run: a zombie's late settle must not delete
@@ -128,6 +139,7 @@ export function createEngine(state) {
         updatedAt: nowIso(),
       }
       await store.putTask(updated)
+      await recordActivity(store, taskId, 'system', 'task paused')
       return updated
     } catch {
       return null
@@ -146,6 +158,25 @@ export function createEngine(state) {
 
   function running(taskId) {
     return runs.has(taskId)
+  }
+
+  /**
+   * Abort the live worker of one intent, when this run owns one.
+   *
+   * This is the engine side of the sessions tab's per-intent pause/cancel: the
+   * route performs the intent state change, and this call releases the child
+   * execution. An intent without a live controller (already settled, legacy
+   * claim, or a different run) is a no-op.
+   * @param {string} taskId - owning task id.
+   * @param {string} intentId - intent node id.
+   * @returns {boolean} true when a live controller was aborted.
+   */
+  function abortWorker(taskId, intentId) {
+    const run = runs.get(taskId)
+    const controller = run?.workerControllers?.get(intentId)
+    if (!controller) return false
+    controller.abort()
+    return true
   }
 
   /**
@@ -174,7 +205,7 @@ export function createEngine(state) {
     lifecycle.abort()
   }
 
-  return { start, stop, running, pause, finalize, startRetest, shutdown }
+  return { start, stop, running, pause, finalize, startRetest, abortWorker, shutdown }
 }
 
 /**
@@ -425,9 +456,10 @@ async function loop(state, run) {
     const profile = state.profiles[task.profile] ?? {}
     const before = progressSignature(state, store, task, profile)
     await store.putTask({ ...task, rounds: task.rounds + 1, updatedAt: nowIso() })
-    await recordActivity(store, task.id, 'planner', `round ${task.rounds + 1} start`)
+    // The planner round's start/end activities are written by activatePlan,
+    // which is where the child id is known: that keeps `activity.sessionRef`
+    // the honest identity of the session the row belongs to.
     await activatePlan(state, run, task, profile, store)
-    await recordActivity(store, task.id, 'planner', `round ${task.rounds + 1} end`)
     const current = store.getTask(run.taskId)
     if (!current || isTerminal(current) || current.paused || run.controller.signal.aborted) return
     if (state.settings?.digest !== false) {
@@ -477,12 +509,26 @@ function dispatchWorker(state, store, run, task, intent) {
     // Another dispatcher won the race; it owns the intent and its outcome.
     if (!claimed) return
     const current = store.getNode(intent.id) ?? intent
+    // One controller per intent, registered synchronously after the claim so a
+    // pause request can never miss a live worker between claim and activation.
     // The composed signal carries whichever deadline fired first, so a worker
     // timeout is still recognizable when the host surfaces it as an AbortError.
-    const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
+    const workerController = new AbortController()
+    run.workerControllers.set(intent.id, workerController)
+    const signal = AbortSignal.any([
+      run.controller.signal,
+      workerController.signal,
+      AbortSignal.timeout(WORKER_TIMEOUT_MS),
+    ])
 
     try {
-      await recordActivity(store, task.id, 'worker', `dispatch ${intent.id}`, intent.id)
+      const dispatchActivity = await recordActivity(
+        store,
+        task.id,
+        'worker',
+        `dispatch ${intent.id}`,
+        intent.id,
+      )
       const activation = await state.ctx.subagents.startActivation({
         provider: 'spawn',
         label: 'explore-worker',
@@ -492,6 +538,23 @@ function dispatchWorker(state, store, run, task, intent) {
         delivery: 'caller',
         maxDepth: ACTIVATION_MAX_DEPTH,
       })
+      // Persist the child identity before waiting for the result: the sessions
+      // tab must be able to steer a running worker, and the ledger must be able
+      // to name it after the intent settles.
+      const childId = typeof activation?.childId === 'string' && activation.childId !== ''
+        ? activation.childId
+        : null
+      if (childId) {
+        await attachWorkerSession(store, intent.id, childId)
+        if (dispatchActivity) {
+          // Activity is diagnostic: a failed ref write must not fail the worker.
+          try {
+            await store.putActivity({ ...dispatchActivity, sessionRef: childId })
+          } catch {
+            // Keep the dispatch row as-is; the intent payload is authoritative.
+          }
+        }
+      }
       await activation.result
       await recordActivity(store, task.id, 'worker', `finished ${intent.id}`, intent.id)
       // A stop/pause/finish sweep owns the claim's state; do not turn a late
@@ -500,10 +563,17 @@ function dispatchWorker(state, store, run, task, intent) {
       // A worker that settles without finish_work produced no usable result.
       await settleIntent(store, intent.id, 'blocked', 'worker finished without finish_work').catch(() => {})
     } catch (error) {
-      await recordActivity(store, task.id, 'worker', `failed ${intent.id}: ${error?.message ?? error}`, intent.id)
-      // Pause/stop/shutdown/task-finish own the state of an aborted run; this
-      // job must not overwrite it with a worker verdict.
-      if (run.controller.signal.aborted) return
+      const stopped = run.controller.signal.aborted || workerController.signal.aborted
+      await recordActivity(
+        store,
+        task.id,
+        'worker',
+        stopped ? `aborted ${intent.id}` : `failed ${intent.id}: ${error?.message ?? error}`,
+        intent.id,
+      )
+      // Pause/stop/shutdown/task-finish own the state of an aborted run, and an
+      // intent-level pause owns the intent; this job must not overwrite it.
+      if (stopped) return
       const timedOut = error?.name === 'TimeoutError' || signal.reason?.name === 'TimeoutError'
       await settleIntent(
         store,
@@ -511,11 +581,38 @@ function dispatchWorker(state, store, run, task, intent) {
         timedOut ? 'exhausted' : 'blocked',
         timedOut ? 'worker timed out' : `worker error: ${error?.message ?? error}`,
       ).catch(() => {})
+    } finally {
+      // Only drop this job's own controller: a replacement dispatch (rerun)
+      // may already have registered a newer one for the same intent.
+      if (run.workerControllers.get(intent.id) === workerController) {
+        run.workerControllers.delete(intent.id)
+      }
     }
   })()
   let tracked
   tracked = job.finally(() => run.workers.delete(tracked))
   run.workers.add(tracked)
+}
+
+/**
+ * Record the child session id of a live worker claim.
+ *
+ * A same-state compare-and-set keeps the update off a racing settle: if the
+ * worker (or a pause) advanced the intent first, this call retries once
+ * against the new state and then gives up rather than resurrecting an
+ * overwritten payload. The ref is diagnostic, never a state transition.
+ * @param {object} store - kernel store.
+ * @param {string} intentId - intent node id.
+ * @param {string} childId - host child session id.
+ * @returns {Promise<void>} completion.
+ */
+async function attachWorkerSession(store, intentId, childId) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const latest = store.getNode(intentId)
+    if (!latest || latest.kind !== 'intent') return
+    const payload = { ...(latest.payload ?? {}), workerSessionRef: childId }
+    if (await store.compareAndSetIntent(intentId, latest.state, latest.state, { payload })) return
+  }
 }
 
 /**
@@ -554,26 +651,36 @@ async function waitForWorkers(workers) {
 
 /**
  * Append one bounded activity record for observability.
+ *
+ * `sessionRef` is the host child session id of the activation the row belongs
+ * to; `phase` marks the planner start/end pair. Older rows have neither, and
+ * the session ledger reports those as `unknown` rather than guessing.
  * @param {object} store - kernel store.
  * @param {string} taskId - task id.
  * @param {string} kind - planner/worker/engine.
  * @param {string} text - short description.
  * @param {string} [intentId] - related intent.
- * @returns {Promise<void>} completion.
+ * @param {{sessionRef?: string|null, phase?: 'start'|'end'}} [options] - session identity.
+ * @returns {Promise<object|null>} the stored activity, or null when skipped.
  */
-async function recordActivity(store, taskId, kind, text, intentId) {
+async function recordActivity(store, taskId, kind, text, intentId, options = {}) {
   try {
-    if (store.listActivities(taskId).length >= 400) return
-    await store.putActivity({
+    if (store.listActivities(taskId).length >= 400) return null
+    const activity = {
       id: newId('act'),
       taskId,
       intentId: intentId ?? null,
       kind,
       text,
+      sessionRef: options.sessionRef ?? null,
       createdAt: nowIso(),
-    })
+    }
+    if (options.phase === 'start' || options.phase === 'end') activity.phase = options.phase
+    await store.putActivity(activity)
+    return activity
   } catch {
     // Activity is diagnostic; never block the exploration loop.
+    return null
   }
 }
 
@@ -590,20 +697,56 @@ function progressSignature(state, store, task, profile) {
   return JSON.stringify(counts)
 }
 
+/**
+ * Dispatch one planner activation for the current round.
+ *
+ * The child identity is recorded on two activities (a `start` and an `end`
+ * phase sharing one `sessionRef`) so the sessions ledger can show a planner
+ * row while the round is still running and close it when the activation
+ * settles. A dispatch failure has no child id, so it is recorded without a
+ * ref and the ledger labels the attempt `unknown` instead of inventing one.
+ * @param {object} state - plugin state.
+ * @param {object} run - engine run.
+ * @param {object} task - task record (already advanced to this round).
+ * @param {object} profile - active profile.
+ * @param {object} store - kernel store.
+ * @returns {Promise<void>} resolves after the round settles.
+ */
 async function activatePlan(state, run, task, profile, store) {
   const subagents = state.ctx.subagents
   if (!subagents) throw new Error('subagents service is unavailable')
+  const round = Number(task.rounds ?? 0) + 1
   const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(STEP_TIMEOUT_MS)])
-  const activation = await subagents.startActivation({
-    provider: 'spawn',
-    label: 'explore-planner',
-    prompt: [{ type: 'text', text: plannerPrompt(profile, task, overviewOf(store, task)) }],
-    parent: run.agent,
-    signal,
-    delivery: 'caller',
-    maxDepth: ACTIVATION_MAX_DEPTH,
+  let activation
+  try {
+    activation = await subagents.startActivation({
+      provider: 'spawn',
+      label: 'explore-planner',
+      prompt: [{ type: 'text', text: plannerPrompt(profile, task, overviewOf(store, task)) }],
+      parent: run.agent,
+      signal,
+      delivery: 'caller',
+      maxDepth: ACTIVATION_MAX_DEPTH,
+    })
+  } catch (error) {
+    await recordActivity(store, task.id, 'planner', `round ${round} start failed`)
+    throw error
+  }
+  // `startActivation` resolves with the child identity before the round's
+  // result settles, so the planner row is observable while it is running.
+  const childId = activation?.childId ?? null
+  await recordActivity(store, task.id, 'planner', `round ${round} start`, null, {
+    sessionRef: childId,
+    phase: 'start',
   })
-  await activation.result
+  try {
+    await activation.result
+  } finally {
+    await recordActivity(store, task.id, 'planner', `round ${round} end`, null, {
+      sessionRef: childId,
+      phase: 'end',
+    })
+  }
 }
 
 async function activate(state, run, role, prompt) {
@@ -739,6 +882,7 @@ async function finish(state, store, task, nextState, reason, agent, { force = fa
   }
 
   await store.putTask(updated)
+  await recordActivity(store, task.id, 'system', `task settled: ${status} (${reason})`)
 
   if (agent) {
     const nodes = store.listNodes(task.id)

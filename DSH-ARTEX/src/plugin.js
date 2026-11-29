@@ -29,13 +29,20 @@ import {
   decideApproval,
   listApprovals,
 } from './approvals.js'
+import {
+  SESSION_EVENTS_DEFAULT_LIMIT,
+  SESSION_EVENTS_MAX_LIMIT,
+  controlIntent,
+  listSessions,
+  pageSessionEvents,
+} from './sessions.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
 
 /** Cordis plugin name. */
 export const name = 'dsh-explore'
 /** Services this plugin needs before it can activate. */
-export const inject = ['storageDomain', 'tools', 'commands', 'subagents', 'agents']
+export const inject = ['storageDomain', 'tools', 'commands', 'subagents', 'agents', 'sessionQuery']
 
 /** Defaults; a row's `config` overrides them at mount time. */
 export const DEFAULTS = {
@@ -425,6 +432,76 @@ export function apply(ctx, config) {
       return applyApprovalDecision(store, body)
     })
 
+    // ── sessions: ledger, transcript, steer and kill ──────────────────────
+    // The ledger is a pure store projection (engine's live-run bit included),
+    // so it is a `resource` route. The transcript reads the host session log
+    // through `sessionQuery`; an absent/broken service degrades to an explicit
+    // `{events: [], unavailable: true}` instead of failing the tab.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/sessions',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          const taskId = (url.searchParams.get('taskId') ?? '').trim()
+          if (!taskId) throw httpError(400, 'taskId is required')
+          const store = await state.storePromise
+          const task = store.getTask(taskId)
+          if (!task) throw httpError(404, `unknown task ${taskId}`)
+          return jsonResponse(200, listSessions(store, task, {
+            running: state.engine.running(task.id),
+          }))
+        } catch (error) {
+          return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: sessions route')
+
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/sessions/events',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          const ref = (url.searchParams.get('ref') ?? '').trim()
+          if (!ref) throw httpError(400, 'ref is required')
+          const before = queryInt(url.searchParams.get('before'), 0, 0, Number.MAX_SAFE_INTEGER)
+          const limit = queryInt(
+            url.searchParams.get('limit'),
+            SESSION_EVENTS_DEFAULT_LIMIT,
+            1,
+            SESSION_EVENTS_MAX_LIMIT,
+          )
+          const sessionQuery = state.ctx?.sessionQuery
+          if (typeof sessionQuery?.listEvents !== 'function') {
+            return jsonResponse(200, { events: [], unavailable: true })
+          }
+          const events = await loadTranscript(sessionQuery, ref)
+          if (events === null) return jsonResponse(200, { events: [], unavailable: true })
+          return jsonResponse(200, pageSessionEvents(events, { before, limit }))
+        } catch (error) {
+          return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: session events route')
+
+    registerJsonPost(scoped, '/dsh-explore/api/sessions/message', 'session steer', async (body) => (
+      sendSessionMessage(state, body)
+    ))
+    registerJsonPost(scoped, '/dsh-explore/api/sessions/interrupt', 'session interrupt', async (body) => (
+      interruptSession(state, body)
+    ))
+
+    // Per-intent pause/resume/cancel/rerun from the sessions tab (spec §2.6).
+    // The model owns the state machine; this layer only injects the engine's
+    // abort hook and maps typed errors onto HTTP statuses.
+    registerJsonPost(scoped, '/dsh-explore/api/intents/control', 'intent control', async (body) => {
+      const store = await state.storePromise
+      return controlIntent(store, body, {
+        abortWorker: (taskId, intentId) => state.engine.abortWorker(taskId, intentId),
+      })
+    })
+
     // ── task-detail write routes ─────────────────────────────────────────
     // The webserver serves `resource` routes for GET/HEAD only, so these
     // mutations use `handler` routes and read the JSON body themselves.
@@ -485,6 +562,34 @@ function sendJson(response, status, payload) {
     'content-length': Buffer.byteLength(text),
   })
   response.end(text)
+}
+
+/**
+ * Build one JSON `Response` for a read-only (`resource`) route.
+ * @param {number} status - HTTP status.
+ * @param {unknown} payload - JSON-serializable body.
+ * @returns {Response} response.
+ */
+function jsonResponse(status, payload) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
+}
+
+/**
+ * Parse one bounded integer query parameter.
+ * @param {string|null} value - raw query value.
+ * @param {number} fallback - value used when the parameter is absent.
+ * @param {number} min - inclusive lower bound.
+ * @param {number} max - inclusive upper bound.
+ * @returns {number} bounded integer.
+ */
+function queryInt(value, fallback, min, max) {
+  if (value === null || value === '') return fallback
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) throw httpError(400, 'pagination values must be integers')
+  return Math.min(max, Math.max(min, Math.trunc(parsed)))
 }
 
 /**
@@ -826,6 +931,157 @@ async function applyApprovalDecision(store, body) {
     if (error?.code === 'already_decided') throw httpError(409, String(error.message))
     throw error
   }
+}
+
+/**
+ * Load one transcript, preferring payload-bearing records.
+ *
+ * `sessionQuery.listEvents` is the documented ledger read and is always tried
+ * first, so a backend that only implements it still works. The shipped
+ * implementation returns lightweight `{type, seq, time, surface}` records with
+ * no tool/text payload, though; when that is all it gives us, the full-log read
+ * (`sessionQuery.readSession`, also verified on this host) supplies the data
+ * the tool folding needs. A listEvents failure falls back the same way, and a
+ * total failure is the caller's `unavailable` degradation.
+ * @param {object} sessionQuery - host session query service.
+ * @param {string} ref - child session id.
+ * @returns {Promise<object[]|null>} raw records, or null when every read failed.
+ */
+async function loadTranscript(sessionQuery, ref) {
+  let records = null
+  try {
+    const listed = await sessionQuery.listEvents(ref)
+    if (Array.isArray(listed)) records = listed
+  } catch {
+    // Fall through to the full-log read.
+  }
+  const hasPayload = records !== null && records.some((event) => (
+    event
+    && typeof event === 'object'
+    && ('data' in event || 'content' in event || 'input' in event || 'toolName' in event)
+  ))
+  if (hasPayload) return records
+  if (typeof sessionQuery?.readSession === 'function') {
+    try {
+      const snapshot = await sessionQuery.readSession(ref)
+      const events = Array.isArray(snapshot) ? snapshot : snapshot?.events
+      if (Array.isArray(events) && events.length > 0) return events
+    } catch {
+      // Keep whatever the lightweight listing returned.
+    }
+  }
+  return records
+}
+
+/**
+ * Resolve one ledger ref back to its owning task and ledger row.
+ *
+ * The steer/kill routes carry only a ref (no taskId), so ownership is resolved
+ * by scanning the tasks' ledgers. A row without a recorded child id
+ * (`refKnown: false`) can never be addressed this way.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {string} ref - host child session id.
+ * @returns {{task: object, session: object}|null} located session, or null.
+ */
+function findSessionForRef(state, store, ref) {
+  for (const task of store.listTasks()) {
+    const ledger = listSessions(store, task, { running: state.engine.running(task.id) })
+    const session = ledger.sessions.find((row) => row.refKnown && row.ref === ref)
+    if (session) return { task, session }
+  }
+  return null
+}
+
+/**
+ * Resolve one steer/kill target and enforce the shared preconditions: the ref
+ * belongs to a task, it is not the task session itself, and its child session
+ * is still `running` or `paused` (spec §2.6).
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {string} ref - host child session id.
+ * @returns {{task: object, session: object, agent: object|null}} located target.
+ */
+function steerableSession(state, store, ref) {
+  const found = findSessionForRef(state, store, ref)
+  if (!found) throw httpError(404, `unknown session ${ref}`)
+  if (found.session.role === 'main') {
+    throw httpError(400, 'the task session cannot be steered or interrupted through itself')
+  }
+  if (found.session.status !== 'running' && found.session.status !== 'paused') {
+    throw httpError(409, `session ${ref} is ${found.session.status}, not running or paused`)
+  }
+  return { task: found.task, session: found.session, agent: taskAgent(state.ctx, found.task) }
+}
+
+/**
+ * Apply one steer body. Delivery is model-authored text to another member of
+ * the task's subagent tree, so the sender is always the task session agent.
+ * @param {object} state - plugin state.
+ * @param {object} body - `{ref, message}`.
+ * @returns {Promise<object>} `{ok, ref, messageId}`.
+ */
+async function sendSessionMessage(state, body) {
+  const unexpected = Object.keys(body).filter((key) => key !== 'ref' && key !== 'message')
+  if (unexpected.length > 0) {
+    throw httpError(400, `only ref and message may be supplied; unexpected: ${unexpected.join(', ')}`)
+  }
+  const ref = typeof body.ref === 'string' ? body.ref.trim() : ''
+  if (!ref) throw httpError(400, 'ref is required')
+  const text = typeof body.message === 'string' ? body.message : ''
+  if (text.trim() === '') throw httpError(400, 'message is required')
+
+  const store = await state.storePromise
+  const target = steerableSession(state, store, ref)
+  if (!target.agent) throw httpError(409, 'task session is not live')
+  const subagents = state.ctx?.subagents
+  if (typeof subagents?.sendMessage !== 'function') {
+    throw httpError(503, 'subagents service is unavailable')
+  }
+  // The host requires a real cancellation signal on the send options. This
+  // route owns no cancellation, so it passes an unowned, never-aborted signal.
+  const options = { signal: new AbortController().signal }
+  let messageId
+  try {
+    messageId = await subagents.sendMessage(target.agent, ref, [{ type: 'text', text }], options)
+  } catch (error) {
+    // The host rejects a target outside the sender's tree as UNAUTHORIZED;
+    // that is a state conflict for this route, not a server failure.
+    if (error?.code === 'UNAUTHORIZED') throw httpError(409, String(error?.message ?? error))
+    throw error
+  }
+  return { ok: true, ref, messageId: messageId ?? null }
+}
+
+/**
+ * Apply one kill body. The host admits a `SubagentInterruptAuthority`; the
+ * trusted user operation is `{kind: 'user'}`, and `reason` rides along for
+ * audit/diagnostics.
+ * @param {object} state - plugin state.
+ * @param {object} body - `{ref, reason?}`.
+ * @returns {Promise<object>} `{ok, ref, reason}`.
+ */
+async function interruptSession(state, body) {
+  const unexpected = Object.keys(body).filter((key) => key !== 'ref' && key !== 'reason')
+  if (unexpected.length > 0) {
+    throw httpError(400, `only ref and reason may be supplied; unexpected: ${unexpected.join(', ')}`)
+  }
+  const ref = typeof body.ref === 'string' ? body.ref.trim() : ''
+  if (!ref) throw httpError(400, 'ref is required')
+  if (body.reason !== undefined && typeof body.reason !== 'string') {
+    throw httpError(400, 'reason must be a string')
+  }
+  const reason = typeof body.reason === 'string' && body.reason.trim() !== ''
+    ? body.reason.trim()
+    : 'user'
+  const store = await state.storePromise
+  steerableSession(state, store, ref)
+  const subagents = state.ctx?.subagents
+  if (typeof subagents?.interrupt !== 'function') {
+    throw httpError(503, 'subagents service is unavailable')
+  }
+  subagents.interrupt(ref, { kind: 'user', reason })
+  return { ok: true, ref, reason }
 }
 
 /**

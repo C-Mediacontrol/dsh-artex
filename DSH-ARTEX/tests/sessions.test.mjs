@@ -1,0 +1,983 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { apply } from '../src/plugin.js'
+import { buildNode, buildTask } from '../src/model.js'
+import { createMemoryStore } from '../src/store.js'
+import { createEngine } from '../src/engine.js'
+import {
+  INTENT_CONTROL_ACTIONS,
+  canControlIntent,
+  controlIntent,
+  listSessions,
+  normalizeEvents,
+  pageSessionEvents,
+} from '../src/sessions.js'
+
+const SESSIONS = '/dsh-explore/api/sessions'
+const EVENTS = '/dsh-explore/api/sessions/events'
+const MESSAGE = '/dsh-explore/api/sessions/message'
+const INTERRUPT = '/dsh-explore/api/sessions/interrupt'
+const CONTROL = '/dsh-explore/api/intents/control'
+
+const SAME_ORIGIN = Object.freeze({
+  host: '127.0.0.1:5572',
+  origin: 'http://127.0.0.1:5572',
+  'sec-fetch-site': 'same-origin',
+  'content-type': 'application/json',
+})
+
+// ── harness ───────────────────────────────────────────────────────────────
+
+/**
+ * Minimal table-backed domain look-alike (put/get/delete/entries).
+ * @returns {object} domain handle plus a test-only table accessor.
+ */
+function createFakeDomain() {
+  const tables = new Map()
+  const table = (name) => {
+    if (!tables.has(name)) tables.set(name, new Map())
+    const rows = tables.get(name)
+    return {
+      put(key, value) {
+        rows.set(key, value)
+        return value
+      },
+      get(key) {
+        return rows.get(key)
+      },
+      delete(key) {
+        return rows.delete(key)
+      },
+      entries() {
+        return [...rows.entries()]
+      },
+    }
+  }
+  return { table, close() {} }
+}
+
+/**
+ * Fake Cordis context covering exactly what `apply` touches, with per-test
+ * `agents`/`subagents`/`sessionQuery` overrides.
+ * @param {object} domain - fake storage domain.
+ * @param {object} [options] - service overrides.
+ * @returns {{ctx: object, routes: object[], cleanups: Function[]}} context, routes and effect disposers.
+ */
+function createFakeContext(domain, options = {}) {
+  const routes = []
+  const cleanups = []
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    storageDomain: { open: async () => domain },
+    tools: { register() {} },
+    commands: { register() {} },
+    subagents: options.subagents ?? { startActivation: async () => ({ result: Promise.resolve() }) },
+    agents: options.agents ?? { get: () => null },
+    ...(options.sessionQuery ? { sessionQuery: options.sessionQuery } : {}),
+    effect(fn) {
+      if (typeof fn === 'function') {
+        const cleanup = fn()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+      }
+      return () => {}
+    },
+    inject(_deps, callback) {
+      const scoped = {
+        effect(fn) {
+          if (typeof fn === 'function') fn()
+          return () => {}
+        },
+        webServer: {
+          register(route) {
+            routes.push(route)
+            return () => {}
+          },
+        },
+      }
+      callback(scoped)
+    },
+  }
+  return { ctx, routes, cleanups }
+}
+
+/**
+ * Mount the plugin with a fake host and let restart reconciliation run while
+ * the task table is empty (otherwise it would pause inserted running intents).
+ * @param {object} [options] - service overrides.
+ * @returns {Promise<{domain, routes, ctx, dispose: Function}>} harness.
+ */
+async function setup(options = {}) {
+  const domain = createFakeDomain()
+  const { ctx, routes, cleanups } = createFakeContext(domain, options)
+  apply(ctx, { digest: false })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  return {
+    domain,
+    routes,
+    ctx,
+    dispose() {
+      for (const cleanup of cleanups.reverse()) cleanup()
+    },
+  }
+}
+
+function insertTask(domain, overrides = {}) {
+  const task = {
+    ...buildTask({
+      sessionId: 's1',
+      profile: 'code-audit',
+      target: 'fixtures/chain-demo',
+      budget: { maxRounds: 2, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    }),
+    ...overrides,
+  }
+  domain.table('tasks').put(task.id, task)
+  return task
+}
+
+function insertNode(domain, overrides) {
+  const node = buildNode(overrides)
+  domain.table('nodes').put(node.id, node)
+  return node
+}
+
+function insertEdge(domain, overrides) {
+  const edge = {
+    id: `edge_${Math.random().toString(36).slice(2)}`,
+    taskId: overrides.taskId,
+    from: overrides.from,
+    to: overrides.to,
+    relation: overrides.relation ?? 'yields',
+  }
+  domain.table('edges').put(edge.id, edge)
+  return edge
+}
+
+async function post(routes, path, body, headerOverrides = {}) {
+  const route = routes.find((item) => item.path === path)
+  assert.ok(route?.handler, `missing handler route ${path}`)
+
+  const request = new EventEmitter()
+  request.method = 'POST'
+  request.headers = { ...SAME_ORIGIN, ...headerOverrides }
+
+  const response = {
+    statusCode: 0,
+    headers: {},
+    body: '',
+    headersSent: false,
+    setHeader(name, value) {
+      response.headers[name.toLowerCase()] = value
+    },
+    writeHead(status, headers) {
+      response.statusCode = status
+      response.headersSent = true
+      Object.assign(response.headers, headers)
+    },
+    end(text) {
+      if (text !== undefined) response.body += String(text)
+    },
+  }
+
+  const pending = route.handler(request, response)
+  request.emit('data', Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)))
+  request.emit('end')
+  await pending
+
+  let payload = null
+  try {
+    payload = response.body === '' ? null : JSON.parse(response.body)
+  } catch {
+    payload = null
+  }
+  return { status: response.statusCode, payload, raw: response.body }
+}
+
+async function getJson(routes, path) {
+  const route = routes.find((item) => item.path === path.split('?')[0])
+  assert.ok(route?.resource, `missing resource route ${path}`)
+  const response = await route.resource({ url: `http://127.0.0.1:5572${path}` })
+  return { status: response.status, payload: await response.json() }
+}
+
+function makeAgent(id = 's1') {
+  const injected = []
+  return {
+    id,
+    session: { cwd: null },
+    inject(message) {
+      injected.push(message)
+    },
+    injected,
+  }
+}
+
+async function waitFor(predicate, label, timeoutMs = 3000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+const PROFILE = { id: 'code-audit', title: 'test', coverageUnit: 'file', prompts: {} }
+
+function engineHarness(subagents) {
+  const store = createMemoryStore()
+  const state = {
+    ctx: { subagents },
+    settings: { digest: false, noProgressRounds: 3 },
+    profiles: { 'code-audit': PROFILE },
+    storePromise: Promise.resolve(store),
+  }
+  return { store, state, engine: createEngine(state) }
+}
+
+function engineTask(store, overrides = {}) {
+  const task = {
+    ...buildTask({
+      sessionId: 's1',
+      profile: 'code-audit',
+      target: 'fixtures/chain-demo',
+      budget: { maxRounds: 1, maxIntents: 10, maxWallclockMs: 600000, workers: 1 },
+    }),
+    ...overrides,
+  }
+  store.putTask(task)
+  return task
+}
+
+// ── normalizeEvents ───────────────────────────────────────────────────────
+
+test('normalizeEvents 把工具调用折叠成 use/result 行', () => {
+  const rows = normalizeEvents([
+    { type: 'tool_use', toolName: 'read', toolUseId: 'u1', input: { path: 'a.js' } },
+    { type: 'tool_result', toolUseId: 'u1', isError: false, content: 'ok' },
+    { type: 'text', content: 'hello', timestamp: 1700000000000 },
+    null,
+    'garbage',
+  ])
+  assert.equal(rows.length, 3)
+  assert.deepEqual(rows[0], {
+    kind: 'tool_use',
+    tool: 'read',
+    toolUseId: 'u1',
+    summary: '{"path":"a.js"}',
+    detail: null,
+    isError: false,
+    at: null,
+  })
+  assert.equal(rows[1].kind, 'tool_result')
+  assert.equal(rows[1].toolUseId, 'u1')
+  assert.equal(rows[1].detail, 'ok')
+  assert.equal(rows[2].kind, 'text')
+  assert.equal(rows[2].at, new Date(1700000000000).toISOString())
+  assert.deepEqual(normalizeEvents(undefined), [])
+  assert.deepEqual(normalizeEvents({}), [])
+})
+
+test('normalizeEvents 适配宿主 DSH 事件形状并把超长内容截断', () => {
+  const longArguments = JSON.stringify({ command: 'x'.repeat(600) })
+  const rows = normalizeEvents([
+    { type: 'tool/call', seq: 1, time: 1700000000000, data: { callId: 'c1', name: 'bash', arguments: longArguments } },
+    { type: 'tool/result', seq: 2, time: 1700000000001, data: { message: { toolCallId: 'c1', isError: true } } },
+    { type: 'assistant/message', seq: 3, time: 1700000000002, data: { message: { content: [{ type: 'text', text: 'done' }] } } },
+    { type: 'user/message', seq: 4, time: 1700000000003, data: { message: { content: 'go' } } },
+    { type: 'system/message', seq: 5, time: 1700000000004, data: { message: { content: 'rules' } } },
+    { type: 'plugin:custom', seq: 6, time: 1700000000005, data: {} },
+  ])
+  assert.equal(rows[0].kind, 'tool_use')
+  assert.equal(rows[0].tool, 'bash')
+  assert.equal(rows[0].toolUseId, 'c1')
+  assert.ok(rows[0].summary.startsWith('{"command":"xxx'))
+  assert.equal(rows[0].summary.length, 401)
+  assert.ok(rows[0].summary.endsWith('…'))
+  assert.equal(rows[0].at, new Date(1700000000000).toISOString())
+
+  assert.equal(rows[1].kind, 'tool_result')
+  assert.equal(rows[1].toolUseId, 'c1')
+  assert.equal(rows[1].isError, true)
+  assert.equal(rows[2].kind, 'text')
+  assert.match(rows[2].detail, /done/)
+  assert.equal(rows[3].kind, 'user')
+  assert.equal(rows[4].kind, 'system')
+  // An unrecognized host event keeps its own kind instead of being dropped.
+  assert.equal(rows[5].kind, 'plugin:custom')
+})
+
+test('pageSessionEvents 按 seq 反向分页；无 seq 时按偏移退化', () => {
+  const sequenced = Array.from({ length: 10 }, (_, index) => ({
+    type: 'text',
+    seq: index,
+    time: 1700000000000 + index,
+    content: `event-${index}`,
+  }))
+  const first = pageSessionEvents(sequenced, { limit: 3 })
+  assert.deepEqual(first.events.map((row) => row.summary), ['event-9', 'event-8', 'event-7'])
+  assert.equal(first.nextBefore, 7)
+  assert.equal(first.hasMore, true)
+  assert.equal(first.total, 10)
+
+  const second = pageSessionEvents(sequenced, { before: first.nextBefore, limit: 3 })
+  assert.deepEqual(second.events.map((row) => row.summary), ['event-6', 'event-5', 'event-4'])
+  assert.equal(second.nextBefore, 4)
+
+  const legacy = pageSessionEvents([
+    { type: 'text', content: 'a' },
+    { type: 'text', content: 'b' },
+    { type: 'text', content: 'c' },
+  ], { before: 1, limit: 1 })
+  assert.deepEqual(legacy.events.map((row) => row.summary), ['b'])
+  assert.equal(legacy.nextBefore, 2)
+})
+
+// ── canControlIntent ─────────────────────────────────────────────────────
+
+test('canControlIntent 动作与状态矩阵', () => {
+  assert.equal(canControlIntent('running', 'pause'), true)
+  assert.equal(canControlIntent('paused', 'pause'), false)
+  assert.equal(canControlIntent('blocked', 'rerun'), true)
+
+  const expected = {
+    open: ['cancel'],
+    running: ['pause', 'cancel'],
+    paused: ['resume', 'cancel'],
+    done: [],
+    blocked: ['rerun'],
+    exhausted: ['rerun'],
+    stopped: ['rerun'],
+    deleted: [],
+  }
+  for (const [state, actions] of Object.entries(expected)) {
+    for (const action of INTENT_CONTROL_ACTIONS) {
+      assert.equal(
+        canControlIntent(state, action),
+        actions.includes(action),
+        `${state} × ${action}`,
+      )
+    }
+  }
+  assert.equal(canControlIntent('running', 'explode'), false)
+  assert.equal(canControlIntent(undefined, 'pause'), false)
+  assert.equal(canControlIntent('running', undefined), false)
+})
+
+// ── listSessions ─────────────────────────────────────────────────────────
+
+test('listSessions 聚合 main/planner/worker/system 并标出 unknown ref', async () => {
+  const store = createMemoryStore()
+  const task = {
+    ...buildTask({
+      sessionId: 'sess-main',
+      profile: 'code-audit',
+      target: 'fixtures/chain-demo',
+      budget: { maxRounds: 2, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    }),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    description: '',
+  }
+  await store.putTask(task)
+
+  const open = buildNode({ taskId: task.id, kind: 'intent', state: 'open', payload: { summary: 'queued only' } })
+  const running = buildNode({
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { summary: 'live worker', workerSessionRef: 'child-w1' },
+  })
+  const done = buildNode({
+    taskId: task.id,
+    kind: 'intent',
+    state: 'done',
+    payload: { summary: 'done worker', workerSessionRef: 'child-w2', finishedAt: '2026-01-01T00:02:00.000Z' },
+  })
+  const legacy = buildNode({ taskId: task.id, kind: 'intent', state: 'blocked', payload: { summary: 'legacy' } })
+  for (const node of [open, running, done, legacy]) await store.putNode(node)
+
+  await store.putActivity({
+    id: 'a1', taskId: task.id, intentId: null, kind: 'planner', text: 'round 1 start',
+    sessionRef: 'child-p1', phase: 'start', createdAt: '2026-01-01T00:00:10.000Z',
+  })
+  await store.putActivity({
+    id: 'a2', taskId: task.id, intentId: null, kind: 'planner', text: 'round 1 end',
+    sessionRef: 'child-p1', phase: 'end', createdAt: '2026-01-01T00:00:40.000Z',
+  })
+  await store.putActivity({
+    id: 'a3', taskId: task.id, intentId: null, kind: 'planner', text: 'round 2 start',
+    sessionRef: 'child-p2', phase: 'start', createdAt: '2026-01-01T00:01:00.000Z',
+  })
+  // Legacy planner activity: no sessionRef, no phase.
+  await store.putActivity({
+    id: 'a4', taskId: task.id, intentId: null, kind: 'planner', text: 'round 0 start',
+    createdAt: '2026-01-01T00:00:05.000Z',
+  })
+  await store.putActivity({
+    id: 'a5', taskId: running.id, intentId: running.id, kind: 'worker', text: 'dispatch',
+    sessionRef: 'child-w1', createdAt: '2026-01-01T00:00:20.000Z',
+  })
+  await store.putActivity({
+    id: 'a6', taskId: task.id, intentId: null, kind: 'system', text: 'engine audit',
+    sessionRef: 'child-sys', createdAt: '2026-01-01T00:00:30.000Z',
+  })
+
+  const ledger = listSessions(store, task, { running: true, now: Date.parse('2026-01-01T00:03:00.000Z') })
+
+  // main
+  assert.equal(ledger.groups.main.length, 1)
+  const main = ledger.groups.main[0]
+  assert.equal(main.role, 'main')
+  assert.equal(main.ref, 'sess-main')
+  assert.equal(main.refKnown, true)
+  assert.equal(main.status, 'running')
+  assert.equal(main.startedAt, '2026-01-01T00:00:00.000Z')
+  assert.equal(main.durationMs, 180000)
+  assert.equal(main.lastActivityAt, '2026-01-01T00:01:00.000Z')
+
+  // planner: p1 closed, p2 live, legacy bucket unknown
+  const planners = new Map(ledger.groups.planner.map((row) => [row.ref, row]))
+  assert.equal(planners.get('child-p1').status, 'done')
+  assert.equal(planners.get('child-p1').durationMs, 30000)
+  assert.equal(planners.get('child-p1').endedAt, '2026-01-01T00:00:40.000Z')
+  assert.equal(planners.get('child-p2').status, 'running')
+  assert.equal(planners.get('child-p2').endedAt, null)
+  assert.equal(planners.get('unknown').refKnown, false)
+  assert.equal(planners.get('unknown').status, 'running')
+
+  // worker: live + done + legacy unknown; the open intent is not a session
+  const workers = new Map(ledger.groups.worker.map((row) => [row.ref === 'unknown' ? row.intentId : row.ref, row]))
+  assert.equal(workers.get('child-w1').status, 'running')
+  assert.equal(workers.get('child-w1').intentId, running.id)
+  assert.equal(workers.get('child-w2').status, 'done')
+  assert.equal(workers.get('child-w2').endedAt, '2026-01-01T00:02:00.000Z')
+  assert.equal(workers.get(legacy.id).ref, 'unknown')
+  assert.equal(workers.get(legacy.id).refKnown, false)
+  assert.equal(workers.get(legacy.id).status, 'blocked')
+  assert.equal(workers.has(open.id), false)
+
+  // system
+  assert.equal(ledger.groups.system.length, 1)
+  assert.equal(ledger.groups.system[0].ref, 'child-sys')
+  assert.equal(ledger.groups.system[0].status, 'unknown')
+
+  assert.equal(ledger.counts.total, ledger.sessions.length)
+  assert.equal(ledger.counts.main, 1)
+  assert.equal(ledger.counts.planner, 3)
+  assert.equal(ledger.counts.worker, 3)
+  assert.equal(ledger.counts.system, 1)
+})
+
+test('listSessions 的 main 行按暂停位与终态派生状态', async () => {
+  const store = createMemoryStore()
+  const paused = {
+    ...buildTask({ sessionId: 's-paused', profile: 'code-audit', target: 't', budget: { maxRounds: 1, maxIntents: 1, maxWallclockMs: 1, workers: 1 } }),
+    paused: true,
+  }
+  const done = {
+    ...buildTask({ sessionId: 's-done', profile: 'code-audit', target: 't', budget: { maxRounds: 1, maxIntents: 1, maxWallclockMs: 1, workers: 1 } }),
+    status: 'done',
+    state: 'done',
+    finishedAt: '2026-01-01T01:00:00.000Z',
+  }
+  await store.putTask(paused)
+  await store.putTask(done)
+
+  assert.equal(listSessions(store, paused).groups.main[0].status, 'paused')
+  const finished = listSessions(store, done)
+  assert.equal(finished.groups.main[0].status, 'done')
+  assert.equal(finished.groups.main[0].endedAt, '2026-01-01T01:00:00.000Z')
+  assert.deepEqual(listSessions(store, 'task_missing').sessions, [])
+})
+
+// ── GET /sessions ───────────────────────────────────────────────────────
+
+test('GET /sessions：200 台账，缺 taskId 400，未知任务 404', async () => {
+  const { domain, routes } = await setup()
+  const task = insertTask(domain)
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { summary: 'worker', workerSessionRef: 'child-1' },
+  })
+
+  const response = await getJson(routes, `${SESSIONS}?taskId=${encodeURIComponent(task.id)}`)
+  assert.equal(response.status, 200)
+  assert.equal(response.payload.taskId, task.id)
+  assert.equal(response.payload.groups.main[0].ref, 's1')
+  assert.equal(response.payload.groups.worker.length, 1)
+  assert.equal(response.payload.groups.worker[0].ref, 'child-1')
+  assert.equal(response.payload.groups.worker[0].status, 'running')
+  assert.equal(response.payload.counts.total, 2)
+
+  assert.equal((await getJson(routes, SESSIONS)).status, 400)
+  assert.equal((await getJson(routes, `${SESSIONS}?taskId=task_missing`)).status, 404)
+})
+
+// ── GET /sessions/events ────────────────────────────────────────────────
+
+test('GET /sessions/events：归一化分页；缺服务或读取失败降级 unavailable', async () => {
+  const calls = []
+  const sessionQuery = {
+    async listEvents(ref) {
+      calls.push(ref)
+      if (ref === 'child-broken') throw new Error('session log unavailable')
+      return [
+        { type: 'tool_use', seq: 1, toolName: 'read', toolUseId: 'u1', input: { path: 'a.js' } },
+        { type: 'tool_result', seq: 2, toolUseId: 'u1', isError: false, content: 'ok' },
+        { type: 'text', seq: 3, content: 'done' },
+      ]
+    },
+  }
+  const { routes } = await setup({ sessionQuery })
+
+  const first = await getJson(routes, `${EVENTS}?ref=child-1&limit=2`)
+  assert.equal(first.status, 200)
+  assert.equal(first.payload.unavailable, false)
+  assert.deepEqual(first.payload.events.map((row) => row.kind), ['text', 'tool_result'])
+  assert.equal(first.payload.nextBefore, 2)
+  assert.equal(first.payload.hasMore, true)
+
+  const second = await getJson(routes, `${EVENTS}?ref=child-1&before=2&limit=2`)
+  assert.deepEqual(second.payload.events.map((row) => row.kind), ['tool_use'])
+  assert.equal(second.payload.hasMore, false)
+  assert.deepEqual(calls, ['child-1', 'child-1'])
+
+  assert.equal((await getJson(routes, EVENTS)).status, 400)
+  assert.equal((await getJson(routes, `${EVENTS}?ref=child-1&before=abc`)).status, 400)
+  assert.equal((await getJson(routes, `${EVENTS}?ref=child-1&limit=0`)).status, 200)
+
+  const broken = await getJson(routes, `${EVENTS}?ref=child-broken`)
+  assert.equal(broken.status, 200)
+  assert.deepEqual(broken.payload, { events: [], unavailable: true })
+
+  // No sessionQuery service at all: the same explicit degraded payload.
+  const bare = await setup()
+  const degraded = await getJson(bare.routes, `${EVENTS}?ref=child-1`)
+  assert.equal(degraded.status, 200)
+  assert.deepEqual(degraded.payload, { events: [], unavailable: true })
+})
+
+test('GET /sessions/events：轻量 listEvents 时用 readSession 补全真实 payload', async () => {
+  const calls = []
+  const sessionQuery = {
+    async listEvents(ref) {
+      calls.push(['listEvents', ref])
+      return [
+        { sessionId: ref, seq: 0, type: 'tool/call', time: 1700000000000, surface: 'current' },
+        { sessionId: ref, seq: 1, type: 'tool/result', time: 1700000000001, surface: 'current' },
+      ]
+    },
+    async readSession(ref) {
+      calls.push(['readSession', ref])
+      return {
+        events: [
+          {
+            type: 'tool/call',
+            seq: 0,
+            time: 1700000000000,
+            data: { callId: 'c1', name: 'read', arguments: '{"path":"a.js"}' },
+          },
+          {
+            type: 'tool/result',
+            seq: 1,
+            time: 1700000000001,
+            data: { message: { toolCallId: 'c1', isError: false, content: 'ok' } },
+          },
+        ],
+      }
+    },
+  }
+  const { routes } = await setup({ sessionQuery })
+  const response = await getJson(routes, `${EVENTS}?ref=child-1`)
+  assert.equal(response.status, 200)
+  assert.deepEqual(calls, [['listEvents', 'child-1'], ['readSession', 'child-1']])
+  assert.equal(response.payload.unavailable, false)
+  // Newest first: the tool result arrives after its call.
+  assert.equal(response.payload.events[0].kind, 'tool_result')
+  assert.equal(response.payload.events[0].toolUseId, 'c1')
+  assert.match(response.payload.events[0].detail, /ok/)
+  assert.equal(response.payload.events[1].kind, 'tool_use')
+  assert.equal(response.payload.events[1].tool, 'read')
+  assert.equal(response.payload.events[1].toolUseId, 'c1')
+
+  // If the full-log read fails, the lightweight listing is still a usable page.
+  const degraded = await setup({
+    sessionQuery: {
+      ...sessionQuery,
+      async readSession() {
+        throw new Error('log read failed')
+      },
+    },
+  })
+  const fallback = await getJson(degraded.routes, `${EVENTS}?ref=child-1`)
+  assert.equal(fallback.status, 200)
+  assert.equal(fallback.payload.unavailable, false)
+  assert.deepEqual(fallback.payload.events.map((row) => row.kind), ['tool_result', 'tool_use'])
+})
+
+// ── POST /sessions/message ──────────────────────────────────────────────
+
+test('POST /sessions/message：steer 参数、状态门禁与错误码', async () => {
+  const agent = makeAgent('s1')
+  const sends = []
+  const subagents = {
+    async sendMessage(...args) {
+      sends.push(args)
+      return 'msg_42'
+    },
+  }
+  const { domain, routes } = await setup({ agents: { get: () => agent }, subagents })
+  const task = insertTask(domain)
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { summary: 'live', workerSessionRef: 'child-live' },
+  })
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'done',
+    payload: { summary: 'finished', workerSessionRef: 'child-done' },
+  })
+
+  const ok = await post(routes, MESSAGE, { ref: 'child-live', message: '先看鉴权分支' })
+  assert.equal(ok.status, 200)
+  assert.equal(ok.payload.ok, true)
+  assert.equal(ok.payload.ref, 'child-live')
+  assert.equal(ok.payload.messageId, 'msg_42')
+  assert.equal(sends.length, 1)
+  const [sender, target, content, options] = sends[0]
+  assert.equal(sender, agent)
+  assert.equal(target, 'child-live')
+  assert.deepEqual(content, [{ type: 'text', text: '先看鉴权分支' }])
+  // The shipped host requires a real AbortSignal on the send options.
+  assert.equal(typeof options.signal?.aborted, 'boolean')
+  assert.equal(options.signal.aborted, false)
+
+  // The task session cannot be steered through itself.
+  assert.equal((await post(routes, MESSAGE, { ref: 's1', message: 'x' })).status, 400)
+  assert.equal((await post(routes, MESSAGE, { ref: 'child-missing', message: 'x' })).status, 404)
+  assert.equal((await post(routes, MESSAGE, { ref: 'child-done', message: 'x' })).status, 409)
+  assert.equal((await post(routes, MESSAGE, { ref: 'child-live' })).status, 400)
+  assert.equal((await post(routes, MESSAGE, { ref: 'child-live', message: '  ' })).status, 400)
+  assert.equal((await post(routes, MESSAGE, { ref: 'child-live', message: 'x', extra: 1 })).status, 400)
+  assert.equal(
+    (await post(routes, MESSAGE, { ref: 'child-live', message: 'x' }, { 'sec-fetch-site': 'cross-site' })).status,
+    403,
+  )
+  assert.equal(
+    (await post(routes, MESSAGE, { ref: 'child-live', message: 'x' }, { 'content-type': 'text/plain' })).status,
+    403,
+  )
+  assert.equal((await post(routes, MESSAGE, '{')).status, 400)
+})
+
+test('POST /sessions/message：任务会话不活跃时 409', async () => {
+  const { domain, routes } = await setup({ agents: { get: () => null } })
+  const task = insertTask(domain)
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-live' },
+  })
+  const response = await post(routes, MESSAGE, { ref: 'child-live', message: 'x' })
+  assert.equal(response.status, 409)
+  assert.match(response.payload.error, /not live/)
+})
+
+// ── POST /sessions/interrupt ────────────────────────────────────────────
+
+test('POST /sessions/interrupt：宿主 interrupt 参数、默认 reason 与门禁', async () => {
+  const interrupts = []
+  const subagents = {
+    interrupt(...args) {
+      interrupts.push(args)
+    },
+  }
+  const { domain, routes } = await setup({ subagents })
+  const task = insertTask(domain)
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-live' },
+  })
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'stopped',
+    payload: { workerSessionRef: 'child-stopped' },
+  })
+
+  const ok = await post(routes, INTERRUPT, { ref: 'child-live', reason: '卡住了' })
+  assert.equal(ok.status, 200)
+  assert.deepEqual(ok.payload, { ok: true, ref: 'child-live', reason: '卡住了' })
+  assert.deepEqual(interrupts[0], ['child-live', { kind: 'user', reason: '卡住了' }])
+
+  const fallback = await post(routes, INTERRUPT, { ref: 'child-live' })
+  assert.equal(fallback.status, 200)
+  assert.deepEqual(interrupts[1], ['child-live', { kind: 'user', reason: 'user' }])
+
+  assert.equal((await post(routes, INTERRUPT, { ref: 's1' })).status, 400)
+  assert.equal((await post(routes, INTERRUPT, { ref: 'child-missing' })).status, 404)
+  assert.equal((await post(routes, INTERRUPT, { ref: 'child-stopped' })).status, 409)
+  assert.equal((await post(routes, INTERRUPT, { ref: 'child-live', reason: 42 })).status, 400)
+  assert.equal((await post(routes, INTERRUPT, { ref: 'child-live', other: 1 })).status, 400)
+  assert.equal(
+    (await post(routes, INTERRUPT, { ref: 'child-live' }, { origin: 'http://evil.example' })).status,
+    403,
+  )
+})
+
+// ── POST /intents/control ───────────────────────────────────────────────
+
+test('POST /intents/control：pause/resume 成功与 409', async () => {
+  const { domain, routes } = await setup()
+  const task = insertTask(domain)
+  const running = insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { summary: 'running' },
+  })
+  const paused = insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'paused',
+    payload: { summary: 'paused' },
+  })
+
+  const pausedResponse = await post(routes, CONTROL, { intentId: running.id, action: 'pause' })
+  assert.equal(pausedResponse.status, 200)
+  assert.equal(pausedResponse.payload.ok, true)
+  assert.equal(pausedResponse.payload.intent.state, 'paused')
+  assert.equal(pausedResponse.payload.aborted, false)
+  const pausedNode = domain.table('nodes').get(running.id)
+  assert.equal(pausedNode.state, 'paused')
+  assert.equal(pausedNode.payload.pausedBy, 'user')
+  assert.equal(pausedNode.payload.note, 'paused by user')
+
+  assert.equal((await post(routes, CONTROL, { intentId: running.id, action: 'pause' })).status, 409)
+
+  const resumed = await post(routes, CONTROL, { intentId: paused.id, action: 'resume' })
+  assert.equal(resumed.status, 200)
+  assert.equal(resumed.payload.intent.state, 'open')
+  assert.equal(domain.table('nodes').get(paused.id).payload.resumedBy, 'user')
+
+  assert.equal((await post(routes, CONTROL, { intentId: paused.id, action: 'resume' })).status, 409)
+})
+
+test('POST /intents/control：cancel soft 保节点写 delete_reason；hard 删节点与独占边', async () => {
+  const { domain, routes } = await setup()
+  const task = insertTask(domain)
+  const open = insertNode(domain, { taskId: task.id, kind: 'intent', state: 'open', payload: { summary: 'open' } })
+  const paused = insertNode(domain, { taskId: task.id, kind: 'intent', state: 'paused', payload: { summary: 'paused' } })
+  const running = insertNode(domain, { taskId: task.id, kind: 'intent', state: 'running', payload: { summary: 'running' } })
+  const anchor = insertNode(domain, { taskId: task.id, kind: 'fact', state: 'confirmed', payload: { summary: 'fact' } })
+  const incident = insertEdge(domain, { taskId: task.id, from: running.id, to: anchor.id })
+  const unrelated = insertEdge(domain, { taskId: task.id, from: task.id, to: anchor.id, relation: 'derived_from' })
+
+  const soft = await post(routes, CONTROL, { intentId: open.id, action: 'cancel' })
+  assert.equal(soft.status, 200)
+  assert.equal(soft.payload.mode, 'soft')
+  assert.equal(soft.payload.intent.state, 'deleted')
+  const softNode = domain.table('nodes').get(open.id)
+  assert.equal(softNode.state, 'deleted')
+  assert.equal(softNode.payload.delete_reason, 'deleted by user')
+
+  const withReason = await post(routes, CONTROL, {
+    intentId: paused.id,
+    action: 'cancel',
+    mode: 'soft',
+    reason: '重复意图',
+  })
+  assert.equal(withReason.status, 200)
+  assert.equal(domain.table('nodes').get(paused.id).payload.delete_reason, '重复意图')
+
+  const hard = await post(routes, CONTROL, { intentId: running.id, action: 'cancel', mode: 'hard' })
+  assert.equal(hard.status, 200)
+  assert.equal(hard.payload.mode, 'hard')
+  assert.equal(hard.payload.intentId, running.id)
+  assert.equal(hard.payload.removedEdges, 1)
+  assert.equal(domain.table('nodes').get(running.id), undefined)
+  assert.equal(domain.table('edges').get(incident.id), undefined)
+  // An edge between surviving nodes is not "exclusive" to the deleted intent.
+  assert.ok(domain.table('edges').get(unrelated.id))
+
+  assert.equal((await post(routes, CONTROL, { intentId: running.id, action: 'cancel' })).status, 404)
+})
+
+test('POST /intents/control：rerun 重开并清空 workerSessionRef；未知 404、非法 400', async () => {
+  const { domain, routes } = await setup()
+  const task = insertTask(domain)
+  const blocked = insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'blocked',
+    payload: { summary: 'blocked', workerSessionRef: 'child-old' },
+  })
+  const exhausted = insertNode(domain, { taskId: task.id, kind: 'intent', state: 'exhausted' })
+  const stopped = insertNode(domain, { taskId: task.id, kind: 'intent', state: 'stopped' })
+  const done = insertNode(domain, { taskId: task.id, kind: 'intent', state: 'done' })
+
+  const rerun = await post(routes, CONTROL, { intentId: blocked.id, action: 'rerun', reason: '再试一次' })
+  assert.equal(rerun.status, 200)
+  assert.equal(rerun.payload.intent.state, 'open')
+  assert.equal(rerun.payload.intent.workerSessionRef, null)
+  const rerunNode = domain.table('nodes').get(blocked.id)
+  assert.equal(rerunNode.state, 'open')
+  assert.equal(rerunNode.payload.workerSessionRef, null)
+  assert.equal(rerunNode.payload.rerunBy, 'user')
+  assert.equal(rerunNode.payload.note, '再试一次')
+
+  assert.equal((await post(routes, CONTROL, { intentId: exhausted.id, action: 'rerun' })).status, 200)
+  assert.equal((await post(routes, CONTROL, { intentId: stopped.id, action: 'rerun' })).status, 200)
+  assert.equal((await post(routes, CONTROL, { intentId: done.id, action: 'rerun' })).status, 409)
+
+  assert.equal((await post(routes, CONTROL, { intentId: 'node_missing', action: 'pause' })).status, 404)
+  assert.equal((await post(routes, CONTROL, { action: 'pause' })).status, 400)
+  assert.equal((await post(routes, CONTROL, { intentId: blocked.id, action: 'explode' })).status, 400)
+  assert.equal((await post(routes, CONTROL, { intentId: blocked.id, action: 'pause', mode: 'hard' })).status, 400)
+  assert.equal((await post(routes, CONTROL, { intentId: blocked.id, action: 'cancel', mode: 'purge' })).status, 400)
+  assert.equal((await post(routes, CONTROL, { intentId: blocked.id, action: 'pause', reason: 5 })).status, 400)
+  assert.equal((await post(routes, CONTROL, { intentId: blocked.id, action: 'pause', extra: 1 })).status, 400)
+  assert.equal(
+    (await post(routes, CONTROL, { intentId: blocked.id, action: 'pause' }, { 'sec-fetch-site': 'cross-site' })).status,
+    403,
+  )
+})
+
+test('controlIntent 注入 abortWorker：调用了所属任务的 controller 钩子', async () => {
+  const store = createMemoryStore()
+  const task = {
+    ...buildTask({ sessionId: 's1', profile: 'code-audit', target: 't', budget: { maxRounds: 1, maxIntents: 1, maxWallclockMs: 1, workers: 1 } }),
+  }
+  await store.putTask(task)
+  const running = buildNode({ taskId: task.id, kind: 'intent', state: 'running', payload: { summary: 'x' } })
+  await store.putNode(running)
+  const aborts = []
+  const result = await controlIntent(store, { intentId: running.id, action: 'pause' }, {
+    abortWorker(taskId, intentId) {
+      aborts.push([taskId, intentId])
+      return true
+    },
+  })
+  assert.deepEqual(aborts, [[task.id, running.id]])
+  assert.equal(result.aborted, true)
+  assert.equal(store.getNode(running.id).state, 'paused')
+
+  // Hard cancel aborts before removing the node; an already-aborted hook is reported.
+  const second = buildNode({ taskId: task.id, kind: 'intent', state: 'running', payload: {} })
+  await store.putNode(second)
+  const hard = await controlIntent(store, { intentId: second.id, action: 'cancel', mode: 'hard' }, {
+    abortWorker(taskId, intentId) {
+      aborts.push([taskId, intentId])
+      return true
+    },
+  })
+  assert.equal(hard.aborted, true)
+  assert.equal(hard.removedEdges, 0)
+  assert.equal(store.getNode(second.id), undefined)
+})
+
+// ── engine session refs + abort ─────────────────────────────────────────
+
+test('engine 把 activation.childId 写入 intent.workerSessionRef 与 activity.sessionRef', async () => {
+  const calls = []
+  const subagents = {
+    startActivation(spec) {
+      calls.push(spec)
+      const childId = spec.label === 'explore-worker' ? 'child-worker-1' : 'child-planner-1'
+      return Promise.resolve({ childId, result: Promise.resolve() })
+    },
+  }
+  const { store, engine } = engineHarness(subagents)
+  const task = engineTask(store)
+  const intent = buildNode({ taskId: task.id, kind: 'intent', state: 'open', payload: { summary: 'w' } })
+  await store.putNode(intent)
+
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  await waitFor(() => !engine.running(task.id), 'run settle')
+
+  const settled = store.getNode(intent.id)
+  assert.equal(settled.state, 'blocked') // settled without finish_work
+  assert.equal(settled.payload.workerSessionRef, 'child-worker-1')
+
+  const activities = store.listActivities(task.id)
+  const dispatch = activities.find((activity) => activity.kind === 'worker' && activity.intentId === intent.id)
+  assert.equal(dispatch.sessionRef, 'child-worker-1')
+
+  const plannerStart = activities.find((activity) => activity.kind === 'planner' && activity.phase === 'start')
+  const plannerEnd = activities.find((activity) => activity.kind === 'planner' && activity.phase === 'end')
+  assert.equal(plannerStart.sessionRef, 'child-planner-1')
+  assert.equal(plannerEnd.sessionRef, 'child-planner-1')
+  assert.match(plannerStart.text, /round 1 start/)
+  assert.match(plannerEnd.text, /round 1 end/)
+
+  // Engine-level audit rows form the `system` group (no host child id).
+  assert.ok(activities.some((activity) => activity.kind === 'system' && /run started/.test(activity.text)))
+  assert.ok(activities.some((activity) => activity.kind === 'system' && /task settled/.test(activity.text)))
+
+  // The ledger exposes the recorded identities.
+  const ledger = listSessions(store, store.getTask(task.id))
+  assert.equal(ledger.groups.worker[0].ref, 'child-worker-1')
+  assert.equal(ledger.groups.planner[0].ref, 'child-planner-1')
+  assert.equal(ledger.groups.planner[0].status, 'done')
+  assert.equal(ledger.groups.system.length, 1)
+  assert.equal(ledger.groups.system[0].ref, 'unknown')
+  assert.equal(ledger.groups.system[0].refKnown, false)
+  assert.equal(calls.filter((spec) => spec.label === 'explore-worker').length, 1)
+})
+
+test('engine.abortWorker 只中断目标 intent 的 worker，不越权中止任务 run', async () => {
+  let workerSignal = null
+  const subagents = {
+    startActivation(spec) {
+      if (spec.label === 'explore-worker') {
+        return Promise.resolve({
+          childId: 'child-worker-1',
+          result: new Promise((_resolve, reject) => {
+            workerSignal = spec.signal
+            spec.signal.addEventListener('abort', () => {
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+            }, { once: true })
+          }),
+        })
+      }
+      return Promise.resolve({
+        childId: 'child-planner-1',
+        result: new Promise((_resolve, reject) => {
+          spec.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          }, { once: true })
+        }),
+      })
+    },
+  }
+  const { store, engine } = engineHarness(subagents)
+  const task = engineTask(store)
+  const intent = buildNode({ taskId: task.id, kind: 'intent', state: 'open', payload: { summary: 'hang' } })
+  await store.putNode(intent)
+
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  await waitFor(() => workerSignal !== null, 'worker dispatch')
+  await waitFor(() => store.getNode(intent.id).state === 'running', 'worker claim')
+
+  assert.equal(engine.abortWorker(task.id, 'node_missing'), false)
+  assert.equal(engine.abortWorker('task_missing', intent.id), false)
+  assert.equal(engine.abortWorker(task.id, intent.id), true)
+  assert.equal(workerSignal.aborted, true)
+  // The aborted job settles and drops its controller before the next probe.
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(engine.abortWorker(task.id, intent.id), false)
+
+  // The engine deliberately leaves the intent state to the pause/cancel route.
+  assert.equal(store.getNode(intent.id).state, 'running')
+
+  engine.shutdown()
+  await waitFor(() => !engine.running(task.id), 'shutdown settle')
+})

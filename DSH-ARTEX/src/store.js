@@ -154,6 +154,15 @@ function createStore(domain) {
         .filter((node) => node.taskId === taskId)
     },
     /**
+     * Physically remove one node. Only the hard intent cancel uses this; every
+     * other lifecycle transition is a state write.
+     * @param {string} id - node id.
+     * @returns {Promise<boolean>} true when the node existed and was removed.
+     */
+    deleteNode(id) {
+      return nodes.delete(id)
+    },
+    /**
      * Compare-and-set one intent's state. The read-check-write runs on the
      * store's serial queue, so it is atomic **within one process**; the kernel
      * domain has no transaction primitive and cross-process writers still need
@@ -210,6 +219,15 @@ function createStore(domain) {
       return [...edges.entries()]
         .map(([, value]) => value)
         .filter((edge) => edge.taskId === taskId)
+    },
+    /**
+     * Physically remove one edge. Only the hard intent cancel uses this: the
+     * soft cancel keeps the node and its lineage.
+     * @param {string} id - edge id.
+     * @returns {Promise<boolean>} true when the edge existed and was removed.
+     */
+    deleteEdge(id) {
+      return edges.delete(id)
     },
 
     // ── activities ──────────────────────────────────────────────────────
@@ -323,12 +341,15 @@ export function createMemoryStore() {
     putNode: (row) => (table('nodes').set(row.id, row), row),
     getNode: (id) => normalizeNode(table('nodes').get(id)),
     listNodes: (taskId) => list('nodes', (row) => row.taskId === taskId).map(normalizeNode),
+    // Same physical-removal contract as the durable store (hard intent cancel).
+    deleteNode: (id) => table('nodes').delete(id),
     putEntity: (row) => (table('entities').set(row.id, row), row),
     getEntity: (id) => table('entities').get(id),
     listEntities: (taskId) => list('entities', (row) => row.taskId === taskId),
     findEntity: (taskId, kind, key) => list('entities', (row) => row.taskId === taskId && row.kind === kind && row.key === key)[0],
     putEdge: (row) => (table('edges').set(row.id, row), row),
     listEdges: (taskId) => list('edges', (row) => row.taskId === taskId),
+    deleteEdge: (id) => table('edges').delete(id),
     putActivity: (row) => (table('activities').set(row.id, row), row),
     listActivities: (taskId, intentId) =>
       list('activities', (row) => row.taskId === taskId && (intentId ? row.intentId === intentId : true)),
