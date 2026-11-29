@@ -102,6 +102,9 @@ window.__ModuleLoader__.load({
       { id: 'report', label: '报告' },
     ]
 
+    /** Tab opened on entry: ARTEX opens on the session console, not the graph. */
+    const DEFAULT_TAB = 'sessions'
+
     /** Chinese label for one domain value; unknown values echo themselves. */
     function statusLabel(domain, value) {
       return CLIENT_STATUS[domain]?.[value]?.[0] ?? String(value ?? '')
@@ -1110,9 +1113,15 @@ window.__ModuleLoader__.load({
         }
       }
       if (!response.ok) {
-        const error = new Error((payload && payload.error) || 'HTTP ' + response.status)
+        // `message` is the human-readable explanation the Host attaches to a
+        // typed refusal (e.g. `409 {error:'stale_approval', message}`); `error`
+        // is the machine code. Prefer the explanation so a conflict reads as a
+        // sentence instead of a token, and keep the code reachable in `.code`.
+        const explanation = payload && (payload.message ?? payload.error)
+        const error = new Error(explanation || 'HTTP ' + response.status)
         error.status = response.status
         error.payload = payload
+        error.code = payload?.error ?? null
         throw error
       }
       return payload
@@ -1545,6 +1554,10 @@ window.__ModuleLoader__.load({
     /**
      * Hand-written data table: sticky header, hover row, keyboard-activatable
      * row click, em-dash cells and the shared empty state.
+     *
+     * A column marked `sticky: true` pins its header and cells to the right edge
+     * so a horizontally scrolling table (the assets action column) keeps its
+     * controls reachable.
      * @param {{columns: object[], rows: object[], onRowClick?: Function, empty?: string, emptyHint?: string, rowKey?: Function, footer?: any}} props - table props.
      * @returns {object} table element.
      */
@@ -1572,7 +1585,8 @@ window.__ModuleLoader__.load({
               style: {
                 position: 'sticky',
                 top: 0,
-                zIndex: 1,
+                right: column.sticky ? 0 : undefined,
+                zIndex: column.sticky ? 2 : 1,
                 textAlign: column.align ?? 'left',
                 fontWeight: 600,
                 fontSize: '11px',
@@ -1607,10 +1621,16 @@ window.__ModuleLoader__.load({
               }, columns.map((column) => h('td', {
                 key: column.key,
                 style: {
+                  position: column.sticky ? 'sticky' : undefined,
+                  right: column.sticky ? 0 : undefined,
+                  zIndex: column.sticky ? 1 : undefined,
                   padding: '7px 10px',
                   textAlign: column.align ?? 'left',
                   verticalAlign: 'middle',
                   color: ink,
+                  // A sticky cell must paint its own background or the row
+                  // scrolls underneath it.
+                  background: column.sticky ? (hovered === key ? raised : surface) : undefined,
                   fontVariantNumeric: column.numeric ? 'tabular-nums' : undefined,
                   maxWidth: column.maxWidth,
                   overflow: 'hidden',
@@ -1974,29 +1994,50 @@ window.__ModuleLoader__.load({
           relation: String(edge.relation ?? 'related'),
         }))
         .filter((edge) => ids.has(edge.from) && ids.has(edge.to))
-      // Optional per-kind metadata from Task 7 (`label` is the profile's human
-      // name for the kind); absent groups fall back to the raw kind string.
+      // Per-kind metadata from the server (`groups[]`): `label` is the profile's
+      // human name for the kind and `order` its profile rank, which the UI uses
+      // to sort lanes exactly like the Host's coverage projection.
       const groups = (Array.isArray(payload?.groups) ? payload.groups : [])
         .map((raw) => {
           const source = raw && typeof raw === 'object' ? raw : {}
           return {
             kind: String(source.kind ?? ''),
             label: String(source.label ?? source.kind ?? ''),
+            order: Number.isFinite(source.order) ? Number(source.order) : null,
+            icon: typeof source.icon === 'string' ? source.icon : '',
             count: Number.isFinite(source.count) ? Number(source.count) : null,
             inScopeCount: Number.isFinite(source.inScopeCount) ? Number(source.inScopeCount) : null,
             testedCount: Number.isFinite(source.testedCount) ? Number(source.testedCount) : null,
+            folded: Number.isFinite(source.folded) ? Number(source.folded) : null,
           }
         })
         .filter((group) => group.kind !== '')
       return { nodes, edges, groups }
     }
 
-    /** Group coverage nodes by kind, with per-group counts. */
-    function coverageGroups(nodes) {
+    /**
+     * Group coverage nodes by entity kind, ordered by the server's
+     * `groups[].order` (the profile's kind rank) and then by kind name.
+     *
+     * A fold node (`kind: 'fold'`, id `fold:<kind>`) belongs to the group of the
+     * kind it stands for — its members are that kind's entities and its label
+     * already names the kind — so it is never a group of its own. Group counts
+     * are taken over rendered entity nodes only: counting the fold chip as a
+     * member would report "N+1 个" for a kind that folded exactly N rows.
+     * @param {object[]} nodes - normalized graph nodes.
+     * @param {object[]} [serverGroups] - normalized `groups[]` metadata.
+     * @returns {object[]} ordered groups.
+     */
+    function coverageGroups(nodes, serverGroups) {
+      const metaOf = new Map(
+        (Array.isArray(serverGroups) ? serverGroups : []).map((group) => [group.kind, group]),
+      )
+      const rankOf = (kind) => {
+        const order = Number(metaOf.get(kind)?.order)
+        return Number.isFinite(order) ? order : Number.MAX_SAFE_INTEGER
+      }
       const groups = new Map()
       for (const node of nodes) {
-        // Task 7 folds with id `fold:<kind>` and kind `fold`; that chip belongs
-        // to its real kind's group, not to a group named "fold".
         const key = node.kind === 'fold' && node.id.startsWith('fold:')
           ? node.id.slice('fold:'.length)
           : node.kind
@@ -2006,15 +2047,144 @@ window.__ModuleLoader__.load({
       return [...groups.entries()]
         .map(([kind, items]) => {
           const plain = items.filter((node) => node.kind !== 'fold')
+          const folds = items.filter((node) => node.kind === 'fold')
           return {
             kind,
+            label: metaOf.get(kind)?.label ?? kind,
+            order: rankOf(kind),
             items,
+            // The rendered entity nodes of this kind (fold excluded).
+            nodeCount: plain.length,
+            foldCount: folds.length,
             covered: plain.filter((node) => coverageState(node) === 'covered').length,
             uncovered: plain.filter((node) => coverageState(node) === 'uncovered').length,
             out: plain.filter((node) => coverageState(node) === 'out').length,
           }
         })
-        .sort((left, right) => left.kind.localeCompare(right.kind))
+        .sort((left, right) => (left.order - right.order) || left.kind.localeCompare(right.kind))
+    }
+
+    /**
+     * Approximate rendered width of one SVG label at 11px: CJK glyphs are
+     * roughly a full em, latin/mono characters about half.
+     * @param {string} text - label.
+     * @returns {number} approximate pixel width.
+     */
+    function covTextWidth(text) {
+      let width = 0
+      for (const char of String(text ?? '')) {
+        width += /[\u2E80-\uFFFF]/.test(char) ? 11 : 6.2
+      }
+      return width
+    }
+
+    /** Clip one label to a pixel budget, appending an ellipsis when cut. */
+    function covClipText(text, maxWidth) {
+      const value = String(text ?? '')
+      if (covTextWidth(value) <= maxWidth) return value
+      let out = ''
+      let width = 0
+      for (const char of value) {
+        const next = /[\u2E80-\uFFFF]/.test(char) ? 11 : 6.2
+        if (width + next > maxWidth - 10) break
+        out += char
+        width += next
+      }
+      return out + '…'
+    }
+
+    // ── Coverage graph geometry ──────────────────────────────────────────────
+    // One lane per entity kind, a node grid inside the lane, and bezier
+    // containment edges between node boxes. The geometry is pure and computed
+    // once per response, so pan/zoom never re-lays the graph out.
+    const COV_NODE_W = 150
+    const COV_NODE_H = 26
+    const COV_GAP_X = 12
+    const COV_GAP_Y = 9
+    const COV_LANE_PAD = 10
+    const COV_LANE_HEADER = 32
+    const COV_LANE_GAP = 14
+    const COV_GUTTER = 104
+    const COV_PAD = 16
+    const COV_COLS = 4
+
+    /**
+     * Position every coverage node in its kind lane.
+     * @param {object[]} groups - `coverageGroups` output (already ordered).
+     * @returns {{positions: Map<string, object>, lanes: object[], width: number, height: number}} layout.
+     */
+    function coverageLayout(groups) {
+      const positions = new Map()
+      const lanes = []
+      const gridW = COV_COLS * COV_NODE_W + (COV_COLS - 1) * COV_GAP_X
+      const width = COV_PAD * 2 + COV_GUTTER + gridW
+      let y = COV_PAD
+      for (const group of groups) {
+        const rows = Math.max(1, Math.ceil(group.items.length / COV_COLS))
+        const laneH = COV_LANE_HEADER + rows * COV_NODE_H + (rows - 1) * COV_GAP_Y + COV_LANE_PAD
+        lanes.push({
+          kind: group.kind,
+          label: group.label,
+          x: COV_PAD,
+          y,
+          w: width - COV_PAD * 2,
+          h: laneH,
+          nodeCount: group.nodeCount,
+          foldCount: group.foldCount,
+          covered: group.covered,
+          uncovered: group.uncovered,
+          out: group.out,
+        })
+        group.items.forEach((node, index) => {
+          positions.set(node.id, {
+            x: COV_PAD + COV_GUTTER + (index % COV_COLS) * (COV_NODE_W + COV_GAP_X),
+            y: y + COV_LANE_HEADER + Math.floor(index / COV_COLS) * (COV_NODE_H + COV_GAP_Y),
+            w: COV_NODE_W,
+            h: COV_NODE_H,
+            lane: group.kind,
+          })
+        })
+        y += laneH + COV_LANE_GAP
+      }
+      return {
+        positions,
+        lanes,
+        width,
+        height: Math.max(COV_PAD * 2 + COV_NODE_H, y - COV_LANE_GAP + COV_PAD),
+      }
+    }
+
+    /**
+     * SVG path from one node box to another.
+     *
+     * Two nodes in the same lane share a row: the edge leaves the source's right
+     * (or left) edge and enters the target's opposite edge. Anything else is
+     * drawn vertically between the facing horizontal edges, which reads as
+     * containment without crossing a node box in the middle.
+     * @param {object} from - source box.
+     * @param {object} to - target box.
+     * @returns {string} `d` attribute ('' when either box is missing).
+     */
+    function coverageEdgePath(from, to) {
+      if (!from || !to) return ''
+      const fromCx = from.x + from.w / 2
+      const fromCy = from.y + from.h / 2
+      const toCx = to.x + to.w / 2
+      const toCy = to.y + to.h / 2
+      if (from.lane === to.lane && Math.abs(fromCy - toCy) < 2) {
+        const forward = fromCx <= toCx
+        const x1 = forward ? from.x + from.w : from.x
+        const x2 = forward ? to.x : to.x + to.w
+        const midX = (x1 + x2) / 2
+        return `M${x1},${fromCy} C${midX},${fromCy} ${midX},${toCy} ${x2},${toCy}`
+      }
+      const downward = toCy >= fromCy
+      const x1 = fromCx
+      const y1 = downward ? from.y + from.h : from.y
+      const x2 = toCx
+      const y2 = downward ? to.y : to.y + to.h
+      const midY = (y1 + y2) / 2
+      return `M${x1},${y1} C${x1},${midY} ${x2},${midY} ${x2},${y2}`
     }
 
     /** Evidence count from the finding row: count first, then asset anchors. */
@@ -2111,26 +2281,14 @@ window.__ModuleLoader__.load({
       setTimeout(() => URL.revokeObjectURL(url), 2000)
     }
 
-    /**
-     * Report-route export links. `/api/findings/export` is Task 8's route; until
-     * it is mounted the report route already serves the findings CSV/JSON, so
-     * these links always answer 200 instead of pointing at a 404.
-     */
-    function ExportLinks(props) {
-      const includeAll = props.includeAll === true
-      const formats = [
-        { format: 'md', label: 'MD', ext: 'md', title: 'Markdown 报告（/api/report?format=md）' },
-        { format: 'csv', label: 'CSV', ext: 'csv', title: '发现清单 CSV（/api/report?format=csv）' },
-        { format: 'json', label: 'JSON', ext: 'json', title: '任务 + 发现 JSON（/api/report?format=json）' },
-      ]
-      const query = '?sessionId=' + encodeURIComponent(props.sessionId)
-        + '&includeAll=' + (includeAll ? '1' : '0') + '&format='
+    /** One row of download links under a small "导出" caption. */
+    function exportLinkRow(links) {
       return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
         h('span', { style: { color: muted, fontSize: '11px' } }, '导出'),
-        formats.map((item) => h('a', {
-          key: item.format,
-          href: API + '/report' + query + item.format,
-          download: props.taskId + '-report.' + item.ext,
+        links.map((item) => h('a', {
+          key: item.key,
+          href: item.href,
+          download: item.download,
           title: item.title,
           style: {
             fontSize: '11px',
@@ -2144,6 +2302,50 @@ window.__ModuleLoader__.load({
         }, item.label)))
     }
 
+    /**
+     * Findings export links, served by `GET /api/findings/export` (Task 8).
+     *
+     * The route is task-scoped (`taskId` required, unknown task is a 404) and
+     * renders every format from the same business projection, so a row keeps
+     * its nine-state status and report in `md-single`, `md-zip`, `csv` and
+     * `json`. The report route's Markdown is a task projection, not a findings
+     * export, so it is not used here.
+     * @param {{taskId: string}} props - owning task.
+     * @returns {object} link row.
+     */
+    function FindingsExportLinks(props) {
+      const taskId = String(props.taskId ?? '')
+      const base = API + '/findings/export?taskId=' + encodeURIComponent(taskId) + '&format='
+      return exportLinkRow([
+        { key: 'md-single', label: 'MD', href: base + 'md-single', download: taskId + '-findings.md', title: '发现清单 Markdown（format=md-single）' },
+        { key: 'md-zip', label: 'ZIP', href: base + 'md-zip', download: taskId + '-findings.zip', title: '每个发现一份 Markdown 的 zip（format=md-zip）' },
+        { key: 'csv', label: 'CSV', href: base + 'csv', download: taskId + '-findings.csv', title: '发现清单 CSV（format=csv）' },
+        { key: 'json', label: 'JSON', href: base + 'json', download: taskId + '-findings.json', title: '发现清单 JSON（format=json）' },
+      ])
+    }
+
+    /**
+     * Report-route export links: the report's own Markdown plus the
+     * task-scoped findings CSV/JSON the report route also serves.
+     */
+    function ExportLinks(props) {
+      const includeAll = props.includeAll === true
+      const formats = [
+        { format: 'md', label: 'MD', ext: 'md', title: 'Markdown 报告（/api/report?format=md）' },
+        { format: 'csv', label: 'CSV', ext: 'csv', title: '发现清单 CSV（/api/report?format=csv）' },
+        { format: 'json', label: 'JSON', ext: 'json', title: '任务 + 发现 JSON（/api/report?format=json）' },
+      ]
+      const query = '?sessionId=' + encodeURIComponent(props.sessionId)
+        + '&includeAll=' + (includeAll ? '1' : '0') + '&format='
+      return exportLinkRow(formats.map((item) => ({
+        key: item.format,
+        label: item.label,
+        href: API + '/report' + query + item.format,
+        download: props.taskId + '-report.' + item.ext,
+        title: item.title,
+      })))
+    }
+
     // ── Overview tab ─────────────────────────────────────────────────────────
 
     /**
@@ -2153,7 +2355,11 @@ window.__ModuleLoader__.load({
      * description/constraints/scope the snapshot does not project.
      */
     function OverviewTab(props) {
-      const { active, snap, task, taskMeta, metaError, reloadMeta, reloadSnapshot, onOpenTab } = props
+      // The shell owns `useTaskMeta` and injects its refetch as
+      // `reloadTaskMeta`; this tab must use that exact name, otherwise the
+      // destructure is `undefined` and a goal/constraint/scope write never
+      // re-reads `/api/tasks`.
+      const { active, snap, task, taskMeta, metaError, reloadTaskMeta, reloadSnapshot, onOpenTab } = props
       const [goalText, setGoalText] = React.useState('')
       const [goalEdit, setGoalEdit] = React.useState(null)
       const [goalDelete, setGoalDelete] = React.useState(null)
@@ -2169,10 +2375,16 @@ window.__ModuleLoader__.load({
       // from the approvals route and refreshes at the overview's 5s cadence.
       const loadApprovals = React.useCallback(async () => {
         try {
+          // Paged server-side: the pending figure is the page `total`, not the
+          // length of a 20-row page.
           const payload = await requestJson(
-            API + '/approvals?taskId=' + encodeURIComponent(task.id) + '&status=pending',
+            API + '/approvals?taskId=' + encodeURIComponent(task.id) + '&status=pending&size=1',
           )
-          setPendingApprovals(listOf(payload, 'approvals').length)
+          setPendingApprovals(
+            Number.isFinite(payload?.total)
+              ? Number(payload.total)
+              : listOf(payload, 'approvals').length,
+          )
         } catch {
           // An unmounted/erroring approvals route is shown as an em dash, never
           // as a fabricated zero.
@@ -2208,7 +2420,7 @@ window.__ModuleLoader__.load({
           await job()
           setNotice({ tone: 'ok', text: successText })
           reloadSnapshot?.()
-          reloadMeta?.()
+          reloadTaskMeta?.()
           return true
         } catch (exc) {
           setNotice({ tone: 'error', text: '动作失败：' + (exc?.message || exc) })
@@ -2518,7 +2730,7 @@ window.__ModuleLoader__.load({
             h('span', { style: { color: muted, fontSize: '11px' } }, '快照 2s · 审批 5s'),
             h(ActionButton, {
               disabled: busy !== '',
-              onClick: () => { reloadSnapshot?.(); reloadMeta?.(); reloadApprovals() },
+              onClick: () => { reloadSnapshot?.(); reloadTaskMeta?.(); reloadApprovals() },
             }, '刷新'))),
         h(SectionCard, {
           title: '任务描述',
@@ -2565,7 +2777,7 @@ window.__ModuleLoader__.load({
      * active (spec §4.3).
      */
     function FindingsTab(props) {
-      const { active, task, sessionId } = props
+      const { active, task } = props
       const taskId = task.id
       const [rows, setRows] = React.useState([])
       const [loaded, setLoaded] = React.useState(false)
@@ -2663,6 +2875,29 @@ window.__ModuleLoader__.load({
           }, item.name || item.summary || item.id),
         },
         {
+          // `worker` is the finding row's `payload.worker` (spec §4.3 asks for a
+          // 来源 column); a legacy/synthesized row may not carry one, so the
+          // cell keeps the em dash instead of inventing a producer.
+          key: 'worker',
+          label: '来源',
+          width: '132px',
+          render: (item) => {
+            const worker = item?.worker ?? item?.payload?.worker ?? null
+            return h('span', {
+              title: worker ? '来源：' + String(worker) : '该发现未记录 worker 来源',
+              style: {
+                display: 'block',
+                maxWidth: '122px',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                fontFamily: MONO_FONT,
+                fontSize: '11px',
+                color: worker ? accent : muted,
+              },
+            }, worker ? String(worker) : EM_DASH)
+          },
+        },
+        {
           key: 'evidence',
           label: '证据',
           width: '52px',
@@ -2707,7 +2942,7 @@ window.__ModuleLoader__.load({
         h(ActionButton, { onClick: () => reload(), title: '立即刷新（自动轮询 3s）' }, '刷新'),
         h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
           h('span', { style: { color: muted, fontSize: '11px' } }, total + ' 条' + (filtered ? '（已筛选）' : '')),
-          h(ExportLinks, { sessionId, taskId }))),
+          h(FindingsExportLinks, { taskId }))),
       notice ? h(InlineNotice, { tone: notice.tone }, notice.text) : null,
       error ? h(InlineNotice, { tone: 'error' }, error) : null,
       !loaded && !error
@@ -2757,7 +2992,11 @@ window.__ModuleLoader__.load({
         setRetests([])
         Promise.allSettled([
           requestJson(API + '/findings?id=' + encodeURIComponent(findingId)),
-          requestJson(API + '/approvals?taskId=' + encodeURIComponent(taskId)),
+          // The approvals list is paged server-side and has no finding filter,
+          // so this asks for the largest allowed page and narrows it here. A
+          // finding older than that window shows no approval row rather than a
+          // truncated one presented as complete.
+          requestJson(API + '/approvals?taskId=' + encodeURIComponent(taskId) + '&page=1&size=200'),
           requestJson(API + '/retests?findingId=' + encodeURIComponent(findingId)),
         ]).then((results) => {
           if (cancelled) return
@@ -3006,19 +3245,29 @@ window.__ModuleLoader__.load({
           render: (item) => h(RelativeTime, { value: item.updatedAt }),
         },
         {
+          // The remove action detaches a `task.scope` row, so an entity that is
+          // already `inScope: false` has nothing to detach: the Host answers
+          // `404 scope entry not found`. Such a row shows a disabled button
+          // instead of offering an action that must fail.
           key: 'actions',
           label: '',
-          width: '58px',
-          render: (item) => h('span', {
-            style: { display: 'inline-flex' },
-            onClick: (event) => event.stopPropagation(),
-            onMouseDown: (event) => event.stopPropagation(),
-          }, h(ActionButton, {
-            tone: 'danger',
-            title: '只移出 scope，实体与证据保留',
-            disabled: busy !== '',
-            onClick: () => setRemoveTarget(item),
-          }, '移出')),
+          width: '64px',
+          sticky: true,
+          render: (item) => {
+            const removable = item.inScope !== false
+            return h('span', {
+              style: { display: 'inline-flex' },
+              onClick: (event) => event.stopPropagation(),
+              onMouseDown: (event) => event.stopPropagation(),
+            }, h(ActionButton, {
+              tone: 'danger',
+              title: removable
+                ? '只移出 scope，实体与证据保留'
+                : '该资产不在 scope 内，无可移出的范围条目',
+              disabled: busy !== '' || !removable,
+              onClick: () => setRemoveTarget(item),
+            }, removable ? '移出' : '范围外'))
+          },
         },
       ]
 
@@ -3143,7 +3392,11 @@ window.__ModuleLoader__.load({
         busy: busy === 'delete',
         onCancel: () => setRemoveTarget(null),
         onConfirm: () => {
-          if (removeTarget) void runAssetWrite('delete', removeTarget.kind, removeTarget.key)
+          // A row that is already out of scope has no scope entry to delete, so
+          // the dialog can never send a request the Host must answer with 404.
+          if (removeTarget && removeTarget.inScope !== false) {
+            void runAssetWrite('delete', removeTarget.kind, removeTarget.key)
+          }
         },
       }))
     }
@@ -3206,9 +3459,16 @@ window.__ModuleLoader__.load({
     // ── Coverage tab ─────────────────────────────────────────────────────────
 
     /**
-     * 资产覆盖图: grouped-by-kind nodes in three colors, fold nodes, legend and
-     * a detail Sheet. Loads once per entry and on manual refresh (spec §4.3).
-     * A missing `/api/coverage-graph` degrades to an explicit empty state that
+     * 资产覆盖图: a real SVG graph of `GET /api/coverage-graph`
+     * (`{nodes, edges, groups}`).
+     *
+     * One lane per entity kind (ordered by the server's `groups[].order`), a
+     * node box per entity, bezier `<path>` edges for the containment relations,
+     * and the three coverage colors (covered / uncovered / out of scope). A fold
+     * node is a dashed pill that expands to its hidden member ids on click; any
+     * other node opens the detail Sheet. Pan, wheel zoom and 「适应」 keep large
+     * graphs navigable, and the graph is read on entry and on manual refresh
+     * only (spec §4.3). A missing route degrades to an explicit empty state that
      * still shows the snapshot's simplified coverage numbers.
      */
     function CoverageTab(props) {
@@ -3220,6 +3480,13 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState('')
       const [selected, setSelected] = React.useState(null)
       const [expanded, setExpanded] = React.useState(() => new Set())
+      const [view, setView] = React.useState({ x: 0, y: 0, k: 1 })
+      const [size, setSize] = React.useState({ w: 960, h: 480 })
+      const containerRef = React.useRef(null)
+      const viewRef = React.useRef(view)
+      const dragRef = React.useRef(null)
+      const fittedRef = React.useRef('')
+      viewRef.current = view
 
       const load = React.useCallback(async () => {
         try {
@@ -3243,19 +3510,28 @@ window.__ModuleLoader__.load({
       const reload = useActivePoll(active, 0, load, taskId)
 
       const nodes = graph.nodes
-      const groups = React.useMemo(() => coverageGroups(nodes), [nodes])
+      const groups = React.useMemo(() => coverageGroups(nodes, graph.groups), [nodes, graph.groups])
+      const layout = React.useMemo(() => coverageLayout(groups), [groups])
+      // Fold nodes are synthetic (one per folded kind), so the three coverage
+      // counts describe entity nodes only and the fold pills are counted apart.
       const counts = React.useMemo(() => {
         let covered = 0
         let uncovered = 0
         let out = 0
+        let folds = 0
         for (const node of nodes) {
+          if (node.kind === 'fold') {
+            folds += 1
+            continue
+          }
           const state = coverageState(node)
           if (state === 'covered') covered += 1
           else if (state === 'uncovered') uncovered += 1
           else out += 1
         }
-        return { covered, uncovered, out }
+        return { covered, uncovered, out, folds, entities: covered + uncovered + out }
       }, [nodes])
+      const expandedFolds = nodes.filter((node) => node.kind === 'fold' && expanded.has(node.id))
       const selectedRelations = selected
         ? graph.edges.filter((edge) => edge.from === selected.id || edge.to === selected.id)
         : []
@@ -3271,139 +3547,352 @@ window.__ModuleLoader__.load({
           return next
         })
       }
+      // A fold node's click is its expand toggle: its members are only ids the
+      // Host already returned, so expanding lists them in the member strip
+      // instead of pretending they are laid-out nodes. The strip carries the
+      // 「详情」 action, so a fold node still reaches the detail Sheet.
+      const activateNode = (node) => {
+        if (node.kind === 'fold' && Array.isArray(node.members) && node.members.length > 0) {
+          toggleFold(node.id)
+          return
+        }
+        setSelected(node)
+      }
+
+      // Measure the canvas so 「适应」 can fit the whole graph into the pane.
+      React.useEffect(() => {
+        const element = containerRef.current
+        if (!element || typeof ResizeObserver === 'undefined') return undefined
+        const measure = () => setSize({
+          w: element.clientWidth || 960,
+          h: element.clientHeight || 480,
+        })
+        const observer = new ResizeObserver(measure)
+        observer.observe(element)
+        measure()
+        return () => observer.disconnect()
+      }, [active, nodes.length])
+
+      const fit = React.useCallback(() => {
+        const { width, height } = layout
+        if (width <= 0 || height <= 0) return
+        const k = Math.min(1.6, Math.max(0.2, Math.min((size.w - 24) / width, (size.h - 24) / height)))
+        setView({
+          x: Math.max(8, (size.w - width * k) / 2),
+          y: Math.max(8, (size.h - height * k) / 2),
+          k,
+        })
+      }, [layout, size.w, size.h])
+
+      // Fit once per (task, graph, canvas size); a manual pan/zoom is never
+      // overridden afterwards because this tab does not poll.
+      React.useEffect(() => {
+        if (!active || nodes.length === 0) return undefined
+        const stamp = taskId + '#' + nodes.length + '#' + groups.length + '#' + size.w + 'x' + size.h
+        if (fittedRef.current === stamp) return undefined
+        const timer = setTimeout(() => {
+          fit()
+          fittedRef.current = stamp
+        }, 60)
+        return () => clearTimeout(timer)
+      }, [active, taskId, nodes.length, groups.length, size.w, size.h, fit])
+
+      // Wheel zoom at the cursor; React's wheel handler is passive, so this is
+      // a native non-passive listener like the 探索链路 graph.
+      React.useEffect(() => {
+        const element = containerRef.current
+        if (!element) return undefined
+        const onWheel = (event) => {
+          event.preventDefault()
+          const rect = element.getBoundingClientRect()
+          const current = viewRef.current
+          const k = Math.min(3, Math.max(0.2, current.k * Math.exp(-event.deltaY * 0.0015)))
+          const sx = event.clientX - rect.left
+          const sy = event.clientY - rect.top
+          setView({
+            x: sx - ((sx - current.x) / current.k) * k,
+            y: sy - ((sy - current.y) / current.k) * k,
+            k,
+          })
+        }
+        element.addEventListener('wheel', onWheel, { passive: false })
+        return () => element.removeEventListener('wheel', onWheel)
+      }, [nodes.length])
+
+      const zoomBy = (factor) => {
+        const current = viewRef.current
+        const cx = size.w / 2
+        const cy = size.h / 2
+        const k = Math.min(3, Math.max(0.2, current.k * factor))
+        setView({
+          x: cx - ((cx - current.x) / current.k) * k,
+          y: cy - ((cy - current.y) / current.k) * k,
+          k,
+        })
+      }
+
+      const onCanvasDown = (event) => {
+        if (event.button !== 0) return
+        if (event.target.closest?.('[data-cov-node]')) return
+        const current = viewRef.current
+        dragRef.current = {
+          sx: event.clientX,
+          sy: event.clientY,
+          ox: current.x,
+          oy: current.y,
+        }
+        event.currentTarget.setPointerCapture?.(event.pointerId)
+      }
+      const onCanvasMove = (event) => {
+        const drag = dragRef.current
+        if (!drag) return
+        setView({
+          x: drag.ox + (event.clientX - drag.sx),
+          y: drag.oy + (event.clientY - drag.sy),
+          k: viewRef.current.k,
+        })
+      }
+      const onCanvasUp = () => { dragRef.current = null }
+
       const coverage = snap.coverage ?? { unit: 'file', total: 0, covered: 0 }
 
       return h('div', {
         style: {
           flex: 1,
           minHeight: 0,
-          overflow: 'auto',
-          padding: '12px 16px 20px',
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 14px',
+          gap: '10px',
           boxSizing: 'border-box',
         },
       },
-      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', maxWidth: '1120px' } },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } },
-          h('span', { style: { fontWeight: 600, fontSize: '12.5px' } }, '资产覆盖图'),
-          Object.entries(COVERAGE_META).map(([state, meta]) => h('span', {
-            key: state,
-            style: { display: 'inline-flex', alignItems: 'center', gap: '4px', color: muted, fontSize: '11px' },
-          },
-          h('span', { style: { width: '8px', height: '8px', borderRadius: '50%', background: TONES[meta.tone].text } }),
-          meta.label)),
-          h('span', { style: { color: muted, fontSize: '11px' } },
-            '共 ' + nodes.length + ' 个节点'),
-          h('span', { style: { marginLeft: 'auto', display: 'inline-flex', gap: '6px' } },
-            h(ActionButton, { onClick: () => { void reload() }, title: '手动刷新（本 tab 不自动轮询）' }, '刷新'))),
-        error ? h(InlineNotice, { tone: 'error' }, error) : null,
-        missingRoute
-          ? h(React.Fragment, null,
-            h(EmptyState, {
-              title: '覆盖数据待接入',
-              hint: '覆盖图接口 /api/coverage-graph 尚未挂载（Task 7）。快照口径（简化）：'
-                + String(coverage.covered ?? 0) + ' / ' + String(coverage.total ?? 0) + ' ' + String(coverage.unit ?? 'file')
-                + '。挂载后此处会按 kind 分组展示节点、折叠与范围外状态。',
-              action: h(ActionButton, { onClick: () => { void reload() } }, '重试'),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flexShrink: 0 } },
+        h('span', { style: { fontWeight: 600, fontSize: '12.5px' } }, '资产覆盖图'),
+        Object.entries(COVERAGE_META).map(([state, meta]) => h('span', {
+          key: state,
+          style: { display: 'inline-flex', alignItems: 'center', gap: '4px', color: muted, fontSize: '11px' },
+        },
+        h('span', { style: { width: '8px', height: '8px', borderRadius: '50%', background: TONES[meta.tone].text } }),
+        meta.label)),
+        h(Chip, { tone: 'green' }, '已覆盖 ' + counts.covered),
+        h(Chip, { tone: 'amber' }, '未覆盖 ' + counts.uncovered),
+        h(Chip, { tone: 'slate' }, '范围外 ' + counts.out),
+        h('span', { style: { color: muted, fontSize: '11px' } },
+          '实体 ' + counts.entities + ' · 关系 ' + graph.edges.length + ' · ' + groups.length + ' 类'
+            + (counts.folds > 0 ? ' · 折叠 ' + counts.folds : '')),
+        h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+          h(ActionButton, { onClick: () => zoomBy(1 / 1.25), title: '缩小' }, '−'),
+          h(ActionButton, { onClick: () => zoomBy(1.25), title: '放大' }, '+'),
+          h(ActionButton, { onClick: fit, title: '缩放到适合画布' }, '适应'),
+          h('span', {
+            title: '当前缩放',
+            style: { color: muted, fontSize: '11px', fontVariantNumeric: 'tabular-nums', minWidth: '38px', textAlign: 'right' },
+          }, Math.round(view.k * 100) + '%'),
+          h(ActionButton, { onClick: () => { void reload() }, title: '手动刷新（本 tab 不自动轮询）' }, '刷新'))),
+      error ? h(InlineNotice, { tone: 'error' }, error) : null,
+      missingRoute
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+          h(EmptyState, {
+            title: '覆盖图接口不可用',
+            hint: 'GET /api/coverage-graph 返回 404/405；按快照口径（简化）显示：'
+              + String(coverage.covered ?? 0) + ' / ' + String(coverage.total ?? 0) + ' ' + String(coverage.unit ?? 'file')
+              + '。接口恢复后此处会按 kind 分组展示节点、连线、折叠与范围外状态。',
+            action: h(ActionButton, { onClick: () => { void reload() } }, '重试'),
+          }),
+          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' } },
+            h(StatCard, {
+              label: '快照覆盖',
+              value: String(coverage.covered ?? 0) + ' / ' + String(coverage.total ?? 0),
+              sub: String(coverage.unit ?? 'file'),
+              bar: coverage.total > 0 ? (coverage.covered / coverage.total) : 0,
+            })))
+        : !loaded
+          ? h('div', { style: { color: muted, padding: '10px 2px' } }, '读取中…')
+          : nodes.length === 0
+            ? h(EmptyState, {
+              title: '暂无覆盖节点',
+              hint: 'scope 登记实体后，/api/coverage-graph 会返回按 kind 分组的节点。',
+            })
+            : h('div', {
+              ref: containerRef,
+              onPointerDown: onCanvasDown,
+              onPointerMove: onCanvasMove,
+              onPointerUp: onCanvasUp,
+              onPointerCancel: onCanvasUp,
+              style: {
+                position: 'relative',
+                flex: 1,
+                minHeight: '300px',
+                overflow: 'hidden',
+                border: '1px solid ' + line,
+                borderRadius: '8px',
+                backgroundImage: 'radial-gradient(circle, rgba(127,127,127,0.18) 1px, transparent 1px)',
+                backgroundSize: '18px 18px',
+                cursor: dragRef.current ? 'grabbing' : 'grab',
+                touchAction: 'none',
+                userSelect: 'none',
+              },
+            },
+            h('div', {
+              style: {
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                transformOrigin: '0 0',
+                transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`,
+              },
+            },
+            h('svg', {
+              width: layout.width,
+              height: layout.height,
+              // A group, not an image: the node boxes inside are interactive
+              // (each is role="button"), and role="img" would hide them.
+              role: 'group',
+              'aria-label': '资产覆盖图',
+              style: { position: 'absolute', left: 0, top: 0, overflow: 'visible' },
+            },
+            // Lanes: one per entity kind, ordered by the server's group order.
+            layout.lanes.map((lane) => {
+              const laneLabel = covClipText(lane.label, COV_GUTTER - 16)
+              const laneCounts = lane.nodeCount + ' 个'
+                + (lane.foldCount > 0 ? '（折叠 ' + lane.foldCount + '）' : '')
+                + ' · 已覆盖 ' + lane.covered + ' · 未覆盖 ' + lane.uncovered
+                + (lane.out > 0 ? ' · 范围外 ' + lane.out : '')
+              return h('g', { key: 'lane:' + lane.kind },
+                h('rect', {
+                  x: lane.x,
+                  y: lane.y,
+                  width: lane.w,
+                  height: lane.h,
+                  rx: 8,
+                  fill: 'rgba(127,127,127,0.05)',
+                  stroke: line,
+                  strokeWidth: 1,
+                }),
+                h('text', {
+                  x: lane.x + COV_GUTTER,
+                  y: lane.y + 21,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  fill: ink,
+                }, laneLabel),
+                h('text', {
+                  x: lane.x + COV_GUTTER + covTextWidth(laneLabel) + 10,
+                  y: lane.y + 21,
+                  fontSize: 10.5,
+                  fill: muted,
+                }, laneCounts))
             }),
-            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' } },
-              h(StatCard, {
-                label: '快照覆盖',
-                value: String(coverage.covered ?? 0) + ' / ' + String(coverage.total ?? 0),
-                sub: String(coverage.unit ?? 'file'),
-                bar: coverage.total > 0 ? (coverage.covered / coverage.total) : 0,
-              })))
-          : !loaded
-            ? h('div', { style: { color: muted, padding: '10px 2px' } }, '读取中…')
-            : nodes.length === 0
-              ? h(EmptyState, {
-                title: '暂无覆盖节点',
-                hint: 'scope 登记实体后，/api/coverage-graph 会返回按 kind 分组的节点。',
+            // Containment edges, drawn under the node boxes.
+            graph.edges.map((edge) => {
+              const path = coverageEdgePath(layout.positions.get(edge.from), layout.positions.get(edge.to))
+              if (!path) return null
+              const incident = selected
+                ? (edge.from === selected.id || edge.to === selected.id)
+                : false
+              return h('path', {
+                key: edge.from + '>' + edge.to + ':' + edge.relation,
+                d: path,
+                fill: 'none',
+                stroke: incident ? accent : 'rgba(127,127,127,0.45)',
+                strokeWidth: incident ? 1.8 : 1,
+                opacity: selected && !incident ? 0.3 : 1,
               })
-              : h(React.Fragment, null,
-                h('div', {
-                  style: { display: 'flex', gap: '8px', flexWrap: 'wrap', color: muted, fontSize: '11px' },
+            }),
+            // One rounded box per entity node; a fold node is a dashed pill.
+            nodes.map((node) => {
+              const box = layout.positions.get(node.id)
+              if (!box) return null
+              const isFold = node.kind === 'fold'
+              const nodeState = coverageState(node)
+              const palette = TONES[COVERAGE_META[nodeState].tone] ?? TONES.neutral
+              const isOpen = isFold && expanded.has(node.id)
+              const isSelected = selected?.id === node.id
+              const text = (isFold ? (isOpen ? '▾ ' : '▸ ') : '') + (node.label || node.id)
+              return h('g', {
+                key: node.id,
+                'data-cov-node': node.id,
+                role: 'button',
+                tabIndex: 0,
+                'aria-label': (node.label || node.id) + '：'
+                  + (isFold
+                    ? '折叠 ' + String(node.memberCount ?? '') + ' 个成员，点击展开'
+                    : COVERAGE_META[nodeState].label),
+                style: { cursor: 'pointer' },
+                onPointerDown: (event) => event.stopPropagation(),
+                onClick: (event) => {
+                  event.stopPropagation()
+                  activateNode(node)
                 },
-                h(Chip, { tone: 'green' }, '已覆盖 ' + counts.covered),
-                h(Chip, { tone: 'amber' }, '未覆盖 ' + counts.uncovered),
-                h(Chip, { tone: 'slate' }, '范围外 ' + counts.out),
-                h('span', null, '关系 ' + graph.edges.length + ' 条')),
-                groups.map((group) => {
-                  const meta = (Array.isArray(graph.groups) ? graph.groups : []).find((entry) => entry.kind === group.kind) ?? null
-                  const foldNodes = group.items.filter((node) => node.kind === 'fold' && expanded.has(node.id) && node.members)
-                  return h('section', {
-                    key: group.kind,
-                    style: {
-                      border: '1px solid ' + line,
-                      borderRadius: '8px',
-                      padding: '8px 10px',
-                      background: raised,
-                    },
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    activateNode(node)
+                  }
+                },
+              },
+              h('title', null, (node.label || node.id) + '（'
+                + (isFold
+                  ? '折叠节点，' + String(node.memberCount ?? node.members?.length ?? '') + ' 个成员'
+                  : COVERAGE_META[nodeState].label)
+                + '）'),
+              h('rect', {
+                x: box.x,
+                y: box.y,
+                width: box.w,
+                height: box.h,
+                rx: isFold ? box.h / 2 : 6,
+                fill: isFold ? 'transparent' : palette.bg,
+                stroke: isSelected ? accent : (isFold ? line : palette.border),
+                strokeWidth: isSelected ? 2 : 1,
+                strokeDasharray: isFold ? '4 3' : undefined,
+              }),
+              h('text', {
+                x: box.x + 9,
+                y: box.y + box.h / 2 + 4,
+                fontSize: 11,
+                fill: isFold ? muted : palette.text,
+              }, covClipText(text, box.w - 18)))
+            })),
+            ),
+            // An expanded fold lists the member ids the Host returned; they are
+            // not laid-out nodes, so they are never drawn as if they were.
+            expandedFolds.length > 0
+              ? h('div', {
+                style: {
+                  position: 'absolute',
+                  left: '8px',
+                  right: '8px',
+                  bottom: '8px',
+                  maxHeight: '42%',
+                  overflow: 'auto',
+                  background: surface,
+                  border: '1px solid ' + line,
+                  borderRadius: '8px',
+                  padding: '8px 10px',
+                  fontSize: '11px',
+                  boxShadow: '0 6px 18px rgba(0,0,0,0.18)',
+                },
+              },
+              expandedFolds.map((node) => h('div', { key: node.id, style: { padding: '2px 0' } },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h('span', { style: { fontWeight: 600 } }, node.label || node.id),
+                  h('span', { style: { color: muted } },
+                    '折叠 ' + String(node.members?.length ?? node.memberCount ?? 0) + ' 个'),
+                  h('span', { style: { marginLeft: 'auto', display: 'inline-flex', gap: '4px' } },
+                    h(ActionButton, { onClick: () => setSelected(node) }, '详情'),
+                    h(ActionButton, { onClick: () => toggleFold(node.id) }, '收起'))),
+                h('div', {
+                  style: {
+                    color: muted,
+                    marginTop: '4px',
+                    wordBreak: 'break-all',
+                    fontFamily: MONO_FONT,
                   },
-                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' } },
-                    h('span', { style: { fontWeight: 600 } }, meta?.label ?? group.kind),
-                    meta && meta.label !== group.kind
-                      ? h('span', { style: { color: muted, fontSize: '11px', fontFamily: MONO_FONT } }, group.kind)
-                      : null,
-                    h('span', { style: { color: muted, fontSize: '11px' } }, group.items.length + ' 个')),
-                  h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' } },
-                    group.items.map((node) => {
-                      if (node.kind === 'fold') {
-                        const isOpen = expanded.has(node.id)
-                        return h('button', {
-                          key: node.id,
-                          type: 'button',
-                          title: node.members ? '展开/收起折叠成员' : '折叠节点详情',
-                          onClick: () => {
-                            if (node.members && node.members.length > 0) toggleFold(node.id)
-                            else setSelected(node)
-                          },
-                          style: {
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '5px',
-                            maxWidth: '300px',
-                            padding: '2px 8px',
-                            borderRadius: '6px',
-                            cursor: 'pointer',
-                            fontSize: '11.5px',
-                            background: 'transparent',
-                            color: muted,
-                            border: '1px dashed ' + line,
-                          },
-                        },
-                        h('span', null, (isOpen ? '▾ ' : '▸ ') + (node.label || '折叠节点')),
-                        node.memberCount !== null ? h('span', null, '(' + node.memberCount + ')') : null)
-                      }
-                      const state = coverageState(node)
-                      const meta = COVERAGE_META[state]
-                      const palette = TONES[meta.tone]
-                      return h('button', {
-                        key: node.id,
-                        type: 'button',
-                        title: (node.label || node.id) + '（' + meta.label + '）',
-                        onClick: () => setSelected(node),
-                        style: {
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '5px',
-                          maxWidth: '280px',
-                          padding: '2px 8px',
-                          borderRadius: '6px',
-                          cursor: 'pointer',
-                          fontSize: '11.5px',
-                          background: palette.bg,
-                          color: palette.text,
-                          border: '1px solid ' + palette.border,
-                        },
-                      },
-                      h('span', { style: { width: '6px', height: '6px', borderRadius: '50%', background: 'currentColor', flexShrink: 0 } }),
-                      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, node.label || node.id))
-                    })),
-                  foldNodes.map((node) => h('div', {
-                    key: 'members-' + node.id,
-                    style: { marginTop: '6px', color: muted, fontSize: '11px', wordBreak: 'break-word' },
-                  }, '包含：' + node.members.join(' / '))))
-                })),
+                }, (node.members ?? []).join(' / ') || EM_DASH))))
+              : null
+            ),
         h(Sheet, {
           open: Boolean(selected),
           title: selected ? (selected.label || selected.id) : '覆盖节点',
@@ -3441,7 +3930,6 @@ window.__ModuleLoader__.load({
                   },
                 }, edge.relation + ' · ' + labelOf(edge.from === selected.id ? edge.to : edge.from)))))
           : null))
-      )
     }
 
     // ── Report tab ───────────────────────────────────────────────────────────
@@ -3467,7 +3955,15 @@ window.__ModuleLoader__.load({
           setText(markdown)
           setError('')
         } catch (exc) {
-          setError(exc?.status === 404 ? '报告尚未生成' : '报告读取失败：' + (exc?.message || exc))
+          // A 404 means the projection no longer exists (no task / no report),
+          // so the previous body is stale evidence: drop it instead of showing
+          // it under an error banner as if it were current.
+          if (exc?.status === 404) {
+            setText('')
+            setError('报告尚未生成')
+          } else {
+            setError('报告读取失败：' + (exc?.message || exc))
+          }
         } finally {
           setBusy(false)
           setLoaded(true)
@@ -4163,6 +4659,10 @@ window.__ModuleLoader__.load({
       const [eventsLoaded, setEventsLoaded] = React.useState(false)
       const [eventsError, setEventsError] = React.useState('')
       const [eventsUnavailable, setEventsUnavailable] = React.useState(false)
+      // A ref the Host does not know inside this task's ledger (a retest
+      // verifier session that is not ledgered yet) answers 404 on the events
+      // route. That is a "not readable yet" state, not a page failure.
+      const [eventsMissing, setEventsMissing] = React.useState(false)
       const [loadingOlder, setLoadingOlder] = React.useState(false)
       const [message, setMessage] = React.useState('')
       const [notice, setNotice] = React.useState(null)
@@ -4261,12 +4761,14 @@ window.__ModuleLoader__.load({
         appliedFocus.current = focus.nonce
       }, [focus, ledger, allRows, loaded])
 
+      // The transcript route is task-scoped: `taskId` is mandatory, because a
+      // ref is only addressable through the task whose ledger recorded it
+      // (`sessionInTask`). Without it the route answers 400.
       const fetchNewest = React.useCallback(async () => {
-        const payload = await requestJson(
-          API + '/sessions/events?ref=' + encodeURIComponent(ref) + '&before=0&limit=50',
-        )
+        const params = new URLSearchParams({ taskId, ref, before: '0', limit: '50' })
+        const payload = await requestJson(API + '/sessions/events?' + params.toString())
         return transcriptPage(payload)
-      }, [ref])
+      }, [taskId, ref])
 
       // Reset + first page whenever the ref changes, the tab becomes active again
       // or an action asks for a fresh read (`transcriptVersion`).
@@ -4277,6 +4779,7 @@ window.__ModuleLoader__.load({
         setHasMore(false)
         setEventsError('')
         setEventsUnavailable(false)
+        setEventsMissing(false)
         setEventsLoaded(false)
         setExpanded(new Set())
         if (!ref) {
@@ -4294,7 +4797,14 @@ window.__ModuleLoader__.load({
             setEvents(page.unavailable ? [] : page.rows.slice().reverse())
           } catch (exc) {
             if (cancelled) return
-            setEventsError('transcript 读取失败：' + (exc?.message || exc))
+            if (exc?.status === 404) {
+              // Not a failure of this tab: the ref has no readable host log in
+              // this task (yet). Keep the panel quiet and explain it.
+              setEventsMissing(true)
+              setEventsError('')
+            } else {
+              setEventsError('transcript 读取失败：' + (exc?.message || exc))
+            }
           } finally {
             if (!cancelled) setEventsLoaded(true)
           }
@@ -4333,10 +4843,13 @@ window.__ModuleLoader__.load({
         if (!ref || loadingOlder || !hasMore || nextBefore === null) return
         setLoadingOlder(true)
         try {
-          const payload = await requestJson(
-            API + '/sessions/events?ref=' + encodeURIComponent(ref)
-            + '&before=' + encodeURIComponent(String(nextBefore)) + '&limit=50',
-          )
+          const params = new URLSearchParams({
+            taskId,
+            ref,
+            before: String(nextBefore),
+            limit: '50',
+          })
+          const payload = await requestJson(API + '/sessions/events?' + params.toString())
           const page = transcriptPage(payload)
           if (page.unavailable) {
             setEventsUnavailable(true)
@@ -4349,7 +4862,13 @@ window.__ModuleLoader__.load({
           setHasMore(page.hasMore)
           setEventsError('')
         } catch (exc) {
-          setEventsError('更早记录读取失败：' + (exc?.message || exc))
+          if (exc?.status === 404) {
+            setEventsMissing(true)
+            setEventsError('')
+            setHasMore(false)
+          } else {
+            setEventsError('更早记录读取失败：' + (exc?.message || exc))
+          }
         } finally {
           setLoadingOlder(false)
         }
@@ -4396,7 +4915,9 @@ window.__ModuleLoader__.load({
         setBusy('message')
         setNotice(null)
         try {
-          await postJson(API + '/sessions/message', { ref, message: text })
+          // `POST /api/sessions/message` accepts exactly `{taskId, ref, message}`
+          // and rejects any other key with a 400.
+          await postJson(API + '/sessions/message', { taskId, ref, message: text })
           setMessage('')
           noticeFor('ok', '消息已发送给 ' + sessionDisplay(viewing))
           setTranscriptVersion((value) => value + 1)
@@ -4414,7 +4935,10 @@ window.__ModuleLoader__.load({
         setNotice(null)
         try {
           const reason = message.trim()
-          await postJson(API + '/sessions/interrupt', reason !== '' ? { ref, reason } : { ref })
+          // `POST /api/sessions/interrupt` accepts exactly `{taskId, ref,
+          // reason?}`; `reason` is optional, `taskId` is not.
+          const body = reason !== '' ? { taskId, ref, reason } : { taskId, ref }
+          await postJson(API + '/sessions/interrupt', body)
           noticeFor('ok', '已发送中断请求')
           setTranscriptVersion((value) => value + 1)
           void loadSessions()
@@ -4425,8 +4949,10 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // POST /api/intents/control accepts only intentId/action/mode/reason; the
-      // Host rejects any other field, so `taskId` is deliberately not sent.
+      // Verified against src/sessions.js `controlIntent`: the body accepts only
+      // `intentId/action/mode/reason` and rejects any other key with a 400, so
+      // `taskId` is deliberately not sent — the intent id already names the task
+      // that owns it (`node.taskId`).
       const runControl = async (action) => {
         if (!workerIntentId) return
         setBusy(action)
@@ -4814,7 +5340,17 @@ window.__ModuleLoader__.load({
               onClick: () => setTranscriptVersion((value) => value + 1),
             }, '重试'),
           })
-          : h(React.Fragment, null,
+          : eventsMissing
+            ? h(EmptyState, {
+              title: '该复测会话暂不可读',
+              hint: '这个 session ref 还没有进入本任务的会话台账（复测 verifier 会话正在补录），'
+                + '宿主因此暂时无法提供它的 transcript。台账补齐后点「重试」即可看到记录；'
+                + '这不影响复测本身的结论。',
+              action: h(ActionButton, {
+                onClick: () => setTranscriptVersion((value) => value + 1),
+              }, '重试'),
+            })
+            : h(React.Fragment, null,
             hasMore
               ? h('div', { style: { display: 'flex', justifyContent: 'center' } },
                 h(ActionButton, {
@@ -5575,6 +6111,17 @@ window.__ModuleLoader__.load({
         if (!findings.some((item) => item.id === selectedId)) setSelectedId(findings[0].id)
       }, [findings, selectedId])
 
+      // Switching the selected finding must never show the previous finding's
+      // rows: clear the panel first, then let the keyed poll load the new id.
+      const requestedRetestId = React.useRef('')
+      React.useEffect(() => {
+        requestedRetestId.current = selectedFindingId
+        setRetests([])
+        setActiveRetests([])
+        setRetestsError('')
+        setRetestsLoaded(false)
+      }, [selectedFindingId])
+
       const loadRetests = React.useCallback(async () => {
         if (!selectedFindingId) {
           setRetests([])
@@ -5582,26 +6129,41 @@ window.__ModuleLoader__.load({
           setRetestsLoaded(true)
           return
         }
+        const targetId = selectedFindingId
         // The history and the task's active rows are independent reads: one
         // failed route degrades only its own section.
         const results = await Promise.allSettled([
-          requestJson(API + '/retests?findingId=' + encodeURIComponent(selectedFindingId)),
+          requestJson(API + '/retests?findingId=' + encodeURIComponent(targetId)),
           requestJson(API + '/retests/active?taskId=' + encodeURIComponent(taskId)),
         ])
+        // A response for a finding the user already left is dropped instead of
+        // overwriting the new selection's (still empty) panel.
+        if (requestedRetestId.current !== targetId) return
         if (results[0].status === 'fulfilled') {
           setRetests(sortNewest(listOf(results[0].value, 'retests'), 'createdAt'))
           setRetestsError('')
         } else {
+          // Keep the panel empty on failure: the previous finding's history is
+          // not evidence for this one.
+          setRetests([])
           setRetestsError('复测记录读取失败：' + (results[0].reason?.message || results[0].reason))
         }
-        setActiveRetests(results[1].status === 'fulfilled' ? listOf(results[1].value, 'retests') : [])
+        setActiveRetests(results[1].status === 'fulfilled'
+          ? listOf(results[1].value, 'retests').filter((row) => row.findingId === targetId)
+          : [])
         setRetestsLoaded(true)
       }, [selectedFindingId, taskId])
 
       const reloadRetests = useActivePoll(active, 3000, loadRetests, selectedFindingId)
 
+      // Belt and braces: even if a stale array ever survives, only this
+      // finding's rows (or rows without an owning finding id) are rendered.
+      const selectedRetests = retests.filter(
+        (row) => row?.findingId === undefined || row?.findingId === null || row.findingId === selectedFindingId,
+      )
+
       const activeRetest = activeRetests.find((row) => row.findingId === selectedFindingId)
-        ?? retests.find((row) => row.status === 'pending' || row.status === 'running')
+        ?? selectedRetests.find((row) => row.status === 'pending' || row.status === 'running')
         ?? null
 
       const openDialog = () => {
@@ -5861,7 +6423,7 @@ window.__ModuleLoader__.load({
         !retestsLoaded && !retestsError
           ? h('div', { style: { color: muted, padding: '6px 0' } }, '读取复测记录…')
           : null,
-        retestsLoaded && retests.length === 0 && !retestsError
+        retestsLoaded && selectedRetests.length === 0 && !retestsError
           ? h(EmptyState, {
             title: '暂无复测记录',
             hint: '修复部署完成后，可发起复测并比较新旧证据。',
@@ -5870,7 +6432,7 @@ window.__ModuleLoader__.load({
               : h(ActionButton, { onClick: openDialog }, '发起复测'),
           })
           : null,
-        retests.map(renderRetest)))
+        selectedRetests.map(renderRetest)))
         : h(EmptyState, {
           title: '选择左侧一个漏洞',
           hint: '本任务发现漏洞后，可在这里查看复测记录或发起新的复测。',
@@ -6063,6 +6625,7 @@ window.__ModuleLoader__.load({
       const { active, task, onPendingChange } = props
       const taskId = task.id
       const [rows, setRows] = React.useState([])
+      const [total, setTotal] = React.useState(0)
       const [pendingCount, setPendingCount] = React.useState(null)
       const [status, setStatus] = React.useState('')
       const [page, setPage] = React.useState(1)
@@ -6075,23 +6638,43 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState(null)
       const [findings, setFindings] = React.useState({})
 
+      // `/api/approvals` is paged server-side: it answers
+      // `{approvals: <current page>, total, page, size}` (size defaults to 20 and
+      // is capped at 200). The tab therefore sends `page/size/status` and pages
+      // with the server's `total` instead of slicing a locally accumulated list.
       const load = React.useCallback(async () => {
-        const params = new URLSearchParams({ taskId })
+        const params = new URLSearchParams({
+          taskId,
+          page: String(page),
+          size: String(pageSize),
+        })
         if (status) params.set('status', status)
         try {
           const payload = await requestJson(API + '/approvals?' + params.toString())
           const nextRows = sortNewest(listOf(payload, 'approvals'), 'createdAt')
+          const nextTotal = Number.isFinite(payload?.total) ? Number(payload.total) : nextRows.length
           setRows(nextRows)
+          setTotal(nextTotal)
+          // A delete/decision can shrink the list under the current page; fold
+          // back to the last real page and let the page-keyed poll refetch.
+          const pageCount = Math.max(1, Math.ceil(nextTotal / pageSize))
+          if (page > pageCount) {
+            setPage(pageCount)
+            return
+          }
+          // The badge is task-wide, so it reads the pending total from its own
+          // `status=pending&size=1` page rather than counting the rows of the
+          // current (possibly filtered/other) page.
           let count
-          if (status === '' || status === 'pending') {
-            count = nextRows.filter((row) => row.status === 'pending').length
+          if (status === 'pending') {
+            count = nextTotal
           } else {
-            // The badge is task-wide, so a filtered view needs its own pending
-            // read instead of reporting the filtered subset.
             const pendingPayload = await requestJson(
-              API + '/approvals?taskId=' + encodeURIComponent(taskId) + '&status=pending',
+              API + '/approvals?taskId=' + encodeURIComponent(taskId) + '&status=pending&size=1',
             )
-            count = listOf(pendingPayload, 'approvals').filter((row) => row.status === 'pending').length
+            count = Number.isFinite(pendingPayload?.total)
+              ? Number(pendingPayload.total)
+              : listOf(pendingPayload, 'approvals').filter((row) => row.status === 'pending').length
           }
           setPendingCount(count)
           onPendingChange?.(count)
@@ -6101,21 +6684,17 @@ window.__ModuleLoader__.load({
         } finally {
           setLoaded(true)
         }
-      }, [taskId, status, onPendingChange])
+      }, [taskId, status, page, pageSize, onPendingChange])
 
-      const reload = useActivePoll(active, 5000, load, taskId + '|' + status)
+      const reload = useActivePoll(active, 5000, load, taskId + '|' + status + '|' + page + '|' + pageSize)
 
       React.useEffect(() => {
         setPage(1)
         setExpandedId('')
       }, [status, taskId])
 
-      const pageCount = Math.max(1, Math.ceil(rows.length / pageSize))
-      const currentPage = Math.min(page, pageCount)
-      React.useEffect(() => {
-        if (page > pageCount) setPage(pageCount)
-      }, [page, pageCount])
-      const pageRows = rows.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+      // The server already returns exactly one page: no client-side slicing.
+      const pageRows = rows
 
       const loadFinding = React.useCallback(async (findingId) => {
         if (!findingId) return
@@ -6480,9 +7059,9 @@ window.__ModuleLoader__.load({
         style: { flexShrink: 0, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
       },
       h(Pager, {
-        page: currentPage,
+        page,
         pageSize,
-        total: rows.length,
+        total,
         disabled: loaded === false,
         onPage: setPage,
         onPageSize: (value) => {
@@ -6532,11 +7111,16 @@ window.__ModuleLoader__.load({
       const [actionError, setActionError] = React.useState('')
       const [history, setHistory] = React.useState(null)
       const [showHistory, setShowHistory] = React.useState(false)
-      const [activeTab, setActiveTab] = React.useState('graph')
+      // 会话 is the default landing tab (ARTEX parity); 探索链路 (`graph`) stays
+      // one click away and is not part of TAB_VIEWS, since it renders from the
+      // snapshot instead of its own route.
+      const [activeTab, setActiveTab] = React.useState(DEFAULT_TAB)
       // Tabs are mounted lazily on first visit and then kept mounted (display
       // toggled), so filters, pages and Sheets survive switching. A tab only
-      // fetches while active, so an unvisited tab costs nothing.
-      const [visitedTabs, setVisitedTabs] = React.useState(() => new Set())
+      // fetches while active, so an unvisited tab costs nothing. The default tab
+      // is seeded as visited, otherwise the body would be blank until the user
+      // clicked its already-selected tab.
+      const [visitedTabs, setVisitedTabs] = React.useState(() => new Set([DEFAULT_TAB]))
       const openTab = (id) => {
         setActiveTab(id)
         setVisitedTabs((current) => (current.has(id) ? current : new Set([...current, id])))
@@ -6562,12 +7146,16 @@ window.__ModuleLoader__.load({
         let cancelled = false
         const loadPending = async () => {
           try {
+            // The approvals list is paged server-side, so the badge reads the
+            // pending `total` of a one-row page instead of the page length.
             const payload = await requestJson(
-              API + '/approvals?taskId=' + encodeURIComponent(activeTaskId) + '&status=pending',
+              API + '/approvals?taskId=' + encodeURIComponent(activeTaskId) + '&status=pending&size=1',
             )
             if (cancelled) return
             setPendingApprovalOverride(
-              listOf(payload, 'approvals').filter((row) => row?.status === 'pending').length,
+              Number.isFinite(payload?.total)
+                ? Number(payload.total)
+                : listOf(payload, 'approvals').filter((row) => row?.status === 'pending').length,
             )
           } catch {
             // An unmounted/erroring route is not a fabricated zero: keep the
