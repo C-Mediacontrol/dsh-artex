@@ -18,8 +18,15 @@ export const INTENT_STATES = Object.freeze([
  * Legacy intent spellings folded onto the canonical vocabulary at read time.
  * `queued` predates the eight-state model; `failed` was the old worker-error
  * state before `blocked` existed. Nothing is rewritten in bulk.
+ *
+ * The table is null-prototype on purpose: a normal object literal inherits
+ * `constructor`, `toString`, `__proto__` and would report those names as
+ * aliases. Lookups also go through `Object.hasOwn`.
  */
-const LEGACY_INTENT_STATES = Object.freeze({ queued: 'open', failed: 'blocked' })
+const LEGACY_INTENT_STATES = Object.freeze(Object.assign(Object.create(null), {
+  queued: 'open',
+  failed: 'blocked',
+}))
 
 /**
  * Map one stored intent state onto the canonical vocabulary.
@@ -27,7 +34,18 @@ const LEGACY_INTENT_STATES = Object.freeze({ queued: 'open', failed: 'blocked' }
  * @returns {unknown} canonical state, or the input when it is not a legacy alias.
  */
 export function normalizeIntentState(state) {
-  return LEGACY_INTENT_STATES[state] ?? state
+  return Object.hasOwn(LEGACY_INTENT_STATES, state) ? LEGACY_INTENT_STATES[state] : state
+}
+
+/**
+ * Whether one node is a counted observation fact. The task root is stored as a
+ * fact with `state: 'origin'`; it is context, not a conclusion, so snapshot,
+ * overview, digest and report fact counts must exclude it.
+ * @param {object|null|undefined} node - exploration node.
+ * @returns {boolean} true for a non-origin fact.
+ */
+export function isObservationFact(node) {
+  return Boolean(node) && node.kind === 'fact' && node.state !== 'origin'
 }
 
 /**

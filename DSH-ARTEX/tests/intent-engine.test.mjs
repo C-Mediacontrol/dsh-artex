@@ -129,7 +129,7 @@ test('engine 只从 open 领取：CAS 到 running，无 finish_work 落 blocked'
   assert.equal(store.getTask(task.id).status, 'done')
 })
 
-test('worker 超时落 exhausted（生产错误落 blocked）', async () => {
+test('worker error.name 为 TimeoutError 时落 exhausted', async () => {
   const { store, engine } = harness((spec) => (
     spec.label === 'explore-worker' ? Promise.reject(timeoutError()) : Promise.resolve()
   ))
@@ -143,6 +143,94 @@ test('worker 超时落 exhausted（生产错误落 blocked）', async () => {
   const settled = store.getNode(intent.id)
   assert.equal(settled.state, 'exhausted')
   assert.match(settled.payload.note, /timed out/)
+})
+
+test('worker 非超时错误落 blocked', async () => {
+  const { store, engine } = harness((spec) => (
+    spec.label === 'explore-worker' ? Promise.reject(new Error('boom')) : Promise.resolve()
+  ))
+  const task = makeTask(store)
+  const intent = buildNode({ taskId: task.id, kind: 'intent', state: 'open', payload: { summary: '报错意图' } })
+  await store.putNode(intent)
+
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  await waitFor(() => !engine.running(task.id), 'error settle')
+
+  const settled = store.getNode(intent.id)
+  assert.equal(settled.state, 'blocked')
+  assert.match(settled.payload.note, /worker error: boom/)
+})
+
+test('worker 仅 signal.reason 为 TimeoutError 时落 exhausted', async () => {
+  const originalTimeout = AbortSignal.timeout
+  // The production worker deadline is 15 minutes; an already-aborted timeout
+  // signal exercises the same branch deterministically. The thrown error is an
+  // AbortError, so only `signal.reason` can identify the timeout.
+  AbortSignal.timeout = () => AbortSignal.abort(timeoutError())
+  try {
+    const { store, engine } = harness((spec) => {
+      if (spec.label !== 'explore-worker') return Promise.resolve()
+      assert.equal(spec.signal.reason?.name, 'TimeoutError')
+      return Promise.reject(Object.assign(new Error('worker aborted'), { name: 'AbortError' }))
+    })
+    const task = makeTask(store)
+    const intent = buildNode({ taskId: task.id, kind: 'intent', state: 'open', payload: { summary: '信号超时' } })
+    await store.putNode(intent)
+
+    assert.equal(await engine.start(task.id, makeAgent()), true)
+    await waitFor(() => !engine.running(task.id), 'signal timeout settle')
+
+    assert.equal(store.getNode(intent.id).state, 'exhausted')
+  } finally {
+    AbortSignal.timeout = originalTimeout
+  }
+})
+
+test('planner activation reject：任务 failed，残留 running intent 置 stopped', async () => {
+  const { store, engine } = harness((spec) => (
+    spec.label === 'explore-planner' ? Promise.reject(new Error('planner exploded')) : Promise.resolve()
+  ))
+  const task = makeTask(store)
+  const running = buildNode({ taskId: task.id, kind: 'intent', state: 'running' })
+  await store.putNode(running)
+
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  await waitFor(() => !engine.running(task.id), 'failed settle')
+
+  const failed = store.getTask(task.id)
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.stoppedReason, /engine error: planner exploded/)
+  assert.equal(store.getNode(running.id).state, 'stopped')
+  assert.match(store.getNode(running.id).payload.note, /task failed/)
+})
+
+test('planner overview 的 facts 与 recentFacts 排除 origin', async () => {
+  const prompts = []
+  const { store, engine } = harness((spec) => {
+    if (spec.label === 'explore-planner') prompts.push(spec.prompt[0].text)
+    return Promise.resolve()
+  })
+  const task = makeTask(store)
+  await store.putNode(buildNode({
+    taskId: task.id,
+    kind: 'fact',
+    state: 'origin',
+    payload: { summary: '任务根摘要-不应出现' },
+  }))
+  await store.putNode(buildNode({
+    taskId: task.id,
+    kind: 'fact',
+    state: 'confirmed',
+    payload: { summary: '真实事实-应出现' },
+  }))
+
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  await waitFor(() => !engine.running(task.id), 'overview settle')
+
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0], /"facts": 1/)
+  assert.equal(prompts[0].includes('任务根摘要-不应出现'), false)
+  assert.equal(prompts[0].includes('真实事实-应出现'), true)
 })
 
 test('任务收尾把残留 open/running/paused 置 stopped，已结算的不动', async () => {

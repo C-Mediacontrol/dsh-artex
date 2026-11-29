@@ -1,5 +1,5 @@
 /** Model-facing kernel tools: five-node exploration graph, domain-neutral. */
-import { buildEntity, buildNode, clampInt, newId, nowIso } from './model.js'
+import { buildEntity, buildNode, clampInt, isObservationFact, newId, nowIso } from './model.js'
 import { addGoalNode, createTask } from './taskops.js'
 import { isTerminal } from './task-status.js'
 
@@ -175,7 +175,8 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           todo: task.todo,
           counts: {
             intents: count('intent'),
-            facts: count('fact'),
+            // The origin root is a fact node but task context, not a conclusion.
+            facts: nodes.filter(isObservationFact).length,
             findings: count('finding'),
             hints: count('hint'),
             digests: count('digest'),
@@ -329,6 +330,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         + 'planner loop. Use the /explore command for the same effect from the input box.',
       parameters: objectSchema({
         target: str('Directory or target description to explore.'),
+        description: str('Optional one-line task description; becomes the origin fact summary when set.'),
         goals: str('JSON array of goal statements; omit for one default goal.'),
         hints: str('JSON array of strategic hints.'),
         profile: str('Profile id; default code-audit.'),
@@ -367,6 +369,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           sessionId,
           cwd: sessionCwd(ctx, exec.agent),
           target: args.target,
+          description: typeof args.description === 'string' ? args.description : undefined,
           profileId,
           goals,
           hints,
@@ -548,10 +551,12 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
 
     {
       name: 'explore_prove_goal',
-      description: 'Planner-only: prove a goal with graph evidence, or record it as asserted (not proven).',
+      description:
+        'Planner-only: prove a goal with graph evidence, or record it as asserted (not proven). '
+        + 'Evidence must be a confirmed fact or finding of this task; origin/dismissed nodes never prove a goal.',
       parameters: objectSchema({
         goalId: str('Goal node id.'),
-        evidenceId: str('Fact or finding node id that proves the goal; required unless asserted is true.'),
+        evidenceId: str('Confirmed fact or finding node id of this task; required unless asserted is true.'),
         asserted: bool('Record the goal as asserted without evidence; asserted goals do not count as proven.'),
         evidence: str('Why the goal is proven.'),
       }, ['goalId']),
@@ -574,6 +579,14 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           const source = store.getNode(args.evidenceId)
           if (!source || source.taskId !== goal.taskId || (source.kind !== 'fact' && source.kind !== 'finding')) {
             return dump({ proven: false, error: 'evidenceId must be a fact or finding of this task' })
+          }
+          // Only confirmed observations count as proof. The task root is a
+          // `fact` with state `origin`; a dismissed conclusion is retracted.
+          if (source.state !== 'confirmed') {
+            return dump({
+              proven: false,
+              error: `evidenceId must be a confirmed fact or finding; ${source.id} is ${source.state}`,
+            })
           }
           const exists = store
             .listEdges(goal.taskId)
@@ -610,14 +623,16 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
     // ── worker tools ────────────────────────────────────────────────────
     {
       name: 'explore_claim_intent',
-      description: 'Deprecated: the engine claims open intents with a compare-and-set; this tool is a placeholder.',
+      description:
+        'Deprecated: the engine claims open intents with a compare-and-set; no tool claims intents. '
+        + 'A paused intent stays paused until a resume reopens it, and a finished task stops its residual intents.',
       parameters: objectSchema({ taskId: str('Task id.') }, ['taskId']),
       output: textOutput(),
       async execute() {
         return dump({
           intent: null,
-          note: 'Deprecated: the planner claims and runs intents through explore_run_worker, '
-            + 'which is the only supported claim path.',
+          note: 'Deprecated: intents are claimed only by the engine via compare-and-set (open → running); '
+            + 'pause parks them as paused and task finish stops them. Use explore_create_intents instead.',
         })
       },
     },

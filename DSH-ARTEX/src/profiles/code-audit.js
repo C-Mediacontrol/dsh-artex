@@ -3,6 +3,8 @@
  * domain-neutral. Entities are repository objects, the coverage unit is a
  * file, and findings are defects or risks in reviewed code.
  */
+import { isObservationFact } from '../model.js'
+
 export const codeAuditProfile = {
   id: 'code-audit',
   title: '代码库审计',
@@ -54,7 +56,7 @@ export const codeAuditProfile = {
    * @returns {string} markdown report.
    */
   report(task, snapshot) {
-    const facts = snapshot.nodes.filter((node) => node.kind === 'fact')
+    const facts = (snapshot.nodes ?? []).filter(isObservationFact)
     const findings = snapshot.nodes.filter((node) => node.kind === 'finding')
     const rank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
     const sorted = findings.slice().sort((left, right) => {

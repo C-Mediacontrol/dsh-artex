@@ -1,5 +1,5 @@
 /** Human `/explore` command: task lifecycle, goals and hints against the durable store. */
-import { buildNode, clampInt, nowIso } from './model.js'
+import { buildNode, clampInt, isObservationFact, nowIso } from './model.js'
 import { constraintLines, scopeLines } from './prompts.js'
 import { statusLabel } from './status.js'
 import { isTerminal, resolveTaskStatus } from './task-status.js'
@@ -14,7 +14,7 @@ export function registerCommands({ ctx, settings, storePromise, profiles, engine
     name: 'explore',
     description: 'Autonomous exploration engine: start, goals, hints, status, pause, resume, stop.',
     input: {
-      hint: 'start <target> [--goal "…"]… [--hint "…"]… | goal <text> | hint <text> | goals | status | pause | resume | stop',
+      hint: 'start <target> [--description "…"] [--goal "…"]… [--hint "…"]… | goal <text> | hint <text> | goals | status | pause | resume | stop',
     },
     async handler({ agent, rawInput }) {
       try {
@@ -58,7 +58,7 @@ async function start({ ctx, store, agent, positional, flags, settings, profiles,
   if (!target) {
     return {
       kind: 'error',
-      text: '用法：/explore start <目标目录> [--goal "审计点"]… [--hint "提示"]… [--rounds N] [--intents N]',
+      text: '用法：/explore start <目标目录> [--description "一句话描述"] [--goal "审计点"]… [--hint "提示"]… [--rounds N] [--intents N]',
     }
   }
 
@@ -85,6 +85,7 @@ async function start({ ctx, store, agent, positional, flags, settings, profiles,
     sessionId: agent.id,
     cwd: sessionCwd(ctx, agent),
     target,
+    description: typeof flags.description === 'string' ? flags.description : undefined,
     profileId,
     goals,
     hints,
@@ -170,7 +171,7 @@ function status(store, task, engine) {
       `轮次：${task.rounds} / ${task.budget.maxRounds}`,
       `目标：${goals.length} 个（已证明 ${goals.filter((goal) => goal.state === 'proven').length} / 未证实 ${goals.filter((goal) => goal.state === 'asserted').length}）`,
       ...goals.map((goal) => `  - [${goal.state}] ${goal.payload?.text ?? goal.id}`),
-      `意图 ${count('intent')} · 事实 ${count('fact')} · 发现 ${count('finding')} · 提示 ${count('hint')} · 压缩 ${count('digest')}`,
+      `意图 ${count('intent')} · 事实 ${nodes.filter(isObservationFact).length} · 发现 ${count('finding')} · 提示 ${count('hint')} · 压缩 ${count('digest')}`,
       `实体 ${store.listEntities(task.id).length} · 覆盖单位 ${task.profile === 'code-audit' ? 'file' : 'n/a'}`,
       todo.length ? `待办：${todo.join(' / ')}` : '',
       activities.length

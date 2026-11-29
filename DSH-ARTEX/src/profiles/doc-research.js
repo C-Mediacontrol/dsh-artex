@@ -2,6 +2,8 @@
  * Documentation-research profile: proves the kernel carries a second,
  * non-security domain without any new mechanism.
  */
+import { isObservationFact } from '../model.js'
+
 export const docResearchProfile = {
   id: 'doc-research',
   title: '文档/资料调研',
@@ -51,7 +53,7 @@ export const docResearchProfile = {
    */
   report(task, snapshot) {
     const findings = snapshot.nodes?.filter((node) => node.kind === 'finding') ?? []
-    const facts = snapshot.nodes?.filter((node) => node.kind === 'fact') ?? []
+    const facts = snapshot.nodes?.filter(isObservationFact) ?? []
     const rank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
     const sorted = findings.slice().sort((left, right) => {
       const bySeverity = (rank[left.payload?.severity] ?? 5) - (rank[right.payload?.severity] ?? 5)

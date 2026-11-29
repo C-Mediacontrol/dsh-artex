@@ -2,7 +2,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { newId, nowIso } from './model.js'
+import { isObservationFact, newId, nowIso } from './model.js'
 import { snapshotOf } from './snapshot.js'
 import { plannerPrompt, workerPrompt } from './prompts.js'
 import { compactTask } from './digest.js'
@@ -370,7 +370,7 @@ async function recordActivity(store, taskId, kind, text, intentId) {
 function progressSignature(state, store, task, profile) {
   const nodes = store.listNodes(task.id)
   const counts = {
-    facts: nodes.filter((node) => node.kind === 'fact').length,
+    facts: nodes.filter(isObservationFact).length,
     findings: nodes.filter((node) => node.kind === 'finding').length,
     entities: store.listEntities(task.id).length,
     proven: nodes.filter((node) => node.kind === 'goal' && node.state === 'proven').length,
@@ -435,7 +435,8 @@ function overviewOf(store, task) {
     todo: task.todo,
     counts: {
       intents: pick('intent').length,
-      facts: pick('fact').length,
+      // The origin root is a fact node but not an observation conclusion.
+      facts: nodes.filter(isObservationFact).length,
       findings: pick('finding').length,
       hints: pick('hint').length,
       digests: digests.length,
@@ -447,7 +448,9 @@ function overviewOf(store, task) {
       summary: node.payload?.summary,
       members: node.payload?.counts ?? null,
     })),
-    recentFacts: visible('fact').slice(-8).map((node) => ({ id: node.id, summary: node.payload?.summary })),
+    recentFacts: nodes.filter((node) => isObservationFact(node) && !hidden.has(node.id))
+      .slice(-8)
+      .map((node) => ({ id: node.id, summary: node.payload?.summary })),
     recentFindings: visible('finding').slice(-8).map((node) => ({ id: node.id, title: node.payload?.title })),
     hints: pick('hint').map((node) => node.payload?.text),
   }
@@ -456,7 +459,7 @@ function overviewOf(store, task) {
 function progressOf(store, taskId) {
   const nodes = store.listNodes(taskId)
   return {
-    facts: nodes.filter((node) => node.kind === 'fact').length,
+    facts: nodes.filter(isObservationFact).length,
     findings: nodes.filter((node) => node.kind === 'finding').length,
     entities: store.listEntities(taskId).length,
   }
@@ -530,7 +533,7 @@ async function finish(state, store, task, nextState, reason, agent, { force = fa
   if (agent) {
     const nodes = store.listNodes(task.id)
     const findings = nodes.filter((node) => node.kind === 'finding').length
-    const facts = nodes.filter((node) => node.kind === 'fact').length
+    const facts = nodes.filter(isObservationFact).length
     try {
       agent.inject({
         content: [{

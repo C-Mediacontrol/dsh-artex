@@ -26,6 +26,7 @@
 
    - `--goal` 可重复；不写时默认生成一个「探索并审计：<目录>」；
    - `--hint` 可重复，进入下一轮 planner 上下文；
+   - `--description "…"` 可选：作为任务描述，并优先成为 origin 根节点的摘要；
    - `--profile doc-research` 切换到文档调研。
 3. 运行中追加：`/explore goal <文本>`、`/explore hint <文本>`、`/explore goals`；
 4. `/explore status` 查看进展与报告路径；`/explore pause|resume|stop` 控制任务；
@@ -55,6 +56,6 @@ M4：任务存储、引擎闭环、planner→worker 层级、并发 claim 锁、
 
 - 不做 MITM 流量录制、不兼容 Postgres、不含渗透专用工具；
 - 并行 worker 由引擎按 `workers` 并发派发，不再依赖 planner 的工具调用批次；
-- 暂停会中止当前 activation 并把在跑意图退回 `queued`；重启后运行中的任务标记为 `interrupted`，用 `/explore resume` 继续；
+- 暂停会中止当前 activation 并把在跑意图置为 `paused`（不再退回 `queued`）；`/explore resume` 会把 `paused` 意图重开为 `open` 再领取。宿主重启后运行中的任务标记为 `paused`（原因 `interrupted by restart`），同样用 `/explore resume` 继续；
 - 面板轮询 2s，不推送；
 - token 预算已从配置面移除（宿主暂无 usage 计量），只保留墙钟与轮次/意图/并发预算。

@@ -3,7 +3,7 @@
  * their conclusions are folded into `digest` nodes (members stay in the store,
  * linked by `covers`), so the rendered graph keeps a workable node count.
  */
-import { buildNode, newId, nowIso } from './model.js'
+import { buildNode, isObservationFact, newId, nowIso } from './model.js'
 
 const MAX_GROUPS = 4
 const KEEP_HOT = 6
@@ -24,7 +24,7 @@ export async function compactTask(store, task, options = {}) {
   )
 
   const facts = nodes
-    .filter((node) => (node.kind === 'fact' || node.kind === 'finding') && !covered.has(node.id))
+    .filter((node) => (isObservationFact(node) || node.kind === 'finding') && !covered.has(node.id))
     .sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)))
   if (facts.length < threshold) return { created: 0 }
 
@@ -35,9 +35,9 @@ export async function compactTask(store, task, options = {}) {
     if (!node.ownerIntentId) continue
     const intent = nodes.find((candidate) => candidate.id === node.ownerIntentId)
     if (!intent || intent.kind !== 'intent') continue
-    // Only settled intents are cold enough to fold; `queued` is the legacy
-    // alias of `open` and stays active as well.
-    if (intent.state === 'open' || intent.state === 'running' || intent.state === 'paused' || intent.state === 'queued') continue
+    // Only settled intents are cold enough to fold; `open`/`running`/`paused`
+    // are still live (legacy `queued` reads as `open` before this point).
+    if (intent.state === 'open' || intent.state === 'running' || intent.state === 'paused') continue
     if (covered.has(intent.id)) continue
     if (!byOwner.has(intent.id)) byOwner.set(intent.id, { intent, members: [] })
     byOwner.get(intent.id).members.push(node)

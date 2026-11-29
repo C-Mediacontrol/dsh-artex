@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildNode } from '../src/model.js'
 import { createMemoryStore } from '../src/store.js'
-import { createTask } from '../src/taskops.js'
+import { createTask, originOf } from '../src/taskops.js'
 import { registerTools } from '../src/tools.js'
 
 const PROFILE = {
@@ -21,7 +21,7 @@ function setup() {
     settings: {},
     storePromise: Promise.resolve(store),
     profiles: { 'code-audit': PROFILE },
-    engine: { running: () => false },
+    engine: { start: async () => false, running: () => false },
   }
   registerTools(state)
   return { store, definitions }
@@ -196,5 +196,90 @@ test('explore_run_worker 仍是废弃占位，不领取任何 intent', async () 
   const claim = await call(definitions, 'explore_claim_intent', { taskId: task.id }, 'worker-2')
   assert.equal(claim.intent, null)
   assert.match(claim.note, /Deprecated/)
+  assert.match(claim.note, /compare-and-set/)
   assert.equal(store.getNode(intent).state, 'open')
+})
+
+test('explore_prove_goal 拒绝 origin/dismissed 作为证据，不写 proves 边、不置 proven', async () => {
+  const { store, definitions } = setup()
+  const task = await makeTask(store)
+  const goal = store.listNodes(task.id).find((node) => node.kind === 'goal')
+  const origin = originOf(store, task.id)
+
+  const rejected = await call(definitions, 'explore_prove_goal', {
+    goalId: goal.id,
+    evidenceId: origin.id,
+  }, 'planner-1')
+  assert.equal(rejected.proven, false)
+  assert.match(rejected.error, /confirmed/)
+  assert.equal(store.getNode(goal.id).state, 'open')
+  assert.equal(store.listEdges(task.id).some((edge) => edge.relation === 'proves'), false)
+
+  const dismissed = buildNode({
+    taskId: task.id,
+    kind: 'fact',
+    state: 'dismissed',
+    payload: { summary: '已撤回的结论' },
+  })
+  await store.putNode(dismissed)
+  const dismissedOut = await call(definitions, 'explore_prove_goal', {
+    goalId: goal.id,
+    evidenceId: dismissed.id,
+  }, 'planner-1')
+  assert.equal(dismissedOut.proven, false)
+  assert.match(dismissedOut.error, /confirmed/)
+  assert.equal(store.listEdges(task.id).some((edge) => edge.relation === 'proves'), false)
+
+  // A confirmed fact is still a valid proof.
+  const confirmed = buildNode({
+    taskId: task.id,
+    kind: 'fact',
+    state: 'confirmed',
+    payload: { summary: '可证明目标的观察' },
+  })
+  await store.putNode(confirmed)
+  const proven = await call(definitions, 'explore_prove_goal', {
+    goalId: goal.id,
+    evidenceId: confirmed.id,
+  }, 'planner-1')
+  assert.equal(proven.proven, true)
+  assert.deepEqual(proven.provesEdge, { from: confirmed.id, to: goal.id })
+  assert.equal(store.getNode(goal.id).state, 'proven')
+  assert.equal(
+    store.listEdges(task.id).some((edge) => edge.relation === 'proves'
+      && edge.from === confirmed.id
+      && edge.to === goal.id),
+    true,
+  )
+})
+
+test('explore_overview 的事实计数排除 origin', async () => {
+  const { store, definitions } = setup()
+  const task = await makeTask(store)
+
+  const empty = await call(definitions, 'explore_overview', { taskId: task.id }, 's1')
+  assert.equal(empty.counts.facts, 0)
+
+  await store.putNode(buildNode({
+    taskId: task.id,
+    kind: 'fact',
+    state: 'confirmed',
+    payload: { summary: '真实观察' },
+  }))
+  const counted = await call(definitions, 'explore_overview', { taskId: task.id }, 's1')
+  assert.equal(counted.counts.facts, 1)
+})
+
+test('explore_start 的 description 进入 buildTask 并成为 origin summary', async () => {
+  const { store, definitions } = setup()
+  const out = await call(definitions, 'explore_start', {
+    target: 'fixtures/chain-demo',
+    description: '审计上传链路',
+    goals: JSON.stringify(['审计上传']),
+  }, 's_owner')
+
+  assert.equal(out.started, false)
+  const task = store.getTask(out.taskId)
+  assert.equal(task.description, '审计上传链路')
+  assert.equal(originOf(store, task.id).payload.summary, '审计上传链路')
 })

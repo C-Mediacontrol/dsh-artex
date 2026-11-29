@@ -21,17 +21,28 @@ function intentRow(overrides = {}) {
  * Table-backed domain look-alike so the persistent `createStore` CAS is
  * exercised, not only the memory store. Tables keep their rows reachable so a
  * test can prove that read normalization never rewrites storage.
+ * @param {object} [options] - `asyncPut` publishes rows after a tick, exposing
+ *   any read-check-write interleaving between concurrent CAS calls.
  * @returns {object} fake domain.
  */
-function createFakeDomain() {
+function createFakeDomain({ asyncPut = false } = {}) {
   const tables = new Map()
   const table = (name) => {
     if (!tables.has(name)) tables.set(name, new Map())
     const rows = tables.get(name)
     return {
       put(key, value) {
-        rows.set(key, value)
-        return value
+        if (!asyncPut) {
+          rows.set(key, value)
+          return value
+        }
+        // Publish asynchronously so two readers can observe the old row.
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            rows.set(key, value)
+            resolve(value)
+          }, 1)
+        })
       },
       get(key) {
         return rows.get(key)
@@ -44,8 +55,8 @@ function createFakeDomain() {
   return { table, close() {} }
 }
 
-async function openPersistentStore() {
-  const domain = createFakeDomain()
+async function openPersistentStore(options) {
+  const domain = createFakeDomain(options)
   const store = await openStore({ storageDomain: { open: async () => domain } })
   return { store, domain, raw: (table, key) => domain.table(table).get(key) }
 }
@@ -93,6 +104,47 @@ test('并发 CAS：恰好一个调用者返回 true', async () => {
     ])
     assert.equal(results.filter(Boolean).length, 1)
     assert.equal(store.getNode('race').payload.owner, results[0] ? 'a' : 'b')
+  }
+})
+
+test('持久 CAS 串行化：异步发布 put 时并发仍只有一个 true', async () => {
+  // Without the store-level queue, every caller reads `open` before the first
+  // asynchronous put lands, so all of them would report success.
+  const { store } = await openPersistentStore({ asyncPut: true })
+  await store.putNode(intentRow({ id: 'slow_race' }))
+
+  const results = await Promise.all(
+    Array.from({ length: 5 }, (_, index) => store.compareAndSetIntent(
+      'slow_race',
+      'open',
+      'running',
+      { payload: { owner: `w${index}` } },
+    )),
+  )
+  assert.equal(results.filter(Boolean).length, 1)
+  const winner = results.findIndex(Boolean)
+  assert.equal(store.getNode('slow_race').payload.owner, `w${winner}`)
+  assert.equal(store.getNode('slow_race').state, 'running')
+})
+
+test('CAS patch 拒绝 id/kind/taskId 身份字段，且不落盘', async () => {
+  const stores = [await createMemoryStore(), (await openPersistentStore()).store]
+  for (const store of stores) {
+    await store.putNode(intentRow({ id: 'guard', taskId: 't1', kind: 'intent' }))
+    for (const patch of [{ id: 'hijacked' }, { kind: 'goal' }, { taskId: 't2' }]) {
+      assert.equal(await store.compareAndSetIntent('guard', 'open', 'running', patch), false)
+    }
+    const row = store.getNode('guard')
+    assert.equal(row.id, 'guard')
+    assert.equal(row.kind, 'intent')
+    assert.equal(row.taskId, 't1')
+    assert.equal(row.state, 'open')
+
+    // A non-identity patch still advances the claim.
+    assert.equal(await store.compareAndSetIntent('guard', 'open', 'running', {
+      payload: { claimedBy: 'engine' },
+    }), true)
+    assert.equal(store.getNode('guard').state, 'running')
   }
 })
 
@@ -151,6 +203,11 @@ test('旧 queued/failed 读时为 open/blocked（内存 store）', async () => {
   assert.equal(store.listNodes('t1').find((node) => node.id === 'f').state, 'blocked')
   assert.equal(normalizeIntentState('queued'), 'open')
   assert.equal(normalizeIntentState('exhausted'), 'exhausted')
+  // Prototype names are not aliases: the legacy table has a null prototype and
+  // lookups use `Object.hasOwn`.
+  for (const key of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+    assert.equal(normalizeIntentState(key), key)
+  }
   // A canonical state is returned unchanged.
   await store.putNode(intentRow({ id: 'c', state: 'running' }))
   assert.equal(store.getNode('c').state, 'running')

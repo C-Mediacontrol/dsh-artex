@@ -1,4 +1,5 @@
 /** Compact task snapshot shared by the panel route and future report output. */
+import { isObservationFact } from './model.js'
 
 /**
  * Project one task's graph into the bounded shape the panel renders.
@@ -52,7 +53,8 @@ export function snapshotOf(store, task, profile) {
     })),
     counts: {
       intents: pick('intent').length,
-      facts: pick('fact').length,
+      // The origin root is a fact node but task context, not a conclusion.
+      facts: nodes.filter(isObservationFact).length,
       findings: pick('finding').length,
       hints: pick('hint').length,
       digests: pick('digest').length,
@@ -67,7 +69,8 @@ export function snapshotOf(store, task, profile) {
     intents: pick('intent')
       .slice(-20)
       .map((node) => ({ id: node.id, state: node.state, summary: node.payload?.summary ?? node.id })),
-    facts: pick('fact')
+    facts: nodes
+      .filter(isObservationFact)
       .slice(-10)
       .map((node) => ({ id: node.id, summary: node.payload?.summary ?? '' })),
     findings: pick('finding')
