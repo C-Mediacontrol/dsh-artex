@@ -38,6 +38,7 @@ import {
   transcriptFrom,
 } from './sessions.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
+import { genericProfile } from './profiles/generic.js'
 import { docResearchProfile } from './profiles/doc-research.js'
 import { assetCoverageIndex, coverageGraph, entityKindOrder, taskCoverage } from './coverage.js'
 import { NODES_PAGE_DEFAULT_SIZE, NODES_PAGE_MAX_SIZE, nodesPage } from './nodes-page.js'
@@ -68,7 +69,11 @@ export const DEFAULTS = {
   noProgressRounds: 3,
 }
 
-const PROFILES = { 'code-audit': codeAuditProfile, 'doc-research': docResearchProfile }
+const PROFILES = {
+  'code-audit': codeAuditProfile,
+  'doc-research': docResearchProfile,
+  generic: genericProfile,
+}
 
 /**
  * Render a task's report from the current graph.

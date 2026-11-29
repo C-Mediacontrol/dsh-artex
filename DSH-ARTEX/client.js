@@ -7872,7 +7872,7 @@ window.__ModuleLoader__.load({
               'aria-label': 'Profile',
               onChange: (event) => update('profile', event.target.value),
               style: fieldStyle,
-            }, (config?.profiles ?? [{ id: 'code-audit', title: '代码审计' }, { id: 'doc-research', title: '文档调研' }])
+            }, (config?.profiles ?? [{ id: 'code-audit', title: '代码审计' }, { id: 'doc-research', title: '文档调研' }, { id: 'generic', title: '通用任务' }])
               .map((profile) => h('option', { key: profile.id, value: profile.id }, profile.title))),
           h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px' } },
             h('label', { style: labelStyle }, '轮数',
