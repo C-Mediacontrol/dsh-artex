@@ -7,6 +7,8 @@
  * No shipped package is imported: a linked plugin resolves only its own files,
  * so the spec and tool definitions are hand-built to the documented shapes.
  */
+import { normalizeTask } from './task-status.js'
+
 const looseJson = {
   parse(value) {
     return value
@@ -92,10 +94,10 @@ function createStore(domain) {
       return tasks.put(task.id, task)
     },
     getTask(id) {
-      return tasks.get(id)
+      return normalizeTask(tasks.get(id))
     },
     listTasks() {
-      return [...tasks.entries()].map(([, value]) => value)
+      return [...tasks.entries()].map(([, value]) => normalizeTask(value))
     },
     taskForSession(sessionId) {
       if (!sessionId) return undefined
@@ -184,9 +186,11 @@ export function createMemoryStore() {
       return row == null ? [] : [row]
     },
     putTask: (row) => (table('tasks').set(row.id, row), row),
-    getTask: (id) => table('tasks').get(id),
-    listTasks: () => list('tasks'),
-    taskForSession: (sessionId) => (sessionId ? list('tasks', (row) => row.sessionId === sessionId)[0] : undefined),
+    getTask: (id) => normalizeTask(table('tasks').get(id)),
+    listTasks: () => list('tasks').map(normalizeTask),
+    taskForSession: (sessionId) => (sessionId
+      ? normalizeTask(list('tasks', (row) => row.sessionId === sessionId)[0])
+      : undefined),
     putNode: (row) => (table('nodes').set(row.id, row), row),
     getNode: (id) => table('nodes').get(id),
     listNodes: (taskId) => list('nodes', (row) => row.taskId === taskId),

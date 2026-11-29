@@ -35,6 +35,11 @@ export function clampInt(value, fallback, min, max) {
 
 /**
  * Build one task record.
+ *
+ * `status` is the persisted coarse lifecycle; `paused` and `queued` are
+ * independent bits, and `running` is derived from the live engine run. `state`
+ * is kept only as a compatibility mirror for serializers written before the
+ * derived-status model.
  * @param {object} input - creation input.
  * @returns {object} task record.
  */
@@ -46,7 +51,15 @@ export function buildTask(input) {
     cwd: input.cwd ?? null,
     profile: input.profile,
     target: input.target,
-    state: 'running',
+    description: input.description ?? '',
+    constraints: input.constraints ?? [],
+    scope: input.scope ?? [],
+    status: 'created',
+    paused: false,
+    queued: false,
+    // Compatibility mirror only; engine transitions keep it aligned with the
+    // derived display status for old snapshot/report readers.
+    state: 'created',
     budget: input.budget,
     rounds: 0,
     todo: [],

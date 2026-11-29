@@ -13,6 +13,9 @@ export async function createTask(store, spec) {
     cwd: spec.cwd ?? null,
     profile: spec.profileId,
     target: spec.target,
+    description: spec.description,
+    constraints: spec.constraints,
+    scope: spec.scope,
     budget: spec.budget,
   })
   await store.putTask(task)

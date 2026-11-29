@@ -1,5 +1,7 @@
 /** Human `/explore` command: task lifecycle, goals and hints against the durable store. */
 import { buildNode, clampInt, nowIso } from './model.js'
+import { statusLabel } from './status.js'
+import { isTerminal, resolveTaskStatus } from './task-status.js'
 import { createTask } from './taskops.js'
 
 /**
@@ -40,10 +42,10 @@ async function run({ ctx, store, agent, rawInput, settings, profiles, engine }) 
   if (subcommand === 'goal') return addGoal({ store, agent, task, engine, text: positional.join(' ').trim() })
   if (subcommand === 'hint') return addHint({ store, agent, task, engine, text: positional.join(' ').trim() })
   if (subcommand === 'goals') return listGoals(store, task)
-  if (subcommand === 'status') return status(store, task)
-  if (subcommand === 'pause') return transition({ store, task, engine, next: 'paused', agent })
-  if (subcommand === 'resume') return transition({ store, task, engine, next: 'running', agent })
-  if (subcommand === 'stop') return transition({ store, task, engine, next: 'stopped', agent })
+  if (subcommand === 'status') return status(store, task, engine)
+  if (subcommand === 'pause') return pauseTask({ store, task, engine, agent })
+  if (subcommand === 'resume') return resumeTask({ store, task, engine, agent })
+  if (subcommand === 'stop') return stopTask({ store, task, engine, agent })
   return {
     kind: 'error',
     text: `未知子命令 ${subcommand}；可用：start | goal | hint | goals | status | pause | resume | stop`,
@@ -91,7 +93,13 @@ async function start({ ctx, store, agent, positional, flags, settings, profiles,
   const task = created.task
   const createdGoals = created.goals
 
-  engine.start(task.id, agent)
+  const started = await engine.start(task.id, agent)
+  if (!started) {
+    const latest = store.getTask(task.id)
+    if (latest && !isTerminal(latest) && !latest.paused) {
+      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
+    }
+  }
   const informed = inform(agent, taskContext(task, createdGoals, hints), 'task-started')
   const kicked = kickoff(agent, task, createdGoals, ctx)
 
@@ -105,7 +113,9 @@ async function start({ ctx, store, agent, positional, flags, settings, profiles,
       ...createdGoals.map((goal, index) => `  ${index + 1}. ${goal.text}`),
       hints.length ? `提示（${hints.length}）：${hints.join(' / ')}` : '',
       `预算：${budget.maxRounds} 轮 / ${budget.maxIntents} 意图 / ${budget.workers} worker`,
-      '引擎已启动：planner 子会话正在规划第一批意图。',
+      started
+        ? '引擎已启动：planner 子会话正在规划第一批意图。'
+        : '引擎未启动（任务已排队）；可用 /explore resume 再次唤醒。',
       kicked.ok
         ? `已唤醒第一轮对话（agent ${kicked.status}，模型 ${kicked.model}）。`
         : `唤醒第一轮失败：${kicked.error}`,
@@ -142,11 +152,12 @@ function listGoals(store, task) {
   }
 }
 
-function status(store, task) {
+function status(store, task, engine) {
   const nodes = store.listNodes(task.id)
   const count = (kind) => nodes.filter((node) => node.kind === kind).length
   const goals = nodes.filter((node) => node.kind === 'goal')
   const todo = Array.isArray(task.todo) ? task.todo : []
+  const derived = resolveTaskStatus(task, engine.running(task.id))
   const activities = store
     .listActivities(task.id)
     .sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)))
@@ -154,7 +165,7 @@ function status(store, task) {
   return {
     kind: 'success',
     text: [
-      `任务：${task.id}（${task.state}）`,
+      `任务：${task.id}（${derived} · ${statusLabel('task', derived)}）`,
       `目标目录：${task.target}`,
       `轮次：${task.rounds} / ${task.budget.maxRounds}`,
       `目标：${goals.length} 个（已证明 ${goals.filter((goal) => goal.state === 'proven').length} / 未证实 ${goals.filter((goal) => goal.state === 'asserted').length}）`,
@@ -171,42 +182,104 @@ function status(store, task) {
   }
 }
 
+/**
+ * Resurrect one terminal task so a new goal or an explicit resume can run it.
+ * Non-terminal tasks are returned unchanged.
+ * @param {object} store - kernel store.
+ * @param {object} task - task record.
+ * @returns {Promise<object>} current or revived task.
+ */
+export async function reviveTerminalTask(store, task) {
+  const current = store.getTask(task.id) ?? task
+  if (!isTerminal(current)) return current
+  const revived = {
+    ...current,
+    status: 'created',
+    paused: false,
+    queued: false,
+    stoppedReason: null,
+    state: 'created',
+    updatedAt: nowIso(),
+  }
+  await store.putTask(revived)
+  return revived
+}
+
 async function wake({ store, engine, task, agent }) {
   const current = store.getTask(task.id)
   if (!current) return
-  const terminal = ['done', 'stopped', 'failed', 'interrupted'].includes(current.state)
-  if (terminal) {
-    await store.putTask({ ...current, state: 'running', stoppedReason: null, updatedAt: nowIso() })
+  if (isTerminal(current)) await reviveTerminalTask(store, current)
+  // A paused task only receives the notification; /explore resume starts it.
+  else if (current.paused) return
+  await engine.start(task.id, agent)
+  if (!engine.running(task.id)) {
+    const latest = store.getTask(task.id)
+    if (latest && !isTerminal(latest) && !latest.paused) {
+      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
+    }
   }
-  if (!engine.running(task.id)) engine.start(task.id, agent)
 }
 
-async function transition({ store, task, engine, next, agent }) {
-  if (next === 'running' && agent) {
-    if (!engine.running(task.id)) engine.start(task.id, agent)
-    if (task.state === 'running') return { kind: 'success', text: '任务已在运行；引擎已重新挂载' }
+async function pauseTask({ store, task, engine, agent }) {
+  const current = store.getTask(task.id) ?? task
+  const was = resolveTaskStatus(current, engine.running(task.id))
+  if (isTerminal(current)) {
+    return { kind: 'error', text: `任务已结束（${current.status}），无需暂停` }
   }
-  if (task.state === next) return { kind: 'success', text: `任务已处于 ${next} 状态` }
-  const updated = {
-    ...task,
-    state: next,
-    stoppedReason: next === 'stopped' ? 'user' : null,
+  if (was === 'paused') return { kind: 'success', text: '任务已处于 paused 状态' }
+  await engine.pause(task.id)
+  inform(agent, `（探索引擎）任务 ${task.id} 已暂停。`, 'task-paused')
+  return { kind: 'success', text: `任务状态：${was} → paused` }
+}
+
+async function resumeTask({ store, task, engine, agent }) {
+  const current = store.getTask(task.id) ?? task
+  const was = resolveTaskStatus(current, engine.running(task.id))
+  if (was === 'running') return { kind: 'success', text: '任务已在运行；引擎已重新挂载' }
+
+  const revived = isTerminal(current)
+  const base = {
+    ...current,
+    status: revived ? 'created' : (current.status ?? 'created'),
+    paused: false,
+    queued: false,
+    stoppedReason: revived ? null : current.stoppedReason,
+    state: revived ? 'created' : current.state,
     updatedAt: nowIso(),
   }
-  await store.putTask(updated)
+  await store.putTask(base)
+  await engine.start(task.id, agent)
 
-  let reportPath = null
-  if (next === 'paused') {
-    engine.pause(task.id)
-  } else if (next === 'stopped') {
-    engine.stop(task.id)
-    reportPath = await engine.finalize(task.id, 'stopped', 'user')
+  // No engine run means the task waits in the queue until a session is free.
+  if (!engine.running(task.id)) {
+    const latest = store.getTask(task.id)
+    if (latest && !isTerminal(latest) && !latest.paused) {
+      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
+    }
   }
-  inform(agent, `（探索引擎）任务 ${task.id} 状态变为 ${next}。`, `task-${next}`)
 
+  const next = resolveTaskStatus(store.getTask(task.id) ?? base, engine.running(task.id))
+  inform(agent, `（探索引擎）任务 ${task.id} 已恢复：${next}。`, 'task-resumed')
+  return { kind: 'success', text: `任务状态：${was} → ${next}` }
+}
+
+async function stopTask({ store, task, engine, agent }) {
+  const current = store.getTask(task.id) ?? task
+  const was = resolveTaskStatus(current, engine.running(task.id))
+  if (isTerminal(current)) {
+    return {
+      kind: 'success',
+      text: `任务已结束（${current.status}）` + (current.reportPath ? `\n报告：${current.reportPath}` : ''),
+    }
+  }
+  engine.stop(task.id)
+  const reportPath = await engine.finalize(task.id, 'done', 'user')
+  const stopped = store.getTask(task.id) ?? current
+  inform(agent, `（探索引擎）任务 ${task.id} 已结束：done（user）。`, 'task-done')
   return {
     kind: 'success',
-    text: `任务状态：${task.state} → ${next}` + (reportPath ? `\n报告：${reportPath}` : ''),
+    text: `任务状态：${was} → ${resolveTaskStatus(stopped, false)}`
+      + (reportPath ? `\n报告：${reportPath}` : ''),
   }
 }
 
@@ -219,7 +292,7 @@ async function transition({ store, task, engine, next, agent }) {
  *   message the client renders like a user prompt.
  * @returns {object} frozen user message.
  */
-function userMessage(text, source) {
+export function userMessage(text, source) {
   const content = Object.freeze([Object.freeze({ type: 'text', text })])
   return Object.freeze({
     id: crypto.randomUUID(),

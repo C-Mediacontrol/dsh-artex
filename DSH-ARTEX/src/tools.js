@@ -388,7 +388,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           budget,
           source: 'model',
         })
-        engine.start(created.task.id, exec.agent)
+        await engine.start(created.task.id, exec.agent)
 
         return dump({
           started: true,

@@ -2,16 +2,17 @@
 import { openStore } from './store.js'
 import { createEngine } from './engine.js'
 import { registerTools } from './tools.js'
-import { registerCommands } from './commands.js'
+import { registerCommands, reviveTerminalTask, userMessage } from './commands.js'
 import { snapshotOf } from './snapshot.js'
-import { nowIso } from './model.js'
+import { buildEntity, buildNode, nowIso } from './model.js'
+import { isTerminal } from './task-status.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
 
 /** Cordis plugin name. */
 export const name = 'dsh-explore'
 /** Services this plugin needs before it can activate. */
-export const inject = ['storageDomain', 'tools', 'commands', 'subagents']
+export const inject = ['storageDomain', 'tools', 'commands', 'subagents', 'agents']
 
 /** Defaults; a row's `config` overrides them at mount time. */
 export const DEFAULTS = {
@@ -53,9 +54,15 @@ function taskSummary(store, task) {
   return {
     id: task.id,
     sessionId: task.sessionId,
+    status: task.status,
+    paused: task.paused === true,
+    queued: task.queued === true,
     state: task.state,
     target: task.target,
+    description: task.description ?? '',
     profile: task.profile,
+    constraints: Array.isArray(task.constraints) ? task.constraints : [],
+    scope: Array.isArray(task.scope) ? task.scope : [],
     rounds: task.rounds,
     budget: task.budget,
     counts: snapshot?.counts ?? null,
@@ -119,11 +126,12 @@ export function apply(ctx, config) {
     ctx.logger?.error?.(`[dsh-explore] storage unavailable: ${error?.message ?? error}`)
   })
 
-  // Restart reconciliation: a task left running when the host stopped becomes
-  // `interrupted`, and any claim still marked `running` returns to `queued` so
-  // it can be dispatched again by `/explore resume`.
+  // Restart reconciliation: a task that was live when the host stopped cannot
+  // keep a derived `running` status (the engine run table is empty), so it is
+  // paused at `created` and any claim still marked `running` returns to
+  // `queued` for the next `/explore resume`.
   state.storePromise.then(async (store) => {
-    let interrupted = 0
+    let paused = 0
     for (const task of store.listTasks()) {
       let changed = false
       for (const node of store.listNodes(task.id)) {
@@ -132,20 +140,24 @@ export function apply(ctx, config) {
           changed = true
         }
       }
-      if (task.state === 'running') {
+      const wasLive = task.state === 'running' || task.state === 'paused' || task.state === 'interrupted'
+      if (!isTerminal(task) && (wasLive || task.paused === true)) {
         await store.putTask({
           ...task,
-          state: 'interrupted',
-          stoppedReason: 'interrupted by restart',
+          status: 'created',
+          paused: true,
+          queued: false,
+          state: 'created',
+          stoppedReason: task.paused === true ? (task.stoppedReason ?? null) : 'interrupted by restart',
           updatedAt: nowIso(),
         })
-        interrupted += 1
+        paused += 1
       } else if (changed) {
         await store.putTask({ ...task, updatedAt: nowIso() })
       }
     }
-    if (interrupted > 0) {
-      ctx.logger?.warn?.(`[dsh-explore] ${interrupted} task(s) marked interrupted after restart`)
+    if (paused > 0) {
+      ctx.logger?.warn?.(`[dsh-explore] ${paused} task(s) paused after restart`)
     }
   }).catch((error) => {
     ctx.logger?.error?.(`[dsh-explore] reconciliation failed: ${error?.message ?? error}`)
@@ -251,6 +263,22 @@ export function apply(ctx, config) {
         }
       },
     }), 'dsh-explore: task list route')
+
+    // ── task-detail write routes ─────────────────────────────────────────
+    // The webserver serves `resource` routes for GET/HEAD only, so these
+    // mutations use `handler` routes and read the JSON body themselves.
+    registerJsonPost(scoped, '/dsh-explore/api/goals', 'goals', async (body) => {
+      const store = await state.storePromise
+      return applyGoalAction(state, store, body)
+    })
+    registerJsonPost(scoped, '/dsh-explore/api/constraints', 'constraints', async (body) => {
+      const store = await state.storePromise
+      return applyConstraintAction(state, store, body)
+    })
+    registerJsonPost(scoped, '/dsh-explore/api/scope', 'scope', async (body) => {
+      const store = await state.storePromise
+      return applyScopeAction(state, store, body)
+    })
   })
 
   ctx.effect(() => () => {
@@ -260,4 +288,343 @@ export function apply(ctx, config) {
   registerTools(state)
   registerCommands(state)
   ctx.logger?.info?.('[dsh-explore] mounted')
+}
+
+/** Largest JSON body accepted by a task-detail write route. */
+const MAX_BODY_BYTES = 256 * 1024
+
+/**
+ * Build an error carrying the HTTP status the route should answer.
+ * @param {number} status - HTTP status.
+ * @param {string} message - client-facing message.
+ * @returns {Error} tagged error.
+ */
+function httpError(status, message) {
+  const error = new Error(message)
+  error.status = status
+  return error
+}
+
+/**
+ * Write one JSON response with no-store caching.
+ * @param {import('node:http').ServerResponse} response - response.
+ * @param {number} status - HTTP status.
+ * @param {unknown} payload - JSON-serializable body.
+ * @returns {void}
+ */
+function sendJson(response, status, payload) {
+  if (response.headersSent) {
+    response.end()
+    return
+  }
+  const text = JSON.stringify(payload)
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(text),
+  })
+  response.end(text)
+}
+
+/**
+ * Read and parse one JSON request body.
+ * @param {import('node:http').IncomingMessage} request - request.
+ * @returns {Promise<object>} parsed body; empty bodies become `{}`.
+ */
+function readJsonBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    let tooLarge = false
+    request.on('data', (chunk) => {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        // Keep draining so the 413 response can still be written; do not
+        // buffer the oversized remainder.
+        tooLarge = true
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (tooLarge) {
+        reject(httpError(413, 'request body too large'))
+        return
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (raw === '') {
+        resolve({})
+        return
+      }
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        reject(httpError(400, 'invalid JSON body'))
+      }
+    })
+    request.on('error', (error) => reject(error))
+  })
+}
+
+/**
+ * Register one POST-only JSON route.
+ * @param {object} scoped - webserver-scoped context.
+ * @param {string} path - exact route path.
+ * @param {string} label - route label for the effect message.
+ * @param {(body: object) => Promise<object>} handle - body handler.
+ * @returns {void}
+ */
+function registerJsonPost(scoped, path, label, handle) {
+  scoped.effect(() => scoped.webServer.register({
+    kind: 'exact',
+    path,
+    handler: async (request, response) => {
+      try {
+        if (request.method !== 'POST') {
+          response.setHeader('allow', 'POST')
+          sendJson(response, 405, { error: 'method not allowed' })
+          return
+        }
+        let body
+        try {
+          body = await readJsonBody(request)
+        } catch (error) {
+          sendJson(response, Number(error?.status) || 400, { error: String(error?.message ?? error) })
+          return
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(response, 400, { error: 'body must be a JSON object' })
+          return
+        }
+        sendJson(response, 200, await handle(body))
+      } catch (error) {
+        sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
+      }
+    },
+  }), `dsh-explore: ${label} route`)
+}
+
+/**
+ * Resolve the task named by a write body.
+ * @param {object} store - kernel store.
+ * @param {unknown} taskId - body taskId.
+ * @returns {object} task record.
+ */
+function requireTask(store, taskId) {
+  if (typeof taskId !== 'string' || taskId.trim() === '') {
+    throw httpError(400, 'taskId is required')
+  }
+  const task = store.getTask(taskId)
+  if (!task) throw httpError(404, `unknown task ${taskId}`)
+  return task
+}
+
+/**
+ * Validate one action value.
+ * @param {unknown} value - body action.
+ * @param {string[]} allowed - accepted actions.
+ * @returns {string} the validated action.
+ */
+function requireAction(value, allowed) {
+  const action = typeof value === 'string' ? value : ''
+  if (!allowed.includes(action)) {
+    throw httpError(400, `action must be one of ${allowed.join(', ')}`)
+  }
+  return action
+}
+
+/**
+ * Look up the live agent of a task session, when the host still holds one.
+ * @param {object} ctx - plugin context.
+ * @param {object} task - task record.
+ * @returns {object|null} agent handle.
+ */
+function taskAgent(ctx, task) {
+  if (!task?.sessionId) return null
+  try {
+    return ctx?.agents?.get?.(task.sessionId) ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Push one notification into the task session without reviving it.
+ * @param {object} ctx - plugin context.
+ * @param {object} task - task record.
+ * @param {string} text - message text.
+ * @param {string} form - source form.
+ * @returns {boolean} whether the notification was delivered.
+ */
+function notifyTask(ctx, task, text, form) {
+  const agent = taskAgent(ctx, task)
+  if (!agent) return false
+  try {
+    agent.inject(userMessage(text, { kind: 'explore', form }))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Add, edit or delete one goal. Add/edit also resurrect a terminal task and
+ * wake the engine; delete only notifies the task session.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} body - `{taskId, action, goalId?, text?}`.
+ * @returns {Promise<object>} JSON result.
+ */
+async function applyGoalAction(state, store, body) {
+  const task = requireTask(store, body.taskId)
+  const action = requireAction(body.action, ['add', 'edit', 'delete'])
+  const text = typeof body.text === 'string' ? body.text.trim() : ''
+
+  let goal = null
+  if (action !== 'add') {
+    const goalId = typeof body.goalId === 'string' ? body.goalId : ''
+    if (!goalId) throw httpError(400, 'goalId is required')
+    goal = store.getNode(goalId)
+    if (!goal || goal.kind !== 'goal' || goal.taskId !== task.id) {
+      throw httpError(404, `unknown goal ${goalId}`)
+    }
+  }
+
+  if (action === 'delete') {
+    const removed = {
+      ...goal,
+      state: 'abandoned',
+      payload: { ...goal.payload, deletedAt: nowIso() },
+      updatedAt: nowIso(),
+    }
+    await store.putNode(removed)
+    notifyTask(
+      state.ctx,
+      task,
+      `（探索引擎）用户删除了目标：${goal.payload?.text ?? goal.id}（id ${goal.id}）。`,
+      'goal-deleted',
+    )
+    return { ok: true, action, goal: { id: goal.id, text: goal.payload?.text ?? '' }, revived: false, started: false }
+  }
+
+  if (!text) throw httpError(400, 'text is required')
+  if (action === 'add') {
+    goal = buildNode({
+      taskId: task.id,
+      kind: 'goal',
+      state: 'open',
+      payload: { text, source: 'user' },
+    })
+    await store.putNode(goal)
+  } else {
+    goal = {
+      ...goal,
+      payload: { ...goal.payload, text, editedAt: nowIso() },
+      updatedAt: nowIso(),
+    }
+    await store.putNode(goal)
+  }
+
+  const revived = isTerminal(task)
+  const current = await reviveTerminalTask(store, task)
+  const agent = taskAgent(state.ctx, current)
+  const started = agent ? await state.engine.start(current.id, agent) : false
+  if (!agent && !current.paused) {
+    await store.putTask({ ...current, queued: true, state: 'queued', updatedAt: nowIso() })
+  }
+  notifyTask(
+    state.ctx,
+    current,
+    `（探索引擎）用户${action === 'add' ? '追加' : '编辑'}了目标：${text}（id ${goal.id}）。`,
+    `goal-${action}`,
+  )
+  return { ok: true, action, goal: { id: goal.id, text }, revived, started }
+}
+
+/**
+ * Add or delete one allow/deny constraint.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} body - `{taskId, action, kind, text}`.
+ * @returns {Promise<object>} JSON result.
+ */
+async function applyConstraintAction(state, store, body) {
+  const task = requireTask(store, body.taskId)
+  const action = requireAction(body.action, ['add', 'delete'])
+  const kind = body.kind
+  if (kind !== 'allow' && kind !== 'deny') {
+    throw httpError(400, "kind must be 'allow' or 'deny'")
+  }
+  const text = typeof body.text === 'string' ? body.text.trim() : ''
+  if (!text) throw httpError(400, 'text is required')
+
+  const constraints = Array.isArray(task.constraints) ? task.constraints.slice() : []
+  const index = constraints.findIndex((item) => item?.kind === kind && item?.text === text)
+  if (action === 'add') {
+    if (index === -1) constraints.push({ kind, text })
+  } else {
+    if (index === -1) throw httpError(404, 'constraint not found')
+    constraints.splice(index, 1)
+  }
+
+  const updated = { ...task, constraints, updatedAt: nowIso() }
+  await store.putTask(updated)
+  notifyTask(
+    state.ctx,
+    updated,
+    `（探索引擎）用户${action === 'add' ? '新增' : '删除'}了约束（${kind}）：${text}。`,
+    `constraint-${action}`,
+  )
+  return { ok: true, action, constraints }
+}
+
+/**
+ * Add or delete one scope entry. Adding ensures the matching entity exists;
+ * deleting only unmaps the scope and keeps the entity.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} body - `{taskId, action, kind, key}`.
+ * @returns {Promise<object>} JSON result.
+ */
+async function applyScopeAction(state, store, body) {
+  const task = requireTask(store, body.taskId)
+  const action = requireAction(body.action, ['add', 'delete'])
+  const kind = typeof body.kind === 'string' ? body.kind.trim() : ''
+  const rawKey = typeof body.key === 'string' ? body.key.trim() : ''
+  if (!kind) throw httpError(400, 'kind is required')
+  if (!rawKey) throw httpError(400, 'key is required')
+
+  const profile = PROFILES[task.profile]
+  const normalize = typeof profile?.normalizeKey === 'function'
+    ? (entityKind, value) => profile.normalizeKey(entityKind, value)
+    : (_entityKind, value) => String(value)
+  const key = normalize(kind, rawKey)
+
+  const scope = Array.isArray(task.scope) ? task.scope.slice() : []
+  const index = scope.findIndex((item) => item?.kind === kind && item?.key === key)
+  let entityId = null
+
+  if (action === 'add') {
+    if (index === -1) scope.push({ kind, key })
+    let entity = store.findEntity(task.id, kind, key)
+    if (!entity) {
+      entity = buildEntity({ taskId: task.id, kind, key })
+      await store.putEntity(entity)
+    }
+    entityId = entity.id
+  } else {
+    if (index === -1) throw httpError(404, 'scope entry not found')
+    scope.splice(index, 1)
+    entityId = store.findEntity(task.id, kind, key)?.id ?? null
+  }
+
+  const updated = { ...task, scope, updatedAt: nowIso() }
+  await store.putTask(updated)
+  notifyTask(
+    state.ctx,
+    updated,
+    `（探索引擎）用户${action === 'add' ? '登记' : '移出'}了测试范围：${kind}:${key}。`,
+    `scope-${action}`,
+  )
+  return { ok: true, action, scope, entityId }
 }

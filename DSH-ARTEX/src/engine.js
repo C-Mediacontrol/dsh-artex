@@ -6,6 +6,7 @@ import { newId, nowIso } from './model.js'
 import { snapshotOf } from './snapshot.js'
 import { plannerPrompt, workerPrompt } from './prompts.js'
 import { compactTask } from './digest.js'
+import { isTerminal } from './task-status.js'
 
 const STEP_TIMEOUT_MS = 30 * 60 * 1000
 const WORKER_TIMEOUT_MS = 15 * 60 * 1000
@@ -24,15 +25,47 @@ const ACTIVATION_MAX_DEPTH = 4
 export function createEngine(state) {
   const runs = new Map()
 
-  function start(taskId, agent) {
-    if (runs.has(taskId)) return
-    if (!agent) return
-    const controller = new AbortController()
-    const run = { taskId, agent, controller, workers: new Set() }
-    runs.set(taskId, run)
-    loop(state, run)
-      .catch((error) => fail(state, run, error))
-      .finally(() => runs.delete(taskId))
+  /**
+   * Start the planner loop for one task.
+   *
+   * The coarse `status` is guarded here: a terminal or paused task never gets
+   * a run. The legacy `state` mirror is moved to `running` in the same write
+   * that reserves the run, so old serializers keep showing live progress.
+   * @param {string} taskId - task id.
+   * @param {object} agent - task session agent.
+   * @returns {Promise<boolean>} true when a run was started.
+   */
+  async function start(taskId, agent) {
+    if (runs.has(taskId)) return false
+    if (!agent) return false
+    try {
+      const store = await state.storePromise
+      const task = store.getTask(taskId)
+      if (!task || isTerminal(task) || task.paused) return false
+      if (runs.has(taskId)) return false
+      const controller = new AbortController()
+      const run = { taskId, agent, controller, workers: new Set() }
+      runs.set(taskId, run)
+      try {
+        await store.putTask({
+          ...task,
+          status: task.status ?? 'created',
+          state: 'running',
+          queued: false,
+          updatedAt: nowIso(),
+        })
+      } catch (error) {
+        runs.delete(taskId)
+        throw error
+      }
+      loop(state, run)
+        .catch((error) => fail(state, run, error))
+        .finally(() => runs.delete(taskId))
+      return true
+    } catch {
+      // A failed read/write must not leave a half-reserved run behind.
+      return false
+    }
   }
 
   function stop(taskId) {
@@ -40,27 +73,46 @@ export function createEngine(state) {
     if (run) run.controller.abort()
   }
 
-  function pause(taskId) {
+  /**
+   * Pause one task: abort its run, hand running claims back to the queue, and
+   * persist the paused bit. The coarse status stays non-terminal so
+   * `/explore resume` can restart it.
+   * @param {string} taskId - task id.
+   * @returns {Promise<object|null>} updated task, or null when unknown.
+   */
+  async function pause(taskId) {
     const run = runs.get(taskId)
     if (run) run.controller.abort()
-    void state.storePromise.then(async (store) => {
+    try {
+      const store = await state.storePromise
       const task = store.getTask(taskId)
-      if (!task) return
+      if (!task) return null
       for (const node of store.listNodes(taskId)) {
         if (node.kind === 'intent' && node.state === 'running') {
           await store.putNode({ ...node, state: 'queued', updatedAt: nowIso() })
         }
       }
-      await store.putTask({ ...task, state: 'paused', updatedAt: nowIso() })
-    }).catch(() => {})
+      const updated = {
+        ...task,
+        paused: true,
+        queued: false,
+        state: isTerminal(task) ? task.state : 'paused',
+        updatedAt: nowIso(),
+      }
+      await store.putTask(updated)
+      return updated
+    } catch {
+      return null
+    }
   }
 
   async function finalize(taskId, nextState, reason) {
     const store = await state.storePromise
     const task = store.getTask(taskId)
     if (!task) return null
-    if (task.reportPath && ['done', 'stopped', 'failed'].includes(task.state)) return task.reportPath
-    await finish(state, store, task, nextState, reason, null)
+    if (isTerminal(task)) return task.reportPath ?? null
+    // An explicit stop/abort wins over a paused bit, unlike an engine settle.
+    await finish(state, store, task, nextState, reason, null, { force: true })
     return store.getTask(taskId)?.reportPath ?? null
   }
 
@@ -90,9 +142,9 @@ async function loop(state, run) {
 
   for (;;) {
     const task = store.getTask(run.taskId)
-    if (!task || task.state !== 'running' || run.controller.signal.aborted) return
+    if (!task || isTerminal(task) || task.paused || run.controller.signal.aborted) return
     if (Date.now() > deadline) {
-      await finish(state, store, task, 'done', 'wallclock', run.agent)
+      await finish(state, store, task, 'timeout', 'wallclock', run.agent)
       return
     }
 
@@ -127,7 +179,7 @@ async function loop(state, run) {
     await activatePlan(state, run, task, profile, store)
     await recordActivity(store, task.id, 'planner', `round ${task.rounds + 1} end`)
     const current = store.getTask(run.taskId)
-    if (!current) return
+    if (!current || isTerminal(current) || current.paused || run.controller.signal.aborted) return
     if (state.settings?.digest !== false) {
       await compactTask(store, current, { threshold: state.settings?.digestThreshold }).catch(() => {})
     }
@@ -334,36 +386,54 @@ function progressOf(store, taskId) {
 }
 
 function goalsProven(store, taskId) {
-  const goals = store.listNodes(taskId).filter((node) => node.kind === 'goal')
+  // A goal the user deleted is abandoned; it must not keep a task alive.
+  const goals = store.listNodes(taskId).filter((node) => node.kind === 'goal' && node.state !== 'abandoned')
   return goals.length > 0 && goals.every((goal) => goal.state === 'proven')
 }
 
-async function finish(state, store, task, nextState, reason, agent) {
+async function finish(state, store, task, nextState, reason, agent, { force = false } = {}) {
   if (!task) return
+  // Re-read: a concurrent pause/stop (or another settle path) owns the task
+  // state, so a stale settle must not overwrite it or emit a duplicate report.
+  // An explicit finalize (stop) passes `force` because the human action wins.
+  const latest = store.getTask(task.id)
+  if (!latest || isTerminal(latest) || (!force && latest.paused)) return
+  task = latest
+  const status = nextState === 'failed' || nextState === 'timeout' ? nextState : 'done'
 
   // Any claim still open when the task settles must not linger: running claims
   // fail/stop, and planned-but-never-dispatched intents stop with the task.
-  const runningState = nextState === 'done' ? 'failed' : 'stopped'
+  const runningState = status === 'done' ? 'failed' : 'stopped'
   for (const node of store.listNodes(task.id)) {
     if (node.kind !== 'intent') continue
     if (node.state === 'running') {
       await store.putNode({
         ...node,
         state: runningState,
-        payload: { ...node.payload, note: `task ${nextState}: ${reason}` },
+        payload: { ...node.payload, note: `task ${status}: ${reason}` },
         updatedAt: nowIso(),
       })
     } else if (node.state === 'queued') {
       await store.putNode({
         ...node,
         state: 'stopped',
-        payload: { ...node.payload, note: `task ${nextState} before dispatch: ${reason}` },
+        payload: { ...node.payload, note: `task ${status} before dispatch: ${reason}` },
         updatedAt: nowIso(),
       })
     }
   }
 
-  let updated = { ...task, state: nextState, stoppedReason: reason, updatedAt: nowIso() }
+  let updated = {
+    ...task,
+    status,
+    // Compatibility mirror for snapshot/report readers from before the
+    // derived-status model; the coarse status above stays authoritative.
+    state: status,
+    paused: false,
+    queued: false,
+    stoppedReason: reason,
+    updatedAt: nowIso(),
+  }
   let reportPath = null
 
   if (state.settings?.digest !== false) {
@@ -374,7 +444,10 @@ async function finish(state, store, task, nextState, reason, agent) {
     const profile = state.profiles?.[task.profile]
     if (profile?.report) {
       const snapshot = { ...snapshotOf(store, task, profile), nodes: store.listNodes(task.id) }
-      const markdown = profile.report({ ...task, state: nextState, stoppedReason: reason }, snapshot)
+      const markdown = profile.report(
+        { ...task, status, state: status, paused: false, queued: false, stoppedReason: reason },
+        snapshot,
+      )
       const dir = state.settings?.reportDir || defaultReportDir()
       await mkdir(dir, { recursive: true })
       reportPath = path.join(dir, `${task.id}.md`)
@@ -395,7 +468,7 @@ async function finish(state, store, task, nextState, reason, agent) {
       agent.inject({
         content: [{
           type: 'text',
-          text: `（探索引擎）任务 ${task.id} 已结束：状态 ${nextState}，原因 ${reason}；`
+          text: `（探索引擎）任务 ${task.id} 已结束：状态 ${status}，原因 ${reason}；`
             + `${facts} 条事实、${findings} 条发现。`
             + (reportPath ? `报告：${reportPath}` : '')
             + '需要细节时用 explore_overview 或 /explore status。',
@@ -418,9 +491,12 @@ function defaultReportDir() {
 
 async function fail(state, run, error) {
   try {
+    // A pause/stop/shutdown abort is not an engine failure: those paths own the
+    // task's next state, and marking them failed would break resume and stop.
+    if (run.controller.signal.aborted) return
     const store = await state.storePromise
     const task = store.getTask(run.taskId)
-    if (!task || ['done', 'stopped', 'failed'].includes(task.state)) return
+    if (!task || isTerminal(task) || task.paused) return
     await finish(state, store, task, 'failed', `engine error: ${error?.message ?? error}`, null)
   } catch {
     // Storage itself failed; nothing left to record.
