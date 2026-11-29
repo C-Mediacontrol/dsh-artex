@@ -1,7 +1,8 @@
 /**
  * Client half: a main-area Conversation view with an ARTEX-style exploration
- * graph (layered DAG of cards, pan / zoom / draggable nodes, minimap) plus a
- * compact right-Sidebar panel. Hand-written HTML cards + SVG edges because a
+ * graph (layered DAG of cards, pan / zoom / draggable nodes, minimap), the
+ * five detail tabs from Task 10 (总览 / 发现 / 测试资产 / 资产覆盖图 / 报告) and
+ * a compact right-Sidebar panel. Hand-written HTML cards + SVG edges because a
  * dynamic client bundle resolves only baseline modules.
  */
 window.__ModuleLoader__.load({
@@ -53,7 +54,13 @@ window.__ModuleLoader__.load({
         open: ['进行中', 'blue'], met: ['已达成', 'green'],
         asserted: ['未证实', 'amber'], abandoned: ['已放弃', 'slate'],
       },
-      severity: { critical: ['严重', 'rose'], high: ['高危', 'red'], medium: ['中危', 'amber'], low: ['低危', 'blue'] },
+      // `info` is not in src/status.js (it only tones four levels); the client
+      // accepts it because profiles may declare it and the findings filter
+      // offers it, so it renders as a neutral "信息" badge instead of raw text.
+      severity: {
+        critical: ['严重', 'rose'], high: ['高危', 'red'], medium: ['中危', 'amber'],
+        low: ['低危', 'blue'], info: ['信息', 'neutral'],
+      },
       finding: {
         pending: ['待处理', 'amber'], in_progress: ['处理中', 'blue'], confirmed: ['已确认', 'red'],
         triaged: ['已处理', 'green'], fixed: ['已修复', 'green'], false_positive: ['误报', 'slate'],
@@ -175,9 +182,17 @@ window.__ModuleLoader__.load({
       return muted
     }
 
+    /**
+     * Poll the task snapshot. `reload` forces an immediate refetch without
+     * waiting for the next tick, so a task-detail write (goal/constraint/scope)
+     * is reflected at once.
+     * @param {string} sessionId - session whose task is shown.
+     * @returns {{snap: object|null, error: string, reload: Function}} snapshot state.
+     */
     function useSnapshot(sessionId) {
       const [snap, setSnap] = React.useState(null)
       const [error, setError] = React.useState('')
+      const [tick, setTick] = React.useState(0)
       React.useEffect(() => {
         let cancelled = false
         let timer = null
@@ -194,6 +209,7 @@ window.__ModuleLoader__.load({
               setError('')
             }
           } catch (exc) {
+            // A poll failure keeps the last good snapshot (spec §4.3).
             if (!cancelled) setError(String((exc && exc.message) || exc))
           }
           if (!cancelled) timer = setTimeout(load, POLL_MS)
@@ -203,8 +219,9 @@ window.__ModuleLoader__.load({
           cancelled = true
           if (timer) clearTimeout(timer)
         }
-      }, [sessionId])
-      return { snap, error }
+      }, [sessionId, tick])
+      const reload = React.useCallback(() => setTick((value) => value + 1), [])
+      return { snap, error, reload }
     }
 
     /** One shared geometry for every header control, so baselines match. */
@@ -1059,6 +1076,2484 @@ window.__ModuleLoader__.load({
       return 0
     }
 
+    // ── Task-detail API plumbing ─────────────────────────────────────────────
+    // The five simple tabs talk to `src/plugin.js` routes through these two
+    // helpers. A route that is not mounted yet (Task 7's assets/coverage land
+    // in parallel) answers 404; the caller turns that into an explicit empty
+    // state instead of an error banner, so the tab never pretends to be empty
+    // data it actually could not read.
+    const API = '/dsh-explore/api'
+    const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, monospace'
+    const EM_DASH = '—'
+
+    /**
+     * Fetch one JSON endpoint.
+     * @param {string} url - same-origin URL.
+     * @param {object} [options] - fetch options; `headers` merge with accept.
+     * @returns {Promise<any>} parsed JSON (null for an empty body).
+     */
+    async function requestJson(url, options) {
+      const extra = options ?? {}
+      const response = await fetch(url, {
+        cache: 'no-store',
+        ...extra,
+        headers: { accept: 'application/json', ...(extra.headers ?? {}) },
+      })
+      const text = await response.text().catch(() => '')
+      let payload = null
+      if (text.trim() !== '') {
+        try {
+          payload = JSON.parse(text)
+        } catch {
+          payload = null
+        }
+      }
+      if (!response.ok) {
+        const error = new Error((payload && payload.error) || 'HTTP ' + response.status)
+        error.status = response.status
+        error.payload = payload
+        throw error
+      }
+      return payload
+    }
+
+    /**
+     * POST one JSON object. Write routes require `content-type: application/json`
+     * (the host's CSRF gate rejects anything else).
+     * @param {string} url - same-origin URL.
+     * @param {object} body - JSON body.
+     * @returns {Promise<any>} parsed response.
+     */
+    function postJson(url, body) {
+      return requestJson(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+      })
+    }
+
+    /**
+     * PATCH one JSON object (used by the findings status change).
+     * @param {string} url - same-origin URL.
+     * @param {object} body - JSON body.
+     * @returns {Promise<any>} parsed response.
+     */
+    function patchJson(url, body) {
+      return requestJson(url, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+      })
+    }
+
+    /**
+     * First array-shaped member of a wire payload. The tasks in flight here use
+     * `{assets}`, `{findings}`, `{items}` or a bare array; this accepts all
+     * without guessing a required field.
+     * @param {any} payload - response body.
+     * @param {string} key - preferred member name.
+     * @returns {object[]} rows.
+     */
+    function listOf(payload, key) {
+      if (Array.isArray(payload)) return payload
+      const candidates = [payload?.[key], payload?.items, payload?.data]
+      for (const candidate of candidates) {
+        if (Array.isArray(candidate)) return candidate
+      }
+      return []
+    }
+
+    /**
+     * Newest-first ordering on one timestamp field, with the id as a stable
+     * tie-break so equal timestamps never reorder between polls.
+     * @param {object[]} list - rows.
+     * @param {string} field - timestamp field.
+     * @returns {object[]} sorted copy.
+     */
+    function sortNewest(list, field) {
+      return list.slice().sort((left, right) => {
+        const order = String(right?.[field] ?? '').localeCompare(String(left?.[field] ?? ''))
+        return order !== 0 ? order : String(right?.id ?? '').localeCompare(String(left?.id ?? ''))
+      })
+    }
+
+    /** Render one cell value, using an em dash for a missing value (spec §4.3). */
+    function formatCell(value) {
+      if (value === null || value === undefined) return EM_DASH
+      const text = String(value)
+      return text.trim() === '' ? EM_DASH : text
+    }
+
+    /** Absolute local timestamp for tooltips and detail rows. */
+    function formatTime(value) {
+      const stamp = Date.parse(value ?? '')
+      return Number.isFinite(stamp) ? new Date(stamp).toLocaleString() : EM_DASH
+    }
+
+    /** Human duration for a nonnegative millisecond span; `null` if unknown. */
+    function formatDuration(ms) {
+      if (!Number.isFinite(ms) || ms < 0) return null
+      const seconds = Math.round(ms / 1000)
+      if (seconds < 60) return seconds + ' 秒'
+      const minutes = Math.floor(seconds / 60)
+      const rest = seconds % 60
+      if (minutes < 60) return rest === 0 ? minutes + ' 分' : minutes + ' 分 ' + rest + ' 秒'
+      const hours = Math.floor(minutes / 60)
+      const restMinutes = minutes % 60
+      return restMinutes === 0 ? hours + ' 时' : hours + ' 时 ' + restMinutes + ' 分'
+    }
+
+    /** Relative Chinese time ("3 分钟前"); `null` for a missing instant. */
+    function relativeTime(value) {
+      if (!value) return null
+      const stamp = Date.parse(value)
+      if (!Number.isFinite(stamp)) return null
+      const delta = Date.now() - stamp
+      const absolute = Math.abs(delta)
+      if (absolute < 45000) return delta >= 0 ? '刚刚' : '即将'
+      const units = [
+        [31536000000, '年'],
+        [2592000000, '月'],
+        [604800000, '周'],
+        [86400000, '天'],
+        [3600000, '小时'],
+        [60000, '分钟'],
+      ]
+      for (const [size, label] of units) {
+        if (absolute < size) continue
+        const count = Math.floor(absolute / size)
+        return delta >= 0 ? count + ' ' + label + '前' : count + ' ' + label + '后'
+      }
+      return delta >= 0 ? '刚刚' : '即将'
+    }
+
+    /** Relative timestamp with the absolute time in the tooltip. */
+    function RelativeTime(props) {
+      const text = relativeTime(props.value)
+      if (text === null) return h('span', { style: { color: muted } }, EM_DASH)
+      return h('span', {
+        title: formatTime(props.value),
+        style: { color: muted, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' },
+      }, text)
+    }
+
+    /**
+     * Monospace-neutral chip for ids, kinds and short tokens (spec §4.3).
+     * @param {{children: any, tone?: string, mono?: boolean, title?: string}} props - chip props.
+     * @returns {object} chip element.
+     */
+    function Chip(props) {
+      const { children, tone = 'neutral', mono = false, title } = props
+      const palette = TONES[tone] ?? TONES.neutral
+      return h('span', {
+        title,
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '4px',
+          borderRadius: '5px',
+          border: '1px solid ' + palette.border,
+          background: palette.bg,
+          color: palette.text,
+          padding: '0 6px',
+          fontSize: '11px',
+          lineHeight: '18px',
+          maxWidth: '100%',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          flexShrink: 0,
+          fontFamily: mono ? MONO_FONT : undefined,
+          ...(props.style ?? {}),
+        },
+      }, children)
+    }
+
+    /** Centered single-purpose empty state with an optional retry action. */
+    function EmptyState(props) {
+      return h('div', {
+        style: {
+          border: '1px dashed ' + line,
+          borderRadius: '8px',
+          padding: '18px 16px',
+          margin: '2px 0',
+          color: muted,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: '6px',
+          textAlign: 'center',
+        },
+      },
+      h('div', { style: { color: ink, fontWeight: 600 } }, props.title ?? '暂无数据'),
+      props.hint ? h('div', { style: { fontSize: '11.5px', maxWidth: '560px' } }, props.hint) : null,
+      props.action ?? null)
+    }
+
+    /** Inline action feedback (`ok` green / `error` red / otherwise muted). */
+    function InlineNotice(props) {
+      if (!props.children) return null
+      const color = props.tone === 'error' ? '#dc2626' : props.tone === 'ok' ? '#16a34a' : muted
+      return h('span', {
+        role: props.tone === 'error' ? 'alert' : 'status',
+        style: { color, fontSize: '11.5px', wordBreak: 'break-word' },
+      }, props.children)
+    }
+
+    /** Tone palette for one button variant. */
+    function buttonPalette(tone) {
+      if (tone === 'primary') return { background: accent, border: '1px solid ' + accent, color: '#ffffff' }
+      if (tone === 'danger') return { background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.4)', color: '#dc2626' }
+      return { background: 'transparent', border: '1px solid ' + line, color: ink }
+    }
+
+    /** Compact button sharing the 26px row height of the detail tabs. */
+    function ActionButton(props) {
+      const disabled = props.disabled === true
+      const palette = buttonPalette(props.tone)
+      return h('button', {
+        type: 'button',
+        title: props.title,
+        disabled,
+        onClick: props.onClick,
+        style: {
+          ...palette,
+          height: '26px',
+          padding: '0 9px',
+          borderRadius: '6px',
+          fontSize: '11.5px',
+          lineHeight: '1',
+          boxSizing: 'border-box',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '4px',
+          whiteSpace: 'nowrap',
+          flexShrink: 0,
+          cursor: disabled ? 'default' : 'pointer',
+          opacity: disabled ? 0.55 : 1,
+        },
+      }, props.children)
+    }
+
+    /** Controlled text input; all tab forms share one geometry. */
+    function TextInput(props) {
+      return h('input', {
+        type: props.type ?? 'text',
+        value: props.value ?? '',
+        placeholder: props.placeholder,
+        list: props.list,
+        disabled: props.disabled,
+        'aria-label': props.ariaLabel,
+        onKeyDown: props.onKeyDown,
+        onChange: (event) => props.onChange?.(event.target.value),
+        style: {
+          height: '28px',
+          padding: '0 8px',
+          borderRadius: '6px',
+          border: '1px solid ' + line,
+          background: surface,
+          color: ink,
+          fontSize: '12px',
+          boxSizing: 'border-box',
+          minWidth: 0,
+          outline: 'none',
+          ...(props.style ?? {}),
+        },
+      })
+    }
+
+    /** Controlled select; options are `{value,label}` objects or plain strings. */
+    function SelectInput(props) {
+      return h('select', {
+        value: props.value ?? '',
+        title: props.title,
+        disabled: props.disabled,
+        'aria-label': props.ariaLabel,
+        onChange: (event) => props.onChange?.(event.target.value),
+        style: {
+          height: '28px',
+          padding: '0 4px',
+          borderRadius: '6px',
+          border: '1px solid ' + line,
+          background: surface,
+          color: ink,
+          fontSize: '12px',
+          boxSizing: 'border-box',
+          minWidth: 0,
+          ...(props.style ?? {}),
+        },
+      }, (props.options ?? []).map((option) => {
+        const item = typeof option === 'string' ? { value: option, label: option } : option
+        return h('option', { key: item.value, value: item.value }, item.label)
+      }))
+    }
+
+    /** Label + checkbox row for the report `includeAll` switch. */
+    function CheckInput(props) {
+      return h('label', {
+        title: props.title,
+        style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: muted, fontSize: '11.5px' },
+      },
+      h('input', {
+        type: 'checkbox',
+        checked: props.checked === true,
+        onChange: (event) => props.onChange?.(event.target.checked),
+      }),
+      props.label)
+    }
+
+    /** Small metric card used by the overview grid. */
+    function StatCard(props) {
+      const bar = Number.isFinite(props.bar) ? Math.max(0, Math.min(1, props.bar)) : null
+      return h('div', {
+        style: {
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+          padding: '8px 10px',
+          background: raised,
+          minWidth: 0,
+        },
+      },
+      h('div', { style: { color: muted, fontSize: '11px', marginBottom: '4px' } }, props.label),
+      h('div', {
+        style: {
+          fontSize: '14px',
+          fontWeight: 600,
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px',
+          minWidth: 0,
+          overflow: 'hidden',
+        },
+      }, props.value),
+      bar === null ? null : h('div', { style: { height: '4px', borderRadius: '999px', background: line, marginTop: '6px', overflow: 'hidden' } },
+        h('div', { style: { height: '100%', width: Math.round(bar * 100) + '%', background: accent } })),
+      props.sub ? h('div', { style: { color: muted, fontSize: '10.5px', marginTop: '3px' } }, props.sub) : null)
+    }
+
+    /** Bordered section with a title row, used by the overview tab. */
+    function SectionCard(props) {
+      return h('section', {
+        style: {
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+          padding: '10px 12px',
+          background: raised,
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' } },
+        h('div', { style: { fontWeight: 600 } }, props.title),
+        props.extra ?? null),
+      props.hint ? h('div', { style: { color: muted, fontSize: '11px', marginBottom: '4px' } }, props.hint) : null,
+      props.children)
+    }
+
+    /** Label/value row tolerant of element values (unlike the string-only `row`). */
+    function kvRow(label, value) {
+      return h('div', {
+        style: {
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'baseline',
+          gap: '10px',
+          padding: '4px 0',
+          borderTop: '1px dashed ' + line,
+        },
+      },
+      h('span', { style: { color: muted, flexShrink: 0 } }, label),
+      h('span', {
+        style: {
+          textAlign: 'right',
+          minWidth: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          wordBreak: 'break-word',
+        },
+      }, value))
+    }
+
+    /**
+     * Seven-page window around the current page (spec §4.3). Pure so the pager
+     * stays trivial to reason about.
+     * @param {number} page - current page (1-based).
+     * @param {number} totalPages - page count.
+     * @param {number} [size] - window size.
+     * @returns {number[]} page numbers.
+     */
+    function pageWindow(page, totalPages, size = 7) {
+      const total = Math.max(1, Math.floor(totalPages) || 1)
+      const span = Math.max(1, Math.min(size, total))
+      const current = Math.min(Math.max(1, page), total)
+      let start = Math.max(1, current - Math.floor(span / 2))
+      let end = Math.min(total, start + span - 1)
+      start = Math.max(1, end - span + 1)
+      const pages = []
+      for (let value = start; value <= end; value += 1) pages.push(value)
+      return pages
+    }
+
+    function pagerButton(label, target, disabled, active, onPage) {
+      return h('button', {
+        key: label + ':' + target,
+        type: 'button',
+        disabled,
+        onClick: () => onPage?.(target),
+        style: {
+          minWidth: '24px',
+          height: '24px',
+          padding: '0 6px',
+          borderRadius: '5px',
+          border: '1px solid ' + (active ? accent : line),
+          background: active ? accent : 'transparent',
+          color: active ? '#ffffff' : disabled ? muted : ink,
+          fontSize: '11px',
+          lineHeight: '1',
+          cursor: disabled ? 'default' : 'pointer',
+          opacity: disabled ? 0.5 : 1,
+        },
+      }, label)
+    }
+
+    /** "条/页 + 区间/总数" on the left, seven-window pages on the right. */
+    function Pager(props) {
+      const size = Math.max(1, Number(props.pageSize) || 20)
+      const count = Math.max(0, Number(props.total) || 0)
+      const totalPages = Math.max(1, Math.ceil(count / size))
+      const current = Math.min(Math.max(1, Number(props.page) || 1), totalPages)
+      const start = count === 0 ? 0 : (current - 1) * size + 1
+      const end = Math.min(count, current * size)
+      const disabled = props.disabled === true
+      return h('div', {
+        style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '11px', color: muted },
+      },
+      h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, start + '-' + end + ' / 共 ' + count + ' 条'),
+      h(SelectInput, {
+        value: String(size),
+        ariaLabel: '每页条数',
+        options: ['10', '20', '50'].map((value) => ({ value, label: value + ' 条/页' })),
+        onChange: (next) => props.onPageSize?.(Number(next)),
+        style: { height: '24px', fontSize: '11px' },
+      }),
+      h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '3px' } },
+        pagerButton('‹', current - 1, disabled || current <= 1, false, props.onPage),
+        pageWindow(current, totalPages, 7).map((value) => pagerButton(String(value), value, disabled, value === current, props.onPage)),
+        pagerButton('›', current + 1, disabled || current >= totalPages, false, props.onPage)))
+    }
+
+    /**
+     * Hand-written data table: sticky header, hover row, keyboard-activatable
+     * row click, em-dash cells and the shared empty state.
+     * @param {{columns: object[], rows: object[], onRowClick?: Function, empty?: string, emptyHint?: string, rowKey?: Function, footer?: any}} props - table props.
+     * @returns {object} table element.
+     */
+    function DataTable(props) {
+      const [hovered, setHovered] = React.useState(null)
+      const columns = props.columns ?? []
+      const rows = props.rows ?? []
+      const rowKey = (item, index) => String(props.rowKey ? props.rowKey(item, index) : (item?.id ?? index))
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+          overflow: 'hidden',
+        },
+      },
+      h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto' } },
+        h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' } },
+          h('thead', null,
+            h('tr', null, columns.map((column) => h('th', {
+              key: column.key,
+              style: {
+                position: 'sticky',
+                top: 0,
+                zIndex: 1,
+                textAlign: column.align ?? 'left',
+                fontWeight: 600,
+                fontSize: '11px',
+                color: muted,
+                padding: '7px 10px',
+                borderBottom: '1px solid ' + line,
+                background: surface,
+                whiteSpace: 'nowrap',
+                width: column.width,
+              },
+            }, column.label)))),
+          rows.length === 0
+            ? h('tbody', null, h('tr', null, h('td', { colSpan: columns.length, style: { padding: '18px 16px' } },
+              h(EmptyState, { title: props.empty ?? '暂无数据', hint: props.emptyHint }))))
+            : h('tbody', null, rows.map((item, index) => {
+              const key = rowKey(item, index)
+              return h('tr', {
+                key,
+                tabIndex: props.onRowClick ? 0 : undefined,
+                onClick: props.onRowClick ? () => props.onRowClick(item) : undefined,
+                onKeyDown: props.onRowClick
+                  ? (event) => { if (event.key === 'Enter') props.onRowClick(item) }
+                  : undefined,
+                onMouseEnter: () => setHovered(key),
+                onMouseLeave: () => setHovered((current) => (current === key ? null : current)),
+                style: {
+                  borderTop: index === 0 ? 'none' : '1px solid ' + line,
+                  cursor: props.onRowClick ? 'pointer' : 'default',
+                  background: hovered === key ? raised : 'transparent',
+                  outline: 'none',
+                },
+              }, columns.map((column) => h('td', {
+                key: column.key,
+                style: {
+                  padding: '7px 10px',
+                  textAlign: column.align ?? 'left',
+                  verticalAlign: 'middle',
+                  color: ink,
+                  fontVariantNumeric: column.numeric ? 'tabular-nums' : undefined,
+                  maxWidth: column.maxWidth,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: column.wrap ? 'normal' : 'nowrap',
+                },
+              }, column.render ? column.render(item) : formatCell(item?.[column.key]))))
+            }))),
+      ),
+      props.footer
+        ? h('div', {
+          style: {
+            flexShrink: 0,
+            borderTop: '1px solid ' + line,
+            padding: '6px 10px',
+            background: raised,
+          },
+        }, props.footer)
+        : null)
+    }
+
+    /**
+     * Right-side 45vw sheet with the spec's three-part shape (head / scrolling
+     * body / footer). Closes on backdrop click or Escape.
+     * @param {{open: boolean, title: any, subtitle?: any, onClose: Function, footer?: any, children: any}} props - sheet props.
+     * @returns {object|null} sheet element.
+     */
+    function Sheet(props) {
+      React.useEffect(() => {
+        if (!props.open) return undefined
+        const onKey = (event) => { if (event.key === 'Escape') props.onClose?.() }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [props.open, props.onClose])
+      if (!props.open) return null
+      return h('div', {
+        style: {
+          position: 'fixed',
+          inset: 0,
+          zIndex: 1200,
+          display: 'flex',
+          justifyContent: 'flex-end',
+          background: 'rgba(0,0,0,0.32)',
+        },
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) props.onClose?.()
+        },
+      },
+      h('div', {
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': typeof props.title === 'string' ? props.title : '详情',
+        onMouseDown: (event) => event.stopPropagation(),
+        style: {
+          width: '45vw',
+          minWidth: 'min(380px, 100vw)',
+          maxWidth: '100vw',
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          background: surface,
+          borderLeft: '1px solid ' + line,
+          boxShadow: '-12px 0 32px rgba(0,0,0,0.24)',
+        },
+      },
+      h('div', {
+        style: {
+          flexShrink: 0,
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '10px',
+          padding: '12px 14px',
+          borderBottom: '1px solid ' + line,
+        },
+      },
+      h('div', { style: { minWidth: 0, flex: 1 } },
+        h('div', {
+          style: { fontSize: '13px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+        }, props.title),
+        props.subtitle
+          ? h('div', {
+            style: {
+              color: muted,
+              fontSize: '11px',
+              marginTop: '2px',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            },
+          }, props.subtitle)
+          : null),
+      h('button', {
+        type: 'button',
+        title: '关闭',
+        onClick: () => props.onClose?.(),
+        style: {
+          ...buttonPalette(),
+          height: '26px',
+          padding: '0 8px',
+          borderRadius: '6px',
+          fontSize: '11.5px',
+          cursor: 'pointer',
+        },
+      }, '✕')),
+      h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '12px 14px' } }, props.children),
+      props.footer
+        ? h('div', {
+          style: {
+            flexShrink: 0,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '10px 14px',
+            borderTop: '1px solid ' + line,
+            background: raised,
+          },
+        }, props.footer)
+        : null))
+    }
+
+    /** Destructive-action confirmation (the hand-written AlertDialog). */
+    function ConfirmDialog(props) {
+      if (!props.open) return null
+      const busy = props.busy === true
+      return h('div', {
+        style: {
+          position: 'fixed',
+          inset: 0,
+          zIndex: 1300,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: 'rgba(0,0,0,0.36)',
+        },
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget && !busy) props.onCancel?.()
+        },
+      },
+      h('div', {
+        role: 'alertdialog',
+        'aria-modal': 'true',
+        'aria-label': props.title,
+        style: {
+          width: 'min(420px, 92vw)',
+          background: surface,
+          border: '1px solid ' + line,
+          borderRadius: '10px',
+          boxShadow: '0 16px 40px rgba(0,0,0,0.28)',
+          padding: '14px 16px',
+        },
+      },
+      h('div', { style: { fontWeight: 600, fontSize: '13px', marginBottom: '6px' } }, props.title),
+      h('div', { style: { color: muted, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, props.message),
+      h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '14px' } },
+        h(ActionButton, { onClick: props.onCancel, disabled: busy }, '取消'),
+        h(ActionButton, { tone: 'danger', onClick: props.onConfirm, disabled: busy }, busy ? '处理中…' : (props.confirmLabel ?? '确认')))))
+    }
+
+    /**
+     * Run `load` when the tab becomes active, then on an interval (0 = once).
+     * Hidden tabs keep their state but stop polling; re-entering refetches, and
+     * `reload()` forces an immediate read. `key` restarts the loop when a filter
+     * changes.
+     */
+    function useActivePoll(active, intervalMs, load, key = '') {
+      const loadRef = React.useRef(load)
+      loadRef.current = load
+      const [tick, setTick] = React.useState(0)
+      React.useEffect(() => {
+        if (!active) return undefined
+        let cancelled = false
+        let timer = null
+        const run = () => {
+          // The loader owns its error state so a failed poll keeps old rows.
+          Promise.resolve()
+            .then(() => loadRef.current())
+            .catch(() => {})
+          if (!cancelled && intervalMs > 0) timer = setTimeout(run, intervalMs)
+        }
+        run()
+        return () => {
+          cancelled = true
+          if (timer) clearTimeout(timer)
+        }
+      }, [active, intervalMs, tick, key])
+      return React.useCallback(() => setTick((value) => value + 1), [])
+    }
+
+    /**
+     * Load the task-detail projection (`/api/tasks` carries description,
+     * constraints and scope, which `/api/snapshot` does not).
+     * @param {string} taskId - task id, or '' when the session has no task.
+     * @returns {{meta: object|null, metaError: string, reload: Function}} task metadata.
+     */
+    function useTaskMeta(taskId) {
+      const [meta, setMeta] = React.useState(null)
+      const [error, setError] = React.useState('')
+      const [tick, setTick] = React.useState(0)
+      React.useEffect(() => {
+        if (!taskId) {
+          setMeta(null)
+          setError('')
+          return undefined
+        }
+        let cancelled = false
+        const load = async () => {
+          try {
+            // limit=100 is the route's maximum; it returns updatedAt-desc, so a
+            // task missing here is older than the last 100 touched tasks.
+            const payload = await requestJson(API + '/tasks?limit=100')
+            if (cancelled) return
+            const found = listOf(payload, 'tasks').find((item) => item?.id === taskId) ?? null
+            setMeta(found)
+            setError(found ? '' : '任务详情接口未返回该任务')
+          } catch (exc) {
+            if (cancelled) return
+            setMeta(null)
+            setError(String((exc && exc.message) || exc))
+          }
+        }
+        void load()
+        return () => { cancelled = true }
+      }, [taskId, tick])
+      const reload = React.useCallback(() => setTick((value) => value + 1), [])
+      return { meta, metaError: error, reload }
+    }
+
+    /**
+     * Register or remove one scope asset. Task 7's route spells the removal
+     * action `remove`; the Task 1 scope fallback spells it `delete`. While
+     * `/api/assets` is unmounted (404/405) or rejects the body (400), the
+     * fallback performs the identical registration, so the tab stays usable
+     * instead of reporting a false failure. Removal only unmaps scope; the
+     * entity itself is kept (spec §2.7).
+     * @param {string} taskId - task id.
+     * @param {'add'|'delete'} action - registration direction (UI vocabulary).
+     * @param {string} kind - entity kind.
+     * @param {string} key - entity key.
+     * @returns {Promise<object>} wire payload.
+     */
+    async function writeAsset(taskId, action, kind, key) {
+      const assetAction = action === 'add' ? 'add' : 'remove'
+      try {
+        return await postJson(API + '/assets', { taskId, action: assetAction, kind, key })
+      } catch (error) {
+        if (error && (error.status === 400 || error.status === 404 || error.status === 405)) {
+          return await postJson(API + '/scope', { taskId, action, kind, key })
+        }
+        throw error
+      }
+    }
+
+    /** Normalize one asset row; unknown fields stay `null` rather than guessed. */
+    function normalizeAsset(raw, index) {
+      const source = raw && typeof raw === 'object' ? raw : {}
+      const kind = String(source.kind ?? source.entityKind ?? source.type ?? 'entity')
+      const key = String(source.key ?? source.label ?? source.name ?? source.id ?? '')
+      const anchorsRaw = source.anchors ?? source.anchoredBy ?? source.findingIds ?? source.anchorCount
+      let anchors = null
+      if (Array.isArray(anchorsRaw)) anchors = anchorsRaw.length
+      else if (Number.isFinite(anchorsRaw)) anchors = Number(anchorsRaw)
+      else if (Number.isFinite(source.evidenceCount)) anchors = Number(source.evidenceCount)
+      const scopeRaw = source.inScope ?? source.scope ?? source.scoped
+      const inScope = typeof scopeRaw === 'boolean' ? scopeRaw : null
+      return {
+        id: String(source.id ?? (kind + ':' + key + '#' + index)),
+        kind,
+        key,
+        anchors,
+        inScope,
+        updatedAt: source.updatedAt ?? source.updated_at ?? null,
+      }
+    }
+
+    /** Task scope rows stand in for the asset list while `/api/assets` is absent. */
+    function assetRowsFromScope(scope) {
+      if (!Array.isArray(scope)) return []
+      return scope.map((item, index) => ({
+        id: 'scope:' + String(item?.kind ?? 'entity') + ':' + String(item?.key ?? '') + '#' + index,
+        kind: String(item?.kind ?? 'entity'),
+        key: String(item?.key ?? ''),
+        anchors: null,
+        inScope: true,
+        updatedAt: null,
+        fromScope: true,
+      }))
+    }
+
+    /** Snapshot graph entity nodes stand in when neither assets nor scope is available. */
+    function assetRowsFromGraph(snap) {
+      const nodes = Array.isArray(snap?.graph?.nodes)
+        ? snap.graph.nodes.filter((node) => node?.kind === 'entity')
+        : []
+      return nodes.map((node, index) => ({
+        id: String(node.id ?? 'entity-' + index),
+        // The snapshot's graph projects every entity as `kind: 'entity'`; the
+        // real profile kind is not carried, so this fallback cannot group.
+        kind: 'entity',
+        key: String(node.label ?? node.id ?? ''),
+        anchors: null,
+        inScope: null,
+        updatedAt: null,
+        fromGraph: true,
+      }))
+    }
+
+    /** Kind tabs with counts, alphabetical (spec §4.2 测试资产). */
+    function assetKinds(rows) {
+      const counts = new Map()
+      for (const item of rows) counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1)
+      return [...counts.entries()]
+        .map(([kind, count]) => ({ kind, count }))
+        .sort((left, right) => left.kind.localeCompare(right.kind))
+    }
+
+    /** Three coverage states fixed by spec §4.2: covered / uncovered / out of scope. */
+    const COVERAGE_META = {
+      covered: { label: '已覆盖', tone: 'green' },
+      uncovered: { label: '未覆盖', tone: 'amber' },
+      out: { label: '范围外', tone: 'slate' },
+    }
+
+    /** Map one coverage-graph node onto its display state. */
+    function coverageState(node) {
+      if (node.inScope === false) return 'out'
+      if (node.covered === true) return 'covered'
+      return 'uncovered'
+    }
+
+    /** Normalize `/api/coverage-graph` without inventing absent coverage facts. */
+    function normalizeCoverageGraph(payload) {
+      const rawNodes = Array.isArray(payload?.nodes) ? payload.nodes : []
+      const rawEdges = Array.isArray(payload?.edges) ? payload.edges : []
+      const nodes = rawNodes.map((raw, index) => {
+        const source = raw && typeof raw === 'object' ? raw : {}
+        const coveredRaw = source.covered ?? source.tested ?? source.hasEvidence
+        const scopeRaw = source.inScope ?? source.scope ?? source.scoped
+        return {
+          id: String(source.id ?? source.nodeId ?? ((source.kind ?? 'entity') + ':' + (source.key ?? index))),
+          kind: String(source.kind ?? source.entityKind ?? 'entity'),
+          label: String(source.label ?? source.key ?? source.name ?? source.id ?? ''),
+          key: source.key !== undefined && source.key !== null ? String(source.key) : null,
+          covered: coveredRaw === true,
+          inScope: typeof scopeRaw === 'boolean' ? scopeRaw : true,
+          members: Array.isArray(source.members) ? source.members.map(String) : null,
+          memberCount: Number.isFinite(source.memberCount)
+            ? Number(source.memberCount)
+            : (Number.isFinite(source.count) ? Number(source.count) : null),
+          anchors: Number.isFinite(source.anchorCount)
+            ? Number(source.anchorCount)
+            : (Number.isFinite(source.anchors) ? Number(source.anchors) : null),
+          updatedAt: source.updatedAt ?? null,
+        }
+      })
+      const ids = new Set(nodes.map((node) => node.id))
+      const edges = rawEdges
+        .filter((edge) => edge && edge.from !== undefined && edge.to !== undefined)
+        .map((edge) => ({
+          from: String(edge.from),
+          to: String(edge.to),
+          relation: String(edge.relation ?? 'related'),
+        }))
+        .filter((edge) => ids.has(edge.from) && ids.has(edge.to))
+      // Optional per-kind metadata from Task 7 (`label` is the profile's human
+      // name for the kind); absent groups fall back to the raw kind string.
+      const groups = (Array.isArray(payload?.groups) ? payload.groups : [])
+        .map((raw) => {
+          const source = raw && typeof raw === 'object' ? raw : {}
+          return {
+            kind: String(source.kind ?? ''),
+            label: String(source.label ?? source.kind ?? ''),
+            count: Number.isFinite(source.count) ? Number(source.count) : null,
+            inScopeCount: Number.isFinite(source.inScopeCount) ? Number(source.inScopeCount) : null,
+            testedCount: Number.isFinite(source.testedCount) ? Number(source.testedCount) : null,
+          }
+        })
+        .filter((group) => group.kind !== '')
+      return { nodes, edges, groups }
+    }
+
+    /** Group coverage nodes by kind, with per-group counts. */
+    function coverageGroups(nodes) {
+      const groups = new Map()
+      for (const node of nodes) {
+        // Task 7 folds with id `fold:<kind>` and kind `fold`; that chip belongs
+        // to its real kind's group, not to a group named "fold".
+        const key = node.kind === 'fold' && node.id.startsWith('fold:')
+          ? node.id.slice('fold:'.length)
+          : node.kind
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key).push(node)
+      }
+      return [...groups.entries()]
+        .map(([kind, items]) => {
+          const plain = items.filter((node) => node.kind !== 'fold')
+          return {
+            kind,
+            items,
+            covered: plain.filter((node) => coverageState(node) === 'covered').length,
+            uncovered: plain.filter((node) => coverageState(node) === 'uncovered').length,
+            out: plain.filter((node) => coverageState(node) === 'out').length,
+          }
+        })
+        .sort((left, right) => left.kind.localeCompare(right.kind))
+    }
+
+    /** Evidence count from the finding row: count first, then asset anchors. */
+    function evidenceCountOf(finding) {
+      if (!finding) return 0
+      if (Number.isFinite(finding.evidenceCount)) return Number(finding.evidenceCount)
+      if (Array.isArray(finding.assetIds)) return finding.assetIds.length
+      if (finding.evidence !== undefined && finding.evidence !== null && String(finding.evidence).trim() !== '') return 1
+      return 0
+    }
+
+    /**
+     * The snapshot carries no `activities`, so the overview derives its recent
+     * feed from the newest slice of each node array and labels that substitution
+     * in the UI (no timestamps are invented).
+     */
+    function recentActivityOf(snap) {
+      if (!snap) return []
+      const groups = [
+        ['finding', (Array.isArray(snap.findings) ? snap.findings : []).slice(-3).reverse().map((item) => item?.title)],
+        ['fact', (Array.isArray(snap.facts) ? snap.facts : []).slice(-3).reverse().map((item) => item?.summary)],
+        ['intent', (Array.isArray(snap.intents) ? snap.intents : []).slice(-3).reverse().map((item) => item?.summary)],
+        ['goal', (Array.isArray(snap.goals) ? snap.goals : []).slice(-2).reverse().map((item) => item?.text)],
+      ]
+      const items = []
+      for (let depth = 0; depth < 4; depth += 1) {
+        for (const [kind, list] of groups) {
+          const text = list[depth]
+          if (text === undefined || text === null || String(text).trim() === '') continue
+          items.push({ key: kind + '-' + depth, kind, text: String(text) })
+        }
+      }
+      return items.slice(0, 9)
+    }
+
+    /** Wallclock span from task creation to finish (or last update, if running). */
+    function elapsedOf(meta, task) {
+      const start = Date.parse(meta?.createdAt ?? task?.createdAt ?? '')
+      const end = Date.parse(meta?.finishedAt ?? task?.updatedAt ?? meta?.updatedAt ?? '')
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null
+      return end - start
+    }
+
+    /** Estimated per-round duration; `null` when rounds/timestamps are absent. */
+    function perRoundEstimate(meta, task) {
+      const rounds = Number(task?.rounds ?? 0)
+      if (!Number.isFinite(rounds) || rounds <= 0) return null
+      const elapsed = elapsedOf(meta, task)
+      return elapsed === null ? null : Math.round(elapsed / rounds)
+    }
+
+    /** Markdown report body; a 404 is the documented "no report yet" answer. */
+    async function loadReportMarkdown(sessionId, includeAll) {
+      const url = API + '/report?sessionId=' + encodeURIComponent(sessionId)
+        + '&format=md&includeAll=' + (includeAll ? '1' : '0')
+      const response = await fetch(url, { cache: 'no-store', headers: { accept: 'text/markdown' } })
+      if (response.status === 404) {
+        const error = new Error('报告尚未生成')
+        error.status = 404
+        throw error
+      }
+      if (!response.ok) throw new Error('HTTP ' + response.status)
+      return response.text()
+    }
+
+    /** Clipboard write with an execCommand fallback for non-secure contexts. */
+    async function copyText(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text)
+        return true
+      }
+      const area = document.createElement('textarea')
+      area.value = text
+      area.setAttribute('readonly', 'readonly')
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      const ok = document.execCommand('copy')
+      area.remove()
+      return ok
+    }
+
+    /** Trigger a Blob download without a server round-trip. */
+    function downloadText(filename, text, mime = 'text/markdown;charset=utf-8') {
+      const blob = new Blob([text], { type: mime })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = filename
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 2000)
+    }
+
+    /**
+     * Report-route export links. `/api/findings/export` is Task 8's route; until
+     * it is mounted the report route already serves the findings CSV/JSON, so
+     * these links always answer 200 instead of pointing at a 404.
+     */
+    function ExportLinks(props) {
+      const includeAll = props.includeAll === true
+      const formats = [
+        { format: 'md', label: 'MD', ext: 'md', title: 'Markdown 报告（/api/report?format=md）' },
+        { format: 'csv', label: 'CSV', ext: 'csv', title: '发现清单 CSV（/api/report?format=csv）' },
+        { format: 'json', label: 'JSON', ext: 'json', title: '任务 + 发现 JSON（/api/report?format=json）' },
+      ]
+      const query = '?sessionId=' + encodeURIComponent(props.sessionId)
+        + '&includeAll=' + (includeAll ? '1' : '0') + '&format='
+      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+        h('span', { style: { color: muted, fontSize: '11px' } }, '导出'),
+        formats.map((item) => h('a', {
+          key: item.format,
+          href: API + '/report' + query + item.format,
+          download: props.taskId + '-report.' + item.ext,
+          title: item.title,
+          style: {
+            fontSize: '11px',
+            color: accent,
+            textDecoration: 'none',
+            border: '1px solid ' + line,
+            borderRadius: '5px',
+            padding: '0 7px',
+            lineHeight: '22px',
+          },
+        }, item.label)))
+    }
+
+    // ── Overview tab ─────────────────────────────────────────────────────────
+
+    /**
+     * 总览: description + goals, goal CRUD, constraints, scope, health cards,
+     * per-round estimate, recent activity and the report entry (spec §4.2
+     * order). Reads the snapshot for live counts and `/api/tasks` for the
+     * description/constraints/scope the snapshot does not project.
+     */
+    function OverviewTab(props) {
+      const { active, snap, task, taskMeta, metaError, reloadMeta, reloadSnapshot, onOpenTab } = props
+      const [goalText, setGoalText] = React.useState('')
+      const [goalEdit, setGoalEdit] = React.useState(null)
+      const [goalDelete, setGoalDelete] = React.useState(null)
+      const [constraintKind, setConstraintKind] = React.useState('allow')
+      const [constraintText, setConstraintText] = React.useState('')
+      const [scopeKind, setScopeKind] = React.useState('file')
+      const [scopeKey, setScopeKey] = React.useState('')
+      const [busy, setBusy] = React.useState('')
+      const [notice, setNotice] = React.useState(null)
+      const [pendingApprovals, setPendingApprovals] = React.useState(null)
+
+      // The snapshot carries no approval count, so the pending figure comes
+      // from the approvals route and refreshes at the overview's 5s cadence.
+      const loadApprovals = React.useCallback(async () => {
+        try {
+          const payload = await requestJson(
+            API + '/approvals?taskId=' + encodeURIComponent(task.id) + '&status=pending',
+          )
+          setPendingApprovals(listOf(payload, 'approvals').length)
+        } catch {
+          // An unmounted/erroring approvals route is shown as an em dash, never
+          // as a fabricated zero.
+          setPendingApprovals(null)
+        }
+      }, [task.id])
+      const reloadApprovals = useActivePoll(active, 5000, loadApprovals, task.id)
+
+      const goals = Array.isArray(snap.goals) ? snap.goals : []
+      const todo = Array.isArray(snap.todo) ? snap.todo : []
+      const counts = snap.counts ?? {}
+      const coverage = snap.coverage ?? { unit: 'file', total: 0, covered: 0, ratio: 0 }
+      const constraints = Array.isArray(taskMeta?.constraints) ? taskMeta.constraints : []
+      const scope = Array.isArray(taskMeta?.scope) ? taskMeta.scope : []
+      const description = taskMeta?.description || task?.description || ''
+      const metGoals = goals.filter((goal) => goal.state === 'met').length
+      const activities = recentActivityOf(snap)
+      const perRound = perRoundEstimate(taskMeta, task)
+      const elapsed = elapsedOf(taskMeta, task)
+      const scopeKindOptions = [...new Set([
+        ...scope.map((item) => String(item?.kind ?? '')).filter(Boolean),
+        'file',
+        'module',
+        'dependency',
+        'doc',
+        'section',
+      ])]
+
+      const runAction = async (label, job, successText) => {
+        setBusy(label)
+        setNotice(null)
+        try {
+          await job()
+          setNotice({ tone: 'ok', text: successText })
+          reloadSnapshot?.()
+          reloadMeta?.()
+          return true
+        } catch (exc) {
+          setNotice({ tone: 'error', text: '动作失败：' + (exc?.message || exc) })
+          return false
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const addGoal = async () => {
+        const text = goalText.trim()
+        if (!text) {
+          setNotice({ tone: 'error', text: '请先输入目标内容' })
+          return
+        }
+        const ok = await runAction(
+          'goal-add',
+          () => postJson(API + '/goals', { taskId: task.id, action: 'add', text }),
+          '已追加目标（终态任务会被唤醒）',
+        )
+        if (ok) setGoalText('')
+      }
+
+      const saveGoalEdit = async () => {
+        const text = (goalEdit?.text ?? '').trim()
+        if (!goalEdit) return
+        if (!text) {
+          setNotice({ tone: 'error', text: '目标内容不能为空' })
+          return
+        }
+        const ok = await runAction(
+          'goal-edit',
+          () => postJson(API + '/goals', { taskId: task.id, action: 'edit', goalId: goalEdit.id, text }),
+          '已更新目标',
+        )
+        if (ok) setGoalEdit(null)
+      }
+
+      const deleteGoal = async () => {
+        if (!goalDelete) return
+        const ok = await runAction(
+          'goal-delete',
+          () => postJson(API + '/goals', { taskId: task.id, action: 'delete', goalId: goalDelete.id }),
+          '已删除目标（只通知引擎，不复活任务）',
+        )
+        if (ok) setGoalDelete(null)
+      }
+
+      const addConstraint = async () => {
+        const text = constraintText.trim()
+        if (!text) {
+          setNotice({ tone: 'error', text: '请先输入约束内容' })
+          return
+        }
+        const ok = await runAction(
+          'constraint-add',
+          () => postJson(API + '/constraints', { taskId: task.id, action: 'add', kind: constraintKind, text }),
+          '已新增 ' + constraintKind + ' 约束',
+        )
+        if (ok) setConstraintText('')
+      }
+
+      const addScope = async () => {
+        const kind = scopeKind.trim()
+        const key = scopeKey.trim()
+        if (!kind || !key) {
+          setNotice({ tone: 'error', text: '请填写范围类型与键' })
+          return
+        }
+        const ok = await runAction(
+          'scope-add',
+          () => postJson(API + '/scope', { taskId: task.id, action: 'add', kind, key }),
+          '已登记测试范围 ' + kind + ':' + key,
+        )
+        if (ok) setScopeKey('')
+      }
+
+      const goalsCard = h(SectionCard, {
+        title: '目标',
+        extra: h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+          h('span', { style: { color: muted, fontSize: '11px' } }, metGoals + '/' + goals.length + ' 已达成'),
+          h(StatusBadge, { domain: 'task', value: task.displayStatus ?? task.state })),
+      },
+      goals.length === 0
+        ? h(EmptyState, { title: '暂无目标', hint: '在下方输入框追加目标；新增或编辑目标会唤醒终态任务。' })
+        : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none' } }, goals.map((goal) => h('li', {
+          key: goal.id,
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '6px 0',
+            borderTop: '1px dashed ' + line,
+          },
+        },
+        h(StatusBadge, { domain: 'goal', value: goal.state }),
+        goalEdit && goalEdit.id === goal.id
+          ? h(React.Fragment, null,
+            h(TextInput, {
+              value: goalEdit.text,
+              onChange: (value) => setGoalEdit({ id: goal.id, text: value }),
+              onKeyDown: (event) => { if (event.key === 'Enter') void saveGoalEdit() },
+              style: { flex: 1, minWidth: '120px' },
+            }),
+            h(ActionButton, { tone: 'primary', disabled: busy !== '', onClick: () => void saveGoalEdit() }, '保存'),
+            h(ActionButton, { disabled: busy !== '', onClick: () => setGoalEdit(null) }, '取消'))
+          : h(React.Fragment, null,
+            h('span', {
+              title: goal.text,
+              style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, goal.text),
+            goal.state === 'abandoned'
+              ? h('span', { style: { color: muted, fontSize: '11px' } }, '已删除')
+              : h(React.Fragment, null,
+                h(ActionButton, {
+                  title: '编辑目标（会唤醒终态任务）',
+                  disabled: busy !== '',
+                  onClick: () => setGoalEdit({ id: goal.id, text: goal.text }),
+                }, '编辑'),
+                h(ActionButton, {
+                  tone: 'danger',
+                  title: '删除目标（只通知，不复活）',
+                  disabled: busy !== '',
+                  onClick: () => setGoalDelete(goal),
+                }, '删除'))),
+      ))),
+      h('div', { style: { display: 'flex', gap: '6px', marginTop: '8px', flexWrap: 'wrap' } },
+        h(TextInput, {
+          value: goalText,
+          placeholder: '追加一个目标…',
+          onChange: setGoalText,
+          onKeyDown: (event) => { if (event.key === 'Enter') void addGoal() },
+          style: { flex: 1, minWidth: '180px' },
+        }),
+        h(ActionButton, { tone: 'primary', disabled: busy !== '', onClick: () => void addGoal() }, busy === 'goal-add' ? '提交中…' : '新增目标')))
+
+      const todoCard = h(SectionCard, { title: '待办', hint: '来自任务记录 task.todo' },
+        todo.length === 0
+          ? h(EmptyState, { title: '暂无待办' })
+          : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none' } }, todo.map((item, index) => h('li', {
+            key: index,
+            style: {
+              padding: '4px 0',
+              borderTop: index === 0 ? 'none' : '1px dashed ' + line,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+            },
+          }, '• ' + String(item)))))
+
+      const constraintsCard = h(SectionCard, {
+        title: '操作约束',
+        extra: h('span', { style: { color: muted, fontSize: '11px' } }, '注入 planner / worker'),
+      },
+      metaError
+        ? h(EmptyState, { title: '约束数据待接入', hint: metaError + '（只读回显不可用，新增仍会写入任务）' })
+        : constraints.length === 0
+          ? h(EmptyState, { title: '暂无约束', hint: 'allow / deny 会注入 planner 与 worker 的提示词。' })
+          : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none' } }, constraints.map((item, index) => h('li', {
+            key: index + ':' + String(item?.kind) + ':' + String(item?.text),
+            style: {
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: '8px',
+              padding: '5px 0',
+              borderTop: '1px dashed ' + line,
+            },
+          },
+          h(Chip, { tone: item?.kind === 'deny' ? 'red' : 'green', mono: true }, String(item?.kind ?? '')),
+          h('span', { style: { flex: 1, minWidth: 0, wordBreak: 'break-word' } }, String(item?.text ?? ''))))),
+      h('div', { style: { display: 'flex', gap: '6px', marginTop: '8px', flexWrap: 'wrap' } },
+        h(SelectInput, {
+          value: constraintKind,
+          onChange: setConstraintKind,
+          options: [{ value: 'allow', label: 'allow（允许）' }, { value: 'deny', label: 'deny（禁止）' }],
+          style: { width: '128px' },
+        }),
+        h(TextInput, {
+          value: constraintText,
+          placeholder: '约束内容，例如：不得修改 src/ 以外的文件',
+          onChange: setConstraintText,
+          onKeyDown: (event) => { if (event.key === 'Enter') void addConstraint() },
+          style: { flex: 1, minWidth: '180px' },
+        }),
+        h(ActionButton, { tone: 'primary', disabled: busy !== '', onClick: () => void addConstraint() }, busy === 'constraint-add' ? '提交中…' : '新增约束')))
+
+      const scopeCard = h(SectionCard, {
+        title: '测试范围',
+        extra: h('span', { style: { color: muted, fontSize: '11px' } }, '覆盖分母 = 命中 scope 的实体'),
+      },
+      metaError
+        ? h(EmptyState, { title: '范围数据待接入', hint: metaError + '（只读回显不可用，新增仍会写入 task.scope）' })
+        : scope.length === 0
+          ? h(EmptyState, { title: '尚未登记范围', hint: '登记实体/路径后，覆盖分母与覆盖图都会以它为基准。' })
+          : h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', padding: '4px 0' } }, scope.map((item, index) => h(Chip, {
+            key: index + ':' + String(item?.kind) + ':' + String(item?.key),
+            mono: true,
+            title: String(item?.kind) + ':' + String(item?.key),
+          }, String(item?.kind ?? '') + ':' + String(item?.key ?? '')))),
+      h('div', { style: { display: 'flex', gap: '6px', marginTop: '8px', flexWrap: 'wrap' } },
+        h(TextInput, {
+          value: scopeKind,
+          list: 'dsh-explore-scope-kinds',
+          placeholder: 'kind',
+          onChange: setScopeKind,
+          style: { width: '130px' },
+        }),
+        h('datalist', { id: 'dsh-explore-scope-kinds' }, scopeKindOptions.map((kind) => h('option', { key: kind, value: kind }))),
+        h(TextInput, {
+          value: scopeKey,
+          placeholder: '键 / 路径，例如 src/engine.js',
+          onChange: setScopeKey,
+          onKeyDown: (event) => { if (event.key === 'Enter') void addScope() },
+          style: { flex: 1, minWidth: '180px' },
+        }),
+        h(ActionButton, { tone: 'primary', disabled: busy !== '', onClick: () => void addScope() }, busy === 'scope-add' ? '提交中…' : '登记范围')))
+
+      const statsCard = h(SectionCard, {
+        title: '健康统计',
+        extra: h('span', { style: { color: muted, fontSize: '11px' } }, '快照 + /api/approvals'),
+      },
+      h('div', {
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(124px, 1fr))',
+          gap: '8px',
+        },
+      },
+      h(StatCard, { label: '状态', value: h(StatusBadge, { domain: 'task', value: task.displayStatus ?? task.state }) }),
+      h(StatCard, { label: '轮次', value: String(task.rounds ?? 0) + ' / ' + String(task.budget?.maxRounds ?? EM_DASH) }),
+      h(StatCard, { label: '目标', value: metGoals + ' / ' + goals.length }),
+      h(StatCard, {
+        label: '覆盖',
+        value: String(coverage.covered ?? 0) + ' / ' + String(coverage.total ?? 0),
+        sub: String(coverage.unit ?? 'file'),
+        bar: coverage.total > 0 ? (coverage.covered / coverage.total) : 0,
+      }),
+      h(StatCard, { label: '发现', value: String(counts.findings ?? 0) }),
+      h(StatCard, { label: '事实', value: String(counts.facts ?? 0) }),
+      h(StatCard, { label: '意图', value: String(counts.intents ?? 0) }),
+      h(StatCard, { label: '实体', value: String(counts.entities ?? 0) }),
+      h(StatCard, { label: '待办', value: String(todo.length) }),
+      h(StatCard, { label: '待审批', value: pendingApprovals === null ? EM_DASH : String(pendingApprovals) })),
+      h('div', {
+        style: {
+          display: 'flex',
+          gap: '16px',
+          flexWrap: 'wrap',
+          color: muted,
+          fontSize: '11px',
+          marginTop: '10px',
+          borderTop: '1px dashed ' + line,
+          paddingTop: '8px',
+        },
+      },
+      h('span', null, '时长 ' + (formatDuration(elapsed) ?? EM_DASH)),
+      h('span', { title: '按创建→结束（运行中取最后更新时间）估算' }, '每轮耗时 ' + (formatDuration(perRound) ?? EM_DASH)),
+      h('span', { title: '快照尚未提供 worker 计数' }, 'worker ' + EM_DASH),
+      h('span', { title: '快照尚未提供失败计数' }, '失败 ' + EM_DASH)))
+
+      const activityCard = h(SectionCard, {
+        title: '最近活动',
+        hint: '快照无 activities 字段；改用快照中 finding / fact / intent / goal 的最近写入项替代，无时间戳。',
+      },
+      activities.length === 0
+        ? h(EmptyState, { title: '暂无活动', hint: '引擎写入事实、意图或发现后会出现在这里。' })
+        : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none' } }, activities.map((item) => {
+          const meta = CARD_META[item.kind] ?? CARD_META.fact
+          return h('li', {
+            key: item.key,
+            style: {
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: '8px',
+              padding: '4px 0',
+              borderTop: '1px dashed ' + line,
+            },
+          },
+          h('span', {
+            style: { width: '7px', height: '7px', borderRadius: '3px', background: meta.color, flexShrink: 0, alignSelf: 'center' },
+          }),
+          h('span', { style: { color: muted, fontSize: '11px', flexShrink: 0 } }, '[' + meta.label + ']'),
+          h('span', { style: { minWidth: 0, wordBreak: 'break-word' } }, item.text))
+        })))
+
+      const reportCard = h(SectionCard, { title: '报告' },
+        h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+          h(ActionButton, { tone: 'primary', onClick: () => onOpenTab?.('report') }, '打开报告 tab'),
+          task.reportPath
+            ? h(Chip, { mono: true, title: task.reportPath }, task.reportPath)
+            : h('span', { style: { color: muted, fontSize: '11.5px' } }, '尚未生成报告文件'),
+          h('span', { style: { color: muted, fontSize: '11px' } }, '支持 Markdown 预览、复制、下载与 CSV/JSON 导出')))
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          padding: '12px 16px 24px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', maxWidth: '1080px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minHeight: '18px', flexWrap: 'wrap' } },
+          busy ? h('span', { style: { color: muted, fontSize: '11.5px' } }, '处理中…') : null,
+          notice ? h(InlineNotice, { tone: notice.tone }, notice.text) : null,
+          h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '8px' } },
+            h('span', { style: { color: muted, fontSize: '11px' } }, '快照 2s · 审批 5s'),
+            h(ActionButton, {
+              disabled: busy !== '',
+              onClick: () => { reloadSnapshot?.(); reloadMeta?.(); reloadApprovals() },
+            }, '刷新'))),
+        h(SectionCard, {
+          title: '任务描述',
+          extra: h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+            task.profile ? h(Chip, { mono: true }, task.profile) : null,
+            h(Chip, { mono: true, title: task.id }, task.id)),
+        },
+        description
+          ? h('div', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, description)
+          : h('div', { style: { color: muted } }, metaError ? '任务描述待接入（' + metaError + '）' : '暂无任务描述'),
+        h('div', {
+          style: { display: 'flex', gap: '14px', flexWrap: 'wrap', color: muted, fontSize: '11px', marginTop: '8px' },
+        },
+        h('span', { title: task.target, style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, '目标：' + task.target),
+        h('span', null, '创建 ' + formatTime(taskMeta?.createdAt ?? task.createdAt)),
+        h('span', null, '更新 ', h(RelativeTime, { value: taskMeta?.updatedAt ?? task.updatedAt })))),
+        goalsCard,
+        todoCard,
+        constraintsCard,
+        scopeCard,
+        statsCard,
+        activityCard,
+        reportCard),
+      h(ConfirmDialog, {
+        open: Boolean(goalDelete),
+        title: '删除目标',
+        message: goalDelete ? '确认删除目标「' + goalDelete.text + '」？删除只通知引擎，不会复活任务。' : '',
+        confirmLabel: '删除',
+        busy: busy === 'goal-delete',
+        onCancel: () => setGoalDelete(null),
+        onConfirm: () => void deleteGoal(),
+      }))
+    }
+
+    // ── Findings tab ─────────────────────────────────────────────────────────
+
+    /** Canonical finding status order from the shared client table. */
+    const FINDING_STATUS_OPTIONS = Object.keys(CLIENT_STATUS.finding)
+    const SEVERITY_OPTIONS = ['critical', 'high', 'medium', 'low', 'info']
+
+    /**
+     * 发现: server-filtered list, inline status PATCH, detail Sheet (report /
+     * evidence / retests / approvals) and the export links. Polls at 3s while
+     * active (spec §4.3).
+     */
+    function FindingsTab(props) {
+      const { active, task, sessionId } = props
+      const taskId = task.id
+      const [rows, setRows] = React.useState([])
+      const [loaded, setLoaded] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [severity, setSeverity] = React.useState('')
+      const [status, setStatus] = React.useState('')
+      const [page, setPage] = React.useState(1)
+      const [pageSize, setPageSize] = React.useState(20)
+      const [selected, setSelected] = React.useState(null)
+      const [pendingId, setPendingId] = React.useState('')
+      const [notice, setNotice] = React.useState(null)
+
+      const load = React.useCallback(async () => {
+        const params = new URLSearchParams({ taskId })
+        if (severity) params.set('severity', severity)
+        if (status) params.set('status', status)
+        try {
+          const payload = await requestJson(API + '/findings?' + params.toString())
+          setRows(sortNewest(listOf(payload, 'findings'), 'createdAt'))
+          setError('')
+        } catch (exc) {
+          // Keep the last good rows; the banner reports the failed poll.
+          setError('发现读取失败：' + (exc?.message || exc))
+        } finally {
+          setLoaded(true)
+        }
+      }, [taskId, severity, status])
+
+      const reload = useActivePoll(active, 3000, load, taskId + '|' + severity + '|' + status)
+
+      React.useEffect(() => { setPage(1) }, [taskId, severity, status])
+
+      const total = rows.length
+      const pageCount = Math.max(1, Math.ceil(total / pageSize))
+      const currentPage = Math.min(page, pageCount)
+      const pageRows = rows.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+      const filtered = severity !== '' || status !== ''
+
+      const changeStatus = async (finding, nextStatus) => {
+        setPendingId(finding.id)
+        setNotice(null)
+        try {
+          await patchJson(API + '/findings', { id: finding.id, status: nextStatus })
+          setRows((current) => current.map((item) => (item.id === finding.id ? { ...item, status: nextStatus } : item)))
+          setNotice({ tone: 'ok', text: '已改为「' + statusLabel('finding', nextStatus) + '」' })
+          reload()
+        } catch (exc) {
+          const approvalId = exc?.payload?.approvalId
+          setNotice({
+            tone: 'error',
+            text: exc?.status === 409
+              ? '需要审批：高危发现确认前需人类审批' + (approvalId ? '（审批 ' + approvalId + '）' : '')
+              : '动作失败：' + (exc?.message || exc),
+          })
+        } finally {
+          setPendingId('')
+        }
+      }
+
+      const columns = [
+        {
+          key: 'severity',
+          label: '严重度',
+          width: '84px',
+          render: (item) => h(StatusBadge, { domain: 'severity', value: item.severity ?? 'info' }),
+        },
+        {
+          key: 'status',
+          label: '状态',
+          width: '146px',
+          render: (item) => h('select', {
+            value: item.status ?? 'pending',
+            disabled: pendingId === item.id,
+            title: '行内修改处置状态（PATCH /api/findings）',
+            onClick: (event) => event.stopPropagation(),
+            onMouseDown: (event) => event.stopPropagation(),
+            onChange: (event) => { void changeStatus(item, event.target.value) },
+            style: {
+              height: '24px',
+              padding: '0 4px',
+              borderRadius: '5px',
+              border: '1px solid ' + line,
+              background: surface,
+              color: ink,
+              fontSize: '11px',
+            },
+          }, FINDING_STATUS_OPTIONS.map((value) => h('option', { key: value, value }, statusLabel('finding', value)))),
+        },
+        {
+          key: 'name',
+          label: '标题',
+          render: (item) => h('div', {
+            title: item.summary || item.name || item.id,
+            style: { maxWidth: '560px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+          }, item.name || item.summary || item.id),
+        },
+        {
+          key: 'evidence',
+          label: '证据',
+          width: '52px',
+          align: 'right',
+          numeric: true,
+          render: (item) => h('span', { title: '证据数：优先 evidenceCount，其次锚定资产数' }, String(evidenceCountOf(item))),
+        },
+        {
+          key: 'createdAt',
+          label: '时间',
+          width: '104px',
+          render: (item) => h(RelativeTime, { value: item.createdAt }),
+        },
+      ]
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 14px',
+          gap: '10px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flexShrink: 0 } },
+        h(SelectInput, {
+          value: severity,
+          ariaLabel: '按严重度筛选',
+          options: [{ value: '', label: '全部严重度' }, ...SEVERITY_OPTIONS.map((value) => ({ value, label: statusLabel('severity', value) }))],
+          onChange: setSeverity,
+          style: { width: '130px' },
+        }),
+        h(SelectInput, {
+          value: status,
+          ariaLabel: '按状态筛选',
+          options: [{ value: '', label: '全部状态' }, ...FINDING_STATUS_OPTIONS.map((value) => ({ value, label: statusLabel('finding', value) }))],
+          onChange: setStatus,
+          style: { width: '130px' },
+        }),
+        h(ActionButton, { onClick: () => reload(), title: '立即刷新（自动轮询 3s）' }, '刷新'),
+        h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+          h('span', { style: { color: muted, fontSize: '11px' } }, total + ' 条' + (filtered ? '（已筛选）' : '')),
+          h(ExportLinks, { sessionId, taskId }))),
+      notice ? h(InlineNotice, { tone: notice.tone }, notice.text) : null,
+      error ? h(InlineNotice, { tone: 'error' }, error) : null,
+      !loaded && !error
+        ? h('div', { style: { color: muted, padding: '10px 2px' } }, '读取中…')
+        : h(DataTable, {
+          columns,
+          rows: pageRows,
+          onRowClick: (item) => setSelected(item),
+          empty: filtered ? '没有符合筛选条件的发现' : '暂无发现',
+          emptyHint: filtered
+            ? '调整严重度 / 状态筛选后重试。'
+            : 'worker 记录发现后会出现在这里；列表与筛选由 /api/findings 提供。',
+          rowKey: (item) => item.id,
+          footer: h(Pager, {
+            page: currentPage,
+            pageSize,
+            total,
+            onPage: setPage,
+            onPageSize: (value) => { setPageSize(value); setPage(1) },
+          }),
+        }),
+      h(FindingSheet, { open: Boolean(selected), finding: selected, taskId, onClose: () => setSelected(null) }))
+    }
+
+    /**
+     * Finding detail Sheet: summary, evidence/PoC, report, anchored assets,
+     * retest history and approval records. All three reads are independent, so
+     * one failed route degrades only its own section.
+     */
+    function FindingSheet(props) {
+      const { open, finding, taskId, onClose } = props
+      const findingId = finding?.id ?? ''
+      const [detail, setDetail] = React.useState(null)
+      const [approvals, setApprovals] = React.useState([])
+      const [retests, setRetests] = React.useState([])
+      const [error, setError] = React.useState('')
+      const [loading, setLoading] = React.useState(false)
+      const [tick, setTick] = React.useState(0)
+
+      React.useEffect(() => {
+        if (!open || !findingId) return undefined
+        let cancelled = false
+        setLoading(true)
+        setError('')
+        setDetail(null)
+        setApprovals([])
+        setRetests([])
+        Promise.allSettled([
+          requestJson(API + '/findings?id=' + encodeURIComponent(findingId)),
+          requestJson(API + '/approvals?taskId=' + encodeURIComponent(taskId)),
+          requestJson(API + '/retests?findingId=' + encodeURIComponent(findingId)),
+        ]).then((results) => {
+          if (cancelled) return
+          const detailResult = results[0]
+          if (detailResult.status === 'fulfilled') {
+            setDetail(detailResult.value?.finding ?? null)
+          } else {
+            setError('发现详情读取失败：' + (detailResult.reason?.message || detailResult.reason))
+          }
+          if (results[1].status === 'fulfilled') {
+            setApprovals(listOf(results[1].value, 'approvals').filter((row) => row.findingId === findingId))
+          }
+          if (results[2].status === 'fulfilled') {
+            setRetests(listOf(results[2].value, 'retests'))
+          }
+          setLoading(false)
+        })
+        return () => { cancelled = true }
+      }, [open, findingId, taskId, tick])
+
+      const record = detail ?? finding ?? null
+      const section = (title, content) => h('div', { style: { marginBottom: '12px' } },
+        h('div', { style: { fontWeight: 600, fontSize: '11.5px', marginBottom: '4px' } }, title),
+        content)
+      const block = (text) => (text !== undefined && text !== null && String(text).trim() !== '')
+        ? h('div', {
+          style: {
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            background: raised,
+            border: '1px solid ' + line,
+            borderRadius: '6px',
+            padding: '8px 10px',
+          },
+        }, String(text))
+        : h('div', { style: { color: muted } }, EM_DASH)
+
+      return h(Sheet, {
+        open,
+        title: record?.name || '发现详情',
+        subtitle: findingId,
+        onClose,
+        footer: h(React.Fragment, null,
+          h(ActionButton, { onClick: () => setTick((value) => value + 1), disabled: loading }, '刷新'),
+          h('span', { style: { marginLeft: 'auto', color: muted, fontSize: '11px' } },
+            record?.updatedAt ? '更新于 ' + formatTime(record.updatedAt) : '')),
+      },
+      loading && !record ? h('div', { style: { color: muted } }, '读取中…') : null,
+      error ? h(InlineNotice, { tone: 'error' }, error) : null,
+      record
+        ? h(React.Fragment, null,
+          h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' } },
+            h(StatusBadge, { domain: 'severity', value: record.severity ?? 'info' }),
+            h(StatusBadge, { domain: 'finding', value: record.status ?? 'pending' }),
+            record.vulnclass ? h(Chip, { tone: 'violet' }, String(record.vulnclass)) : null,
+            record.worker ? h(Chip, { mono: true, title: 'worker' }, String(record.worker)) : null,
+            record.reportStale ? h(Chip, { tone: 'amber', title: '报告可能过期' }, '报告过期') : null,
+            h(Chip, { mono: true, title: record.id }, record.id)),
+          h('div', { style: { display: 'flex', gap: '16px', flexWrap: 'wrap', color: muted, fontSize: '11px', marginBottom: '10px' } },
+            h('span', null, '创建 ' + formatTime(record.createdAt)),
+            h('span', null, '更新 ' + formatTime(record.updatedAt))),
+          section('摘要', block(record.summary)),
+          section('证据 / PoC', block(record.evidence)),
+          section('报告', (record.report && String(record.report).trim() !== '')
+            ? h('pre', {
+              style: {
+                margin: 0,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                fontFamily: MONO_FONT,
+                fontSize: '11.5px',
+                background: raised,
+                border: '1px solid ' + line,
+                borderRadius: '6px',
+                padding: '8px 10px',
+                maxHeight: '320px',
+                overflow: 'auto',
+              },
+            }, String(record.report))
+            : h('div', { style: { color: muted } }, '暂无报告')),
+          section('锚定资产', (Array.isArray(record.assetIds) && record.assetIds.length > 0)
+            ? h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
+              record.assetIds.map((id) => h(Chip, { key: String(id), mono: true }, String(id))))
+            : h('div', { style: { color: muted } }, '无锚定资产')),
+          section('复核记录', retests.length === 0
+            ? h('div', { style: { color: muted } }, '暂无复测记录')
+            : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none' } }, retests.map((item) => h('li', {
+              key: item.id,
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '5px 0',
+                borderTop: '1px dashed ' + line,
+              },
+            },
+            h(StatusBadge, { domain: 'retest', value: item.status }),
+            h(StatusBadge, { domain: 'verdict', value: item.verdict ?? '' }),
+            h('span', {
+              style: { flex: 1, minWidth: 0, color: muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, item.notes || item.summary || EM_DASH),
+            h(RelativeTime, { value: item.createdAt }))))),
+          section('审批记录', approvals.length === 0
+            ? h('div', { style: { color: muted } }, '暂无审批记录')
+            : h('ul', { style: { margin: 0, padding: 0, listStyle: 'none' } }, approvals.map((item) => h('li', {
+              key: item.id,
+              style: { padding: '5px 0', borderTop: '1px dashed ' + line },
+            },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+              h(StatusBadge, { domain: 'approval', value: item.status }),
+              h(StatusBadge, { domain: 'execution', value: item.executionStatus }),
+              h('span', { style: { marginLeft: 'auto' } }, h(RelativeTime, { value: item.createdAt }))),
+            item.reason
+              ? h('div', { style: { color: muted, fontSize: '11px', marginTop: '2px', wordBreak: 'break-word' } }, String(item.reason))
+              : null)))))
+        : null)
+    }
+
+    // ── Assets tab ───────────────────────────────────────────────────────────
+
+    /**
+     * 测试资产: kind tabs with counts, table (kind/key/anchors/inScope/
+     * updatedAt), add Sheet, remove confirmation, pagination and detail Sheet.
+     * `/api/assets` is Task 7's route; while it is unmounted the tab falls back
+     * to the task's scope rows (or the snapshot graph entities) and says so
+     * instead of showing a fake list.
+     */
+    function AssetsTab(props) {
+      const { active, task, snap, taskMeta, metaError, reloadTaskMeta } = props
+      const taskId = task.id
+      const [assets, setAssets] = React.useState([])
+      const [missingRoute, setMissingRoute] = React.useState(false)
+      const [loaded, setLoaded] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [kindFilter, setKindFilter] = React.useState('all')
+      const [page, setPage] = React.useState(1)
+      const [pageSize, setPageSize] = React.useState(20)
+      const [selected, setSelected] = React.useState(null)
+      const [addOpen, setAddOpen] = React.useState(false)
+      const [addError, setAddError] = React.useState('')
+      const [removeTarget, setRemoveTarget] = React.useState(null)
+      const [busy, setBusy] = React.useState('')
+      const [notice, setNotice] = React.useState(null)
+
+      const load = React.useCallback(async () => {
+        try {
+          const payload = await requestJson(API + '/assets?taskId=' + encodeURIComponent(taskId))
+          setAssets(listOf(payload, 'assets').map(normalizeAsset))
+          setMissingRoute(false)
+          setError('')
+        } catch (exc) {
+          if (exc?.status === 404 || exc?.status === 405) {
+            // Task 7 has not mounted the route yet: degrade to scope rows.
+            setAssets([])
+            setMissingRoute(true)
+            setError('')
+          } else {
+            setError('资产读取失败：' + (exc?.message || exc))
+          }
+        } finally {
+          setLoaded(true)
+        }
+      }, [taskId])
+
+      useActivePoll(active, 0, load, taskId)
+
+      React.useEffect(() => { setPage(1) }, [taskId, kindFilter])
+
+      const scopeRows = assetRowsFromScope(taskMeta?.scope)
+      const graphRows = assetRowsFromGraph(snap)
+      const rows = missingRoute ? (scopeRows.length > 0 ? scopeRows : graphRows) : assets
+      const usingGraphFallback = missingRoute && scopeRows.length === 0 && graphRows.length > 0
+      const kinds = assetKinds(rows)
+      const visible = kindFilter === 'all' ? rows : rows.filter((item) => item.kind === kindFilter)
+      const total = visible.length
+      const pageCount = Math.max(1, Math.ceil(total / pageSize))
+      const currentPage = Math.min(page, pageCount)
+      const pageRows = visible.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+      const defaultKind = kindFilter === 'all' ? (kinds[0]?.kind ?? 'file') : kindFilter
+
+      const runAssetWrite = async (action, kind, key) => {
+        setBusy(action)
+        setNotice(null)
+        try {
+          await writeAsset(taskId, action, kind, key)
+          setNotice({
+            tone: 'ok',
+            text: action === 'add' ? '已登记 ' + kind + ':' + key : '已移出 ' + kind + ':' + key,
+          })
+          setSelected(null)
+          setRemoveTarget(null)
+          await load()
+          reloadTaskMeta?.()
+          return { ok: true, error: '' }
+        } catch (exc) {
+          const message = '动作失败：' + (exc?.message || exc)
+          setNotice({ tone: 'error', text: message })
+          return { ok: false, error: message }
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const columns = [
+        {
+          key: 'kind',
+          label: '类型',
+          width: '108px',
+          render: (item) => h(Chip, { mono: true, title: item.kind }, item.kind),
+        },
+        {
+          key: 'key',
+          label: '键 / 路径',
+          maxWidth: '620px',
+          render: (item) => h('span', {
+            title: item.key,
+            style: {
+              display: 'block',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              fontFamily: MONO_FONT,
+              fontSize: '11.5px',
+            },
+          }, formatCell(item.key)),
+        },
+        {
+          key: 'anchors',
+          label: '锚定',
+          width: '58px',
+          align: 'right',
+          numeric: true,
+          render: (item) => (item.anchors === null ? EM_DASH : String(item.anchors)),
+        },
+        {
+          key: 'inScope',
+          label: '范围',
+          width: '78px',
+          render: (item) => (item.inScope === null
+            ? EM_DASH
+            : h(Chip, { tone: item.inScope ? 'green' : 'slate' }, item.inScope ? '范围内' : '范围外')),
+        },
+        {
+          key: 'updatedAt',
+          label: '更新',
+          width: '100px',
+          render: (item) => h(RelativeTime, { value: item.updatedAt }),
+        },
+        {
+          key: 'actions',
+          label: '',
+          width: '58px',
+          render: (item) => h('span', {
+            style: { display: 'inline-flex' },
+            onClick: (event) => event.stopPropagation(),
+            onMouseDown: (event) => event.stopPropagation(),
+          }, h(ActionButton, {
+            tone: 'danger',
+            title: '只移出 scope，实体与证据保留',
+            disabled: busy !== '',
+            onClick: () => setRemoveTarget(item),
+          }, '移出')),
+        },
+      ]
+
+      const kindTabs = [{ kind: 'all', count: rows.length }, ...kinds]
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 14px',
+          gap: '10px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap', flexShrink: 0 } },
+        kindTabs.map((entry) => h('button', {
+          key: entry.kind,
+          type: 'button',
+          onClick: () => setKindFilter(entry.kind),
+          style: {
+            ...tabStyle(kindFilter === entry.kind),
+            height: '26px',
+            padding: '0 9px',
+            fontSize: '11.5px',
+          },
+        },
+        entry.kind === 'all' ? '全部' : entry.kind,
+        h('span', { style: { color: kindFilter === entry.kind ? ink : muted, fontWeight: 400 } }, String(entry.count)))),
+        h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+          h(ActionButton, { tone: 'primary', onClick: () => { setAddError(''); setAddOpen(true) } }, '新增范围'),
+          h(ActionButton, { onClick: () => { void load() } }, '刷新'))),
+      notice ? h(InlineNotice, { tone: notice.tone }, notice.text) : null,
+      missingRoute
+        ? h(InlineNotice, null,
+          usingGraphFallback
+            ? '资产接口 /api/assets 待接入（Task 7）；下表来自快照图实体（快照未投影真实 kind，统一显示 entity），锚定 / 更新时间显示 ' + EM_DASH + '。'
+            : '资产接口 /api/assets 待接入（Task 7）；下表来自任务 scope 登记，锚定 / 更新时间显示 ' + EM_DASH
+              + '。新增与移出仍会通过 /api/scope 生效。')
+        : null,
+      missingRoute && metaError ? h(InlineNotice, { tone: 'error' }, '任务详情不可用：' + metaError) : null,
+      error ? h(InlineNotice, { tone: 'error' }, error) : null,
+      !loaded && !error
+        ? h('div', { style: { color: muted, padding: '10px 2px' } }, '读取中…')
+        : h(DataTable, {
+          columns,
+          rows: pageRows,
+          onRowClick: (item) => setSelected(item),
+          empty: kindFilter === 'all' ? '暂无测试资产' : '该类型暂无资产',
+          emptyHint: missingRoute
+            ? '资产接口待接入；在总览的范围管理登记实体后会在此回显。'
+            : '用「新增范围」登记文件 / 模块 / 依赖，覆盖分母随之变化。',
+          rowKey: (item) => item.id,
+          footer: h(Pager, {
+            page: currentPage,
+            pageSize,
+            total,
+            onPage: setPage,
+            onPageSize: (value) => { setPageSize(value); setPage(1) },
+          }),
+        }),
+      h(Sheet, {
+        open: Boolean(selected),
+        title: selected ? selected.kind + ' · ' + selected.key : '资产详情',
+        subtitle: missingRoute
+          ? (usingGraphFallback ? '快照图实体（/api/assets 待接入）' : 'scope 登记（/api/assets 待接入）')
+          : '来自 /api/assets',
+        onClose: () => setSelected(null),
+        footer: selected
+          ? h(React.Fragment, null,
+            h(ActionButton, { onClick: () => setSelected(null) }, '关闭'),
+            h('span', { style: { marginLeft: 'auto' } },
+              selected.inScope === false
+                ? null
+                : h(ActionButton, {
+                  tone: 'danger',
+                  disabled: busy !== '',
+                  onClick: () => setRemoveTarget(selected),
+                }, '移出范围')))
+          : null,
+      },
+      selected
+        ? h('div', null,
+          h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' } },
+            h(Chip, { mono: true }, selected.kind),
+            h(Chip, {
+              tone: selected.inScope === false ? 'slate' : selected.inScope === true ? 'green' : 'neutral',
+            }, selected.inScope === false ? '范围外' : selected.inScope === true ? '范围内' : '范围未知'),
+            h(Chip, { mono: true, title: selected.key }, selected.key)),
+          kvRow('ID', h('span', { style: { fontFamily: MONO_FONT } }, selected.id)),
+          kvRow('类型', selected.kind),
+          kvRow('键 / 路径', selected.key || EM_DASH),
+          kvRow('锚定证据', selected.anchors === null ? EM_DASH : String(selected.anchors)),
+          kvRow('范围', selected.inScope === null ? EM_DASH : (selected.inScope ? '范围内' : '范围外')),
+          kvRow('更新时间', h(RelativeTime, { value: selected.updatedAt })),
+          h('div', { style: { color: muted, fontSize: '11px', marginTop: '10px' } },
+            '移出只解除 scope 关联，实体与已记录的证据保留（spec §2.7）。'))
+        : null),
+      h(AssetAddSheet, {
+        open: addOpen,
+        defaultKind,
+        kinds: kinds.map((entry) => entry.kind),
+        busy: busy === 'add',
+        error: addError,
+        onClose: () => setAddOpen(false),
+        onSubmit: (kind, key) => {
+          setAddError('')
+          void runAssetWrite('add', kind, key).then((result) => {
+            if (result.ok) setAddOpen(false)
+            else setAddError(result.error)
+          })
+        },
+      }),
+      h(ConfirmDialog, {
+        open: Boolean(removeTarget),
+        title: '移出测试范围',
+        message: removeTarget
+          ? '确认将 ' + removeTarget.kind + ':' + removeTarget.key + ' 移出 scope？实体与已记录证据保留，只解除范围关联。'
+          : '',
+        confirmLabel: '移出',
+        busy: busy === 'delete',
+        onCancel: () => setRemoveTarget(null),
+        onConfirm: () => {
+          if (removeTarget) void runAssetWrite('delete', removeTarget.kind, removeTarget.key)
+        },
+      }))
+    }
+
+    /** 新增范围 Sheet: free-form kind (with datalist) + key, POST /api/assets. */
+    function AssetAddSheet(props) {
+      const { open, defaultKind, kinds, busy, error, onClose, onSubmit } = props
+      const [kind, setKind] = React.useState(defaultKind || 'file')
+      const [key, setKey] = React.useState('')
+      const [localError, setLocalError] = React.useState('')
+      React.useEffect(() => {
+        if (!open) return
+        setKind(defaultKind || 'file')
+        setKey('')
+        setLocalError('')
+      }, [open, defaultKind])
+      const submit = () => {
+        const nextKind = kind.trim()
+        const nextKey = key.trim()
+        if (!nextKind) { setLocalError('请填写类型（kind）'); return }
+        if (!nextKey) { setLocalError('请填写键（key / 路径）'); return }
+        setLocalError('')
+        onSubmit?.(nextKind, nextKey)
+      }
+      const listId = 'dsh-explore-asset-kinds'
+      return h(Sheet, {
+        open,
+        title: '新增测试范围',
+        subtitle: 'POST /api/assets（不可用时回退 /api/scope）',
+        onClose,
+        footer: h(React.Fragment, null,
+          h(ActionButton, { onClick: onClose, disabled: busy }, '取消'),
+          h('span', { style: { marginLeft: 'auto' } },
+            h(ActionButton, { tone: 'primary', onClick: submit, disabled: busy }, busy ? '提交中…' : '登记'))),
+      },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h('div', null,
+          h('div', { style: { color: muted, fontSize: '11px', marginBottom: '4px' } }, '类型（kind）'),
+          h(TextInput, {
+            value: kind,
+            onChange: setKind,
+            list: listId,
+            placeholder: 'file / module / dependency / doc / section',
+          }),
+          h('datalist', { id: listId }, kinds.map((value) => h('option', { key: value, value })))),
+        h('div', null,
+          h('div', { style: { color: muted, fontSize: '11px', marginBottom: '4px' } }, '键（key / 路径）'),
+          h(TextInput, {
+            value: key,
+            onChange: setKey,
+            placeholder: '例如 src/engine.js',
+            onKeyDown: (event) => { if (event.key === 'Enter') submit() },
+          })),
+        h('div', { style: { color: muted, fontSize: '11px' } },
+          '登记后写入 task.scope 并创建实体；覆盖分母随 scope 变化（spec §2.7）。'),
+        localError ? h(InlineNotice, { tone: 'error' }, localError) : null,
+        error ? h(InlineNotice, { tone: 'error' }, error) : null))
+    }
+
+    // ── Coverage tab ─────────────────────────────────────────────────────────
+
+    /**
+     * 资产覆盖图: grouped-by-kind nodes in three colors, fold nodes, legend and
+     * a detail Sheet. Loads once per entry and on manual refresh (spec §4.3).
+     * A missing `/api/coverage-graph` degrades to an explicit empty state that
+     * still shows the snapshot's simplified coverage numbers.
+     */
+    function CoverageTab(props) {
+      const { active, task, snap } = props
+      const taskId = task.id
+      const [graph, setGraph] = React.useState({ nodes: [], edges: [], groups: [] })
+      const [missingRoute, setMissingRoute] = React.useState(false)
+      const [loaded, setLoaded] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [selected, setSelected] = React.useState(null)
+      const [expanded, setExpanded] = React.useState(() => new Set())
+
+      const load = React.useCallback(async () => {
+        try {
+          const payload = await requestJson(API + '/coverage-graph?taskId=' + encodeURIComponent(taskId))
+          setGraph(normalizeCoverageGraph(payload))
+          setMissingRoute(false)
+          setError('')
+        } catch (exc) {
+          if (exc?.status === 404 || exc?.status === 405) {
+            setGraph({ nodes: [], edges: [], groups: [] })
+            setMissingRoute(true)
+            setError('')
+          } else {
+            setError('覆盖图读取失败：' + (exc?.message || exc))
+          }
+        } finally {
+          setLoaded(true)
+        }
+      }, [taskId])
+
+      const reload = useActivePoll(active, 0, load, taskId)
+
+      const nodes = graph.nodes
+      const groups = React.useMemo(() => coverageGroups(nodes), [nodes])
+      const counts = React.useMemo(() => {
+        let covered = 0
+        let uncovered = 0
+        let out = 0
+        for (const node of nodes) {
+          const state = coverageState(node)
+          if (state === 'covered') covered += 1
+          else if (state === 'uncovered') uncovered += 1
+          else out += 1
+        }
+        return { covered, uncovered, out }
+      }, [nodes])
+      const selectedRelations = selected
+        ? graph.edges.filter((edge) => edge.from === selected.id || edge.to === selected.id)
+        : []
+      const labelOf = (id) => {
+        const node = nodes.find((item) => item.id === id)
+        return node ? (node.label || node.id) : id
+      }
+      const toggleFold = (id) => {
+        setExpanded((current) => {
+          const next = new Set(current)
+          if (next.has(id)) next.delete(id)
+          else next.add(id)
+          return next
+        })
+      }
+      const coverage = snap.coverage ?? { unit: 'file', total: 0, covered: 0 }
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          padding: '12px 16px 20px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', maxWidth: '1120px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } },
+          h('span', { style: { fontWeight: 600, fontSize: '12.5px' } }, '资产覆盖图'),
+          Object.entries(COVERAGE_META).map(([state, meta]) => h('span', {
+            key: state,
+            style: { display: 'inline-flex', alignItems: 'center', gap: '4px', color: muted, fontSize: '11px' },
+          },
+          h('span', { style: { width: '8px', height: '8px', borderRadius: '50%', background: TONES[meta.tone].text } }),
+          meta.label)),
+          h('span', { style: { color: muted, fontSize: '11px' } },
+            '共 ' + nodes.length + ' 个节点'),
+          h('span', { style: { marginLeft: 'auto', display: 'inline-flex', gap: '6px' } },
+            h(ActionButton, { onClick: () => { void reload() }, title: '手动刷新（本 tab 不自动轮询）' }, '刷新'))),
+        error ? h(InlineNotice, { tone: 'error' }, error) : null,
+        missingRoute
+          ? h(React.Fragment, null,
+            h(EmptyState, {
+              title: '覆盖数据待接入',
+              hint: '覆盖图接口 /api/coverage-graph 尚未挂载（Task 7）。快照口径（简化）：'
+                + String(coverage.covered ?? 0) + ' / ' + String(coverage.total ?? 0) + ' ' + String(coverage.unit ?? 'file')
+                + '。挂载后此处会按 kind 分组展示节点、折叠与范围外状态。',
+              action: h(ActionButton, { onClick: () => { void reload() } }, '重试'),
+            }),
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' } },
+              h(StatCard, {
+                label: '快照覆盖',
+                value: String(coverage.covered ?? 0) + ' / ' + String(coverage.total ?? 0),
+                sub: String(coverage.unit ?? 'file'),
+                bar: coverage.total > 0 ? (coverage.covered / coverage.total) : 0,
+              })))
+          : !loaded
+            ? h('div', { style: { color: muted, padding: '10px 2px' } }, '读取中…')
+            : nodes.length === 0
+              ? h(EmptyState, {
+                title: '暂无覆盖节点',
+                hint: 'scope 登记实体后，/api/coverage-graph 会返回按 kind 分组的节点。',
+              })
+              : h(React.Fragment, null,
+                h('div', {
+                  style: { display: 'flex', gap: '8px', flexWrap: 'wrap', color: muted, fontSize: '11px' },
+                },
+                h(Chip, { tone: 'green' }, '已覆盖 ' + counts.covered),
+                h(Chip, { tone: 'amber' }, '未覆盖 ' + counts.uncovered),
+                h(Chip, { tone: 'slate' }, '范围外 ' + counts.out),
+                h('span', null, '关系 ' + graph.edges.length + ' 条')),
+                groups.map((group) => {
+                  const meta = (Array.isArray(graph.groups) ? graph.groups : []).find((entry) => entry.kind === group.kind) ?? null
+                  const foldNodes = group.items.filter((node) => node.kind === 'fold' && expanded.has(node.id) && node.members)
+                  return h('section', {
+                    key: group.kind,
+                    style: {
+                      border: '1px solid ' + line,
+                      borderRadius: '8px',
+                      padding: '8px 10px',
+                      background: raised,
+                    },
+                  },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' } },
+                    h('span', { style: { fontWeight: 600 } }, meta?.label ?? group.kind),
+                    meta && meta.label !== group.kind
+                      ? h('span', { style: { color: muted, fontSize: '11px', fontFamily: MONO_FONT } }, group.kind)
+                      : null,
+                    h('span', { style: { color: muted, fontSize: '11px' } }, group.items.length + ' 个')),
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' } },
+                    group.items.map((node) => {
+                      if (node.kind === 'fold') {
+                        const isOpen = expanded.has(node.id)
+                        return h('button', {
+                          key: node.id,
+                          type: 'button',
+                          title: node.members ? '展开/收起折叠成员' : '折叠节点详情',
+                          onClick: () => {
+                            if (node.members && node.members.length > 0) toggleFold(node.id)
+                            else setSelected(node)
+                          },
+                          style: {
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                            maxWidth: '300px',
+                            padding: '2px 8px',
+                            borderRadius: '6px',
+                            cursor: 'pointer',
+                            fontSize: '11.5px',
+                            background: 'transparent',
+                            color: muted,
+                            border: '1px dashed ' + line,
+                          },
+                        },
+                        h('span', null, (isOpen ? '▾ ' : '▸ ') + (node.label || '折叠节点')),
+                        node.memberCount !== null ? h('span', null, '(' + node.memberCount + ')') : null)
+                      }
+                      const state = coverageState(node)
+                      const meta = COVERAGE_META[state]
+                      const palette = TONES[meta.tone]
+                      return h('button', {
+                        key: node.id,
+                        type: 'button',
+                        title: (node.label || node.id) + '（' + meta.label + '）',
+                        onClick: () => setSelected(node),
+                        style: {
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          maxWidth: '280px',
+                          padding: '2px 8px',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                          fontSize: '11.5px',
+                          background: palette.bg,
+                          color: palette.text,
+                          border: '1px solid ' + palette.border,
+                        },
+                      },
+                      h('span', { style: { width: '6px', height: '6px', borderRadius: '50%', background: 'currentColor', flexShrink: 0 } }),
+                      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, node.label || node.id))
+                    })),
+                  foldNodes.map((node) => h('div', {
+                    key: 'members-' + node.id,
+                    style: { marginTop: '6px', color: muted, fontSize: '11px', wordBreak: 'break-word' },
+                  }, '包含：' + node.members.join(' / '))))
+                })),
+        h(Sheet, {
+          open: Boolean(selected),
+          title: selected ? (selected.label || selected.id) : '覆盖节点',
+          subtitle: selected ? selected.kind : '',
+          onClose: () => setSelected(null),
+        },
+        selected
+          ? h('div', null,
+            h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' } },
+              h(Chip, { mono: true }, selected.kind),
+              h(Chip, { tone: COVERAGE_META[coverageState(selected)].tone }, COVERAGE_META[coverageState(selected)].label),
+              h(Chip, { tone: selected.inScope ? 'blue' : 'slate' }, selected.inScope ? '范围内' : '范围外')),
+            kvRow('ID', h('span', { style: { fontFamily: MONO_FONT } }, selected.id)),
+            selected.key ? kvRow('key', selected.key) : null,
+            kvRow('覆盖', selected.covered ? '有 fact 锚定' : '无 fact 锚定'),
+            selected.anchors !== null ? kvRow('锚定数', String(selected.anchors)) : null,
+            kvRow('更新', h(RelativeTime, { value: selected.updatedAt })),
+            selected.memberCount !== null ? kvRow('折叠成员数', String(selected.memberCount)) : null,
+            selected.members && selected.members.length > 0
+              ? kvRow('成员 ID', selected.members.join(' / '))
+              : null,
+            h('div', { style: { marginTop: '12px', fontWeight: 600, fontSize: '11.5px' } },
+              '关联关系（' + selectedRelations.length + '）'),
+            selectedRelations.length === 0
+              ? h('div', { style: { color: muted, marginTop: '4px' } }, '无连线')
+              : h('ul', { style: { margin: '4px 0 0', padding: 0, listStyle: 'none' } },
+                selectedRelations.map((edge) => h('li', {
+                  key: edge.from + '>' + edge.to + ':' + edge.relation,
+                  style: {
+                    padding: '4px 0',
+                    borderTop: '1px dashed ' + line,
+                    wordBreak: 'break-word',
+                    color: muted,
+                    fontSize: '11.5px',
+                  },
+                }, edge.relation + ' · ' + labelOf(edge.from === selected.id ? edge.to : edge.from)))))
+          : null))
+      )
+    }
+
+    // ── Report tab ───────────────────────────────────────────────────────────
+
+    /**
+     * 报告: the task's Markdown report in a `<pre>`, copy/download, the
+     * `includeAll` switch and the CSV/JSON export links. The route is read on
+     * entry and on manual refresh only.
+     */
+    function ReportTab(props) {
+      const { active, task, sessionId } = props
+      const [text, setText] = React.useState('')
+      const [loaded, setLoaded] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [includeAll, setIncludeAll] = React.useState(false)
+      const [busy, setBusy] = React.useState(false)
+      const [copied, setCopied] = React.useState('')
+
+      const load = React.useCallback(async () => {
+        setBusy(true)
+        try {
+          const markdown = await loadReportMarkdown(sessionId, includeAll)
+          setText(markdown)
+          setError('')
+        } catch (exc) {
+          setError(exc?.status === 404 ? '报告尚未生成' : '报告读取失败：' + (exc?.message || exc))
+        } finally {
+          setBusy(false)
+          setLoaded(true)
+        }
+      }, [sessionId, includeAll])
+
+      const reload = useActivePoll(active, 0, load, sessionId + '|' + (includeAll ? 'all' : 'scoped'))
+
+      const copy = async () => {
+        if (!text) return
+        try {
+          const ok = await copyText(text)
+          setCopied(ok ? '已复制' : '复制失败')
+        } catch {
+          setCopied('复制失败')
+        }
+        setTimeout(() => setCopied(''), 1800)
+      }
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 16px',
+          gap: '10px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flexShrink: 0 } },
+        h('span', { style: { fontWeight: 600, fontSize: '12.5px' } }, '审计报告（Markdown）'),
+        h(CheckInput, {
+          checked: includeAll,
+          onChange: setIncludeAll,
+          label: '包含全部记录（includeAll）',
+          title: '作为 query 参数透传；后端未实现时不影响内容',
+        }),
+        h(ActionButton, { onClick: () => { void reload() }, disabled: busy }, busy ? '读取中…' : '刷新'),
+        h(ActionButton, { onClick: () => void copy(), disabled: !text }, copied || '复制'),
+        h(ActionButton, { onClick: () => downloadText(task.id + '-report.md', text), disabled: !text }, '下载'),
+        h('span', { style: { marginLeft: 'auto' } }, h(ExportLinks, { sessionId, taskId: task.id, includeAll }))),
+      h('div', { style: { color: muted, fontSize: '11px' } },
+        'GET /api/report?format=md；includeAll 作为查询参数透传，是否影响内容由后端报告实现决定。'),
+      error && !text
+        ? h(EmptyState, {
+          title: error,
+          hint: '任务尚未产出报告，或报告接口返回 404。稍后再点「刷新」重试。',
+          action: h(ActionButton, { onClick: () => { void reload() }, disabled: busy }, '重试'),
+        })
+        : null,
+      error && text ? h(InlineNotice, { tone: 'error' }, error + '（显示上次内容）') : null,
+      !loaded && !text && !error ? h('div', { style: { color: muted } }, '读取中…') : null,
+      loaded && !text && !error
+        ? h(EmptyState, { title: '报告为空', hint: '报告由 profile.report 生成；任务尚无 finding 时可能为空。' })
+        : null,
+      text
+        ? h('pre', {
+          style: {
+            flex: 1,
+            minHeight: 0,
+            overflow: 'auto',
+            margin: 0,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            fontFamily: MONO_FONT,
+            fontSize: '12px',
+            lineHeight: '1.6',
+            border: '1px solid ' + line,
+            borderRadius: '8px',
+            background: raised,
+            padding: '12px 14px',
+            boxSizing: 'border-box',
+          },
+        }, text)
+        : null)
+    }
+
+    /** The five simple tabs Task 10 owns; everything else stays a placeholder. */
+    const TAB_VIEWS = {
+      overview: OverviewTab,
+      findings: FindingsTab,
+      assets: AssetsTab,
+      coverage: CoverageTab,
+      report: ReportTab,
+    }
+
     /** Uniform placeholder for a tab whose data lands in a later task. */
     function TabPlaceholder(props) {
       const { tab } = props
@@ -1080,12 +3575,21 @@ window.__ModuleLoader__.load({
     /** Main-area view: full-bleed detail header + switchable tab bodies. */
     function ExploreView(props) {
       const { sessionId } = props
-      const { snap, error } = useSnapshot(sessionId)
+      const { snap, error, reload: reloadSnapshot } = useSnapshot(sessionId)
+      const { meta: taskMeta, metaError, reload: reloadTaskMeta } = useTaskMeta(snap?.task?.id ?? '')
       const [busy, setBusy] = React.useState('')
       const [actionError, setActionError] = React.useState('')
       const [history, setHistory] = React.useState(null)
       const [showHistory, setShowHistory] = React.useState(false)
       const [activeTab, setActiveTab] = React.useState('graph')
+      // Tabs are mounted lazily on first visit and then kept mounted (display
+      // toggled), so filters, pages and Sheets survive switching. A tab only
+      // fetches while active, so an unvisited tab costs nothing.
+      const [visitedTabs, setVisitedTabs] = React.useState(() => new Set())
+      const openTab = (id) => {
+        setActiveTab(id)
+        setVisitedTabs((current) => (current.has(id) ? current : new Set([...current, id])))
+      }
       const loadHistory = async () => {
         try {
           const response = await fetch('/dsh-explore/api/tasks?limit=20', { cache: 'no-store' })
@@ -1186,7 +3690,7 @@ window.__ModuleLoader__.load({
             role: 'tab',
             title: tab.label,
             'aria-selected': activeTab === tab.id,
-            onClick: () => setActiveTab(tab.id),
+            onClick: () => openTab(tab.id),
             style: tabStyle(activeTab === tab.id),
           },
           tab.label,
@@ -1224,8 +3728,9 @@ window.__ModuleLoader__.load({
           (history ?? []).length === 0 ? h('div', { style: { color: muted, padding: '6px 0' } }, '暂无历史任务') : null,
           )
           : null,
-        // Body: the graph stays mounted (display-toggled) so pan, zoom and
-        // dragged card offsets survive tab switches. Other tabs are shells.
+        // Body: the graph and every visited detail tab stay mounted (display
+        // toggled), so pan/zoom, filters, pages and Sheets survive tab
+        // switches; each tab loads on entry and only polls while active.
         h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } },
           h('div', {
             style: {
@@ -1239,7 +3744,28 @@ window.__ModuleLoader__.load({
             truncated: Boolean(snap.graph?.truncated),
           }),
           ),
-          activeTab === 'graph' ? null : h(TabPlaceholder, { key: activeTab, tab: activeTabMeta }),
+          Object.entries(TAB_VIEWS).map(([id, Tab]) => (visitedTabs.has(id)
+            ? h('div', {
+              key: id,
+              style: {
+                flex: 1, minHeight: 0, flexDirection: 'column',
+                display: activeTab === id ? 'flex' : 'none',
+              },
+            }, h(Tab, {
+              active: activeTab === id,
+              sessionId,
+              task,
+              snap,
+              taskMeta,
+              metaError,
+              reloadTaskMeta,
+              reloadSnapshot,
+              onOpenTab: openTab,
+            }))
+            : null)),
+          TAB_VIEWS[activeTab] === undefined && activeTab !== 'graph'
+            ? h(TabPlaceholder, { key: activeTab, tab: activeTabMeta })
+            : null,
         ),
       )
     }
