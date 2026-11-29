@@ -300,36 +300,34 @@ window.__ModuleLoader__.load({
      * callers own placement; every caller puts them on a `alignItems:center`
      * flex row next to 历史.
      */
-    function controlButtons(remote, sessionId, busy, setBusy, setError) {
-      const run = async (cmd) => {
-        setBusy(cmd)
+    function controlButtons(sessionId, busy, setBusy, setError, onChanged) {
+      const run = async (action) => {
+        setBusy(action)
         try {
-          if (!remote || !remote.commands || typeof remote.commands.execute !== 'function') {
-            throw new Error('命令通道不可用（remote.commands）')
-          }
-          await remote.commands.execute(sessionId, cmd, [])
+          await postJson('/dsh-explore/api/tasks/control', { sessionId, action })
           setError('')
+          await onChanged?.()
         } catch (exc) {
           setError(String((exc && exc.message) || exc))
         } finally {
           setBusy('')
         }
       }
-      const button = (label, cmd) => h('button', {
-        key: cmd,
+      const button = (label, action) => h('button', {
+        key: action,
         type: 'button',
         disabled: busy !== '',
-        onClick: () => { void run(cmd) },
+        onClick: () => { void run(action) },
         style: {
           ...CONTROL_BUTTON_STYLE,
           opacity: busy === '' ? 1 : 0.5,
           cursor: busy === '' ? 'pointer' : 'default',
         },
-      }, busy === cmd ? '…' : label)
+      }, busy === action ? '…' : label)
       return h(React.Fragment, null,
-        button('暂停', '/explore pause'),
-        button('继续', '/explore resume'),
-        button('停止', '/explore stop'),
+        button('暂停', 'pause'),
+        button('继续', 'resume'),
+        button('停止', 'stop'),
       )
     }
 
@@ -337,9 +335,9 @@ window.__ModuleLoader__.load({
      * Header action cluster: pause / resume / stop plus 历史 in one flex row,
      * all sharing the 28px control height (same top and bottom edge).
      */
-    function headerControls(remote, sessionId, busy, setBusy, setError, onHistory) {
+    function headerControls(sessionId, busy, setBusy, setError, onHistory, onChanged) {
       return h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 } },
-        controlButtons(remote, sessionId, busy, setBusy, setError),
+        controlButtons(sessionId, busy, setBusy, setError, onChanged),
         h('button', {
           key: 'history',
           type: 'button',
@@ -436,7 +434,7 @@ window.__ModuleLoader__.load({
             task.stoppedReason ? row('结束原因', task.stoppedReason) : null,
           ),
           h('div', { key: 'controls', style: { display: 'flex', gap: '6px', marginBottom: '10px' } },
-            controlButtons(props.remote, sessionId, busy, setBusy, setActionError)),
+            controlButtons(sessionId, busy, setBusy, setActionError)),
           actionError ? h('div', { key: 'actionError', style: { color: '#e5484d', marginBottom: '8px' } }, actionError) : null,
           h('div', { key: 'goals', style: styles.card },
             h('div', { style: styles.sectionTitle }, '目标'),
@@ -8082,7 +8080,7 @@ window.__ModuleLoader__.load({
           }, task.id),
           h(StatusBadge, { domain: 'task', value: task.displayStatus ?? task.state }),
           h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 } },
-            headerControls(props.remote, sessionId, busy, setBusy, setActionError, () => { void loadHistory() }),
+            headerControls(sessionId, busy, setBusy, setActionError, () => { void loadHistory() }, reloadSnapshot),
           ),
         ),
         // Row 2 — goal progress and the run ledger.

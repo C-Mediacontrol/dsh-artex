@@ -2,7 +2,7 @@
 import { openStore } from './store.js'
 import { createEngine } from './engine.js'
 import { registerTools } from './tools.js'
-import { registerCommands, userMessage } from './commands.js'
+import { pauseTask, registerCommands, resumeTask, stopTask, userMessage } from './commands.js'
 import { addGoalNode, createTask, reviveTask } from './taskops.js'
 import { snapshotOf } from './snapshot.js'
 import { buildEntity, clampInt, nowIso } from './model.js'
@@ -809,6 +809,10 @@ export function apply(ctx, config) {
     registerJsonPost(scoped, '/dsh-explore/api/tasks/new', 'new task', async (body) => {
       const store = await state.storePromise
       return createTaskFromApi(state, store, body)
+    })
+    registerJsonPost(scoped, '/dsh-explore/api/tasks/control', 'task control', async (body) => {
+      const store = await state.storePromise
+      return controlTaskFromApi(state, store, body)
     })
   })
 
@@ -1806,6 +1810,30 @@ async function createTaskFromApi(state, store, body = {}) {
     goals: created.goals.length,
     budget,
   }
+}
+
+/**
+ * Pause/resume/stop one task over HTTP. The command functions own the state
+ * machine; this adapter only resolves the session's live Agent.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} body - `{sessionId,action}`.
+ * @returns {Promise<object>} `{ok,text}`.
+ */
+async function controlTaskFromApi(state, store, body = {}) {
+  const sessionId = String(body.sessionId ?? '').trim()
+  const action = String(body.action ?? '').trim()
+  if (sessionId === '') throw httpError(400, 'sessionId is required')
+  const task = store.taskForSession(sessionId)
+  if (!task) throw httpError(404, 'no exploration task for this session')
+  const handlers = { pause: pauseTask, resume: resumeTask, stop: stopTask }
+  const handler = handlers[action]
+  if (!handler) throw httpError(400, `action must be one of ${Object.keys(handlers).join(', ')}`)
+  const agent = state.ctx?.agents?.get?.(sessionId) ?? null
+  if (action === 'resume' && !agent) throw httpError(409, 'the task session is not live; open it first')
+  const result = await handler({ store, task, engine: state.engine, agent })
+  if (result?.kind === 'error') throw httpError(409, result.text)
+  return { ok: true, text: result?.text ?? '' }
 }
 
 async function applyGoalAction(state, store, body) {

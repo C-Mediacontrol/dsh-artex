@@ -217,7 +217,7 @@ async function wake({ store, engine, task, agent }) {
   if (!engine.running(task.id)) await markQueued(store, task.id)
 }
 
-async function pauseTask({ store, task, engine, agent }) {
+export async function pauseTask({ store, task, engine, agent }) {
   const current = store.getTask(task.id) ?? task
   const was = resolveTaskStatus(current, engine.running(task.id))
   if (isTerminal(current)) {
@@ -229,7 +229,7 @@ async function pauseTask({ store, task, engine, agent }) {
   return { kind: 'success', text: `任务状态：${was} → paused` }
 }
 
-async function resumeTask({ store, task, engine, agent }) {
+export async function resumeTask({ store, task, engine, agent }) {
   const current = store.getTask(task.id) ?? task
   const running = engine.running(task.id)
   const was = resolveTaskStatus(current, running)
@@ -273,7 +273,7 @@ async function resumeTask({ store, task, engine, agent }) {
   return { kind: 'success', text: `任务状态：${was} → ${next}` }
 }
 
-async function stopTask({ store, task, engine, agent }) {
+export async function stopTask({ store, task, engine, agent }) {
   const current = store.getTask(task.id) ?? task
   const was = resolveTaskStatus(current, engine.running(task.id))
   if (isTerminal(current)) {
