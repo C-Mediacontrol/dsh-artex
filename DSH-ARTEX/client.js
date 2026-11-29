@@ -4410,7 +4410,7 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: {
           flex: '1 1 auto',
-          height: 'calc(100dvh - 420px)',
+          height: '100%',
           minHeight: '420px',
           minWidth: 0,
           overflow: 'hidden',
@@ -4504,7 +4504,7 @@ window.__ModuleLoader__.load({
             minHeight: 0,
             overflow: 'auto',
             overscrollBehavior: 'contain',
-            padding: rendered ? '12px 16px 140px' : '12px 14px 140px',
+            padding: rendered ? '12px 16px 18px' : '12px 14px',
             boxSizing: 'border-box',
           },
         }, rendered
@@ -5783,7 +5783,7 @@ window.__ModuleLoader__.load({
           // The two panes below own their scrolling. A viewport-relative height
           // keeps the page itself still, so reading a worker transcript never
           // drags the session list along with it.
-          height: 'calc(100dvh - 420px)',
+          height: '100%',
           minHeight: '420px',
           minWidth: 0,
           overflow: 'hidden',
@@ -5852,7 +5852,7 @@ window.__ModuleLoader__.load({
           flex: 1,
           minHeight: 0,
           overflow: 'auto',
-          padding: '4px 6px 140px',
+          padding: '4px 6px 8px',
           display: 'flex',
           flexDirection: 'column',
           gap: '2px',
@@ -5881,7 +5881,7 @@ window.__ModuleLoader__.load({
           flex: 1,
           minHeight: 0,
           overflow: 'auto',
-          padding: '10px 12px 140px',
+          padding: '10px 12px',
           display: 'flex',
           flexDirection: 'column',
           gap: '8px',
@@ -6998,7 +6998,7 @@ window.__ModuleLoader__.load({
             flex: 1,
             minHeight: 0,
             overflow: 'auto',
-            padding: '8px 10px 140px',
+            padding: '8px 10px',
             display: 'flex',
             flexDirection: 'column',
             gap: '6px',
@@ -7027,7 +7027,7 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: {
           flex: '1 1 auto',
-          height: 'calc(100dvh - 420px)',
+          height: '100%',
           minHeight: '420px',
           minWidth: 0,
           overflow: 'hidden',
@@ -7073,7 +7073,7 @@ window.__ModuleLoader__.load({
           flex: 1,
           minHeight: 0,
           overflow: 'auto',
-          padding: '6px 6px 140px',
+          padding: '6px',
           display: 'flex',
           flexDirection: 'column',
           gap: '4px',
@@ -7704,8 +7704,64 @@ window.__ModuleLoader__.load({
     }
 
     /** Main-area view: full-bleed detail header + switchable tab bodies. */
+    /**
+     * Host contract used by full-height conversation views (the Git plugin
+     * rides the same one): `data-conversation-composer-overlay` makes the host
+     * give the view the whole conversation height and turn the composer seat
+     * into an overlay; our rule then hides the plain composer. Approvals,
+     * questions and plan reviews stay visible because they mount inside the
+     * same seat under their own markers.
+     */
+    function ensureComposerOverlayCss() {
+      if (typeof document === 'undefined') return
+      const styleId = 'dsh-explore-composer-overlay'
+      if (document.getElementById(styleId)) return
+      const style = document.createElement('style')
+      style.id = styleId
+      style.textContent = [
+        '[data-conversation-scroll]:has(.dsh-explore-seat[data-immersive="1"]) > [data-composer-seat]:not(:has([data-approval-key],[data-question-key],[data-plan-review-key])){display:none}',
+        '[data-conversation-scroll]:has(.dsh-explore-seat[data-immersive="1"]) ~ [data-width-handle]{display:none}',
+      ].join('\n')
+      document.head.appendChild(style)
+    }
+
     function ExploreView(props) {
       const { sessionId } = props
+      const rootRef = React.useRef(null)
+      const [immersive, setImmersive] = React.useState(false)
+      // The host keeps a conversation view mounted while another view is
+      // active; only the visible one may claim the composer overlay.
+      React.useEffect(() => {
+        const node = rootRef.current
+        if (!node || typeof window === 'undefined') return undefined
+        let frame = 0
+        const raf = typeof window.requestAnimationFrame === 'function'
+          ? window.requestAnimationFrame.bind(window)
+          : (callback) => window.setTimeout(callback, 0)
+        const cancel = typeof window.cancelAnimationFrame === 'function'
+          ? window.cancelAnimationFrame.bind(window)
+          : window.clearTimeout.bind(window)
+        const sync = () => {
+          cancel(frame)
+          frame = raf(() => {
+            const visible = node.isConnected && node.getClientRects().length > 0
+            setImmersive((current) => (current === visible ? current : visible))
+          })
+        }
+        sync()
+        const observer = new MutationObserver(sync)
+        observer.observe(document.body, {
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'],
+        })
+        window.addEventListener('resize', sync)
+        return () => {
+          cancel(frame)
+          observer.disconnect()
+          window.removeEventListener('resize', sync)
+        }
+      }, [])
       const { snap, error, reload: reloadSnapshot } = useSnapshot(sessionId)
       const { meta: taskMeta, metaError, reload: reloadTaskMeta } = useTaskMeta(snap?.task?.id ?? '')
       const [busy, setBusy] = React.useState('')
@@ -7813,7 +7869,14 @@ window.__ModuleLoader__.load({
       const metGoals = goals.filter((goal) => goal.state === 'met' || goal.state === 'proven').length
       const pendingApprovals = pendingApprovalOverride ?? pendingApprovalsOf(snap)
       const activeTabMeta = TABS.find((tab) => tab.id === activeTab) ?? TABS[0]
-      return h('div', { style: { height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', color: ink, fontSize: '12px', boxSizing: 'border-box' } },
+      return h('div', {
+        ref: rootRef,
+        className: 'dsh-explore-seat',
+        ...(immersive
+          ? { 'data-conversation-composer-overlay': '', 'data-immersive': '1' }
+          : {}),
+        style: { height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', color: ink, fontSize: '12px', boxSizing: 'border-box' },
+      },
         // ── Full-bleed sticky detail header: identity, progress, tabs ──────
         h('div', {
           style: {
@@ -8011,6 +8074,7 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       try {
+        ensureComposerOverlayCss()
         const definition = {
           id: TAB_ID,
           kind: KIND,
