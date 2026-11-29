@@ -234,12 +234,15 @@ const SAME_ORIGIN = Object.freeze({
 
 test('finding 业务行与状态：默认 pending、9 状态白名单、过滤', async () => {
   const store = createMemoryStore()
+  // `medium` on purpose: the vocabulary/whitelist is what this case locks down,
+  // and `high`/`critical` confirmations are gated by the approval request
+  // (tests/approvals.test.mjs) rather than by the status table.
   const created = await putFinding(store, {
     id: 'f1',
     taskId: 't1',
     name: 'SQLi',
     vulnclass: 'sqli',
-    severity: 'critical',
+    severity: 'medium',
     summary: 's',
     evidence: 'e',
     assetIds: ['ent_1'],
@@ -267,7 +270,7 @@ test('finding 业务行与状态：默认 pending、9 状态白名单、过滤',
   await setFindingStatus(store, 'f1', 'confirmed', 'user')
   assert.equal(listFindings(store, 't1', { status: 'confirmed' }).length, 1)
   assert.equal(listFindings(store, 't1', { status: 'pending' }).length, 0)
-  assert.equal(listFindings(store, 't1', { severity: 'critical' }).length, 1)
+  assert.equal(listFindings(store, 't1', { severity: 'medium' }).length, 1)
   assert.equal(listFindings(store, 't1', { severity: 'low' }).length, 0)
   assert.equal(listFindings(store, 't2').length, 0)
   assert.deepEqual(listFindings(store, 't1').map((row) => row.id), ['f1'])
@@ -392,7 +395,9 @@ test('putFinding 合并收敛：undefined 不覆盖/不清空、taskId 不可改
 
 test('setFindingStatus 的 beforeCommit 钩子：抛错则状态不变（Task 5 审批插入点）', async () => {
   const store = createMemoryStore()
-  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'critical', name: '高危' })
+  // `low` keeps the confirmation ungated so this case isolates the hook; the
+  // gate itself is covered by tests/approvals.test.mjs.
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'low', name: '低危' })
 
   await assert.rejects(
     () => setFindingStatus(store, 'f1', 'confirmed', 'user', {

@@ -10,7 +10,7 @@
  * internal `synthesized` marker; like `report`, it is a detail-view field and
  * is stripped from the list response (see `readFindings` in `plugin.js`).
  */
-import { nowIso } from './model.js'
+import { newId, nowIso } from './model.js'
 import { STATUS } from './status.js'
 
 /**
@@ -30,6 +30,13 @@ export const FINDING_SEVERITIES = Object.freeze([...Object.keys(STATUS.severity)
 /** Fallback for a finding whose severity was never recorded. */
 const DEFAULT_SEVERITY = 'info'
 
+/**
+ * Severities whose confirmation needs a human approval first (spec §2.5:
+ * "高危（high/critical）finding 从 pending 进入 confirmed 前生成审批请求").
+ * A profile may still declare `info`/`medium`/`low`; those confirm directly.
+ */
+const APPROVAL_SEVERITIES = new Set(['high', 'critical'])
+
 const STATUS_SET = new Set(FINDING_STATUSES)
 const SEVERITY_SET = new Set(FINDING_SEVERITIES)
 
@@ -46,6 +53,25 @@ export class FindingError extends Error {
     super(message)
     this.name = 'FindingError'
     this.code = code
+  }
+}
+
+/**
+ * Refusal of a high-severity confirmation. Carries the id of the pending
+ * approval request the caller has to decide, so the route can answer
+ * `409 {error:'approval_required', approvalId}` and the UI can jump to the
+ * approval tab (spec §2.5).
+ */
+export class ApprovalRequired extends Error {
+  /**
+   * @param {string} approvalId - pending approval row the decision must target.
+   */
+  constructor(approvalId) {
+    super(`confirmation requires approval ${approvalId}`)
+    this.name = 'ApprovalRequired'
+    this.code = 'approval_required'
+    this.status = 409
+    this.approvalId = approvalId
   }
 }
 
@@ -226,8 +252,77 @@ export async function putFinding(store, finding) {
 }
 
 /**
+ * Mint one `pending` approval request (spec §2.5).
+ *
+ * This is the only place the approval record shape is written, so a request
+ * looks identical whether the confirmation gate opened it or `approvals.js`'s
+ * `createApproval` did. The row lives next to the transition it guards; the
+ * decision lifecycle (`approvals.js`) is layered on top and the dependency
+ * only points one way, `approvals → findings`.
+ * @param {object} store - kernel store.
+ * @param {{taskId?: string|null, findingId: string, severity?: string}} input - request target.
+ * @returns {Promise<object>} persisted approval row.
+ */
+export async function requestApproval(store, { taskId, findingId, severity }) {
+  const row = {
+    id: newId('approval'),
+    taskId: taskId ?? null,
+    findingId,
+    severity: severity ?? DEFAULT_SEVERITY,
+    status: 'pending',
+    decisionSource: 'human',
+    reason: '',
+    executionStatus: 'not_started',
+    createdAt: nowIso(),
+    decidedAt: null,
+  }
+  await store.putApprovalRow(row)
+  return row
+}
+
+/**
+ * The approval rows of one finding. A finding accumulates a handful of
+ * requests at most, so scanning the task's rows is cheaper than another index.
+ * @param {object} store - kernel store.
+ * @param {string|null} taskId - owning task (approval rows carry it).
+ * @param {string} findingId - finding id.
+ * @returns {object[]} rows in store order.
+ */
+function approvalsForFinding(store, taskId, findingId) {
+  return store.listApprovalRows(taskId).filter((row) => row.findingId === findingId)
+}
+
+/**
+ * Enforce the high-severity confirmation gate (spec §2.5, D4).
+ *
+ * A `high`/`critical` finding may only reach `confirmed` with an `allowed`
+ * approval. Without one the transition is refused and the refusal carries a
+ * `pending` request: an already open request is reused so repeated attempts
+ * point at the same record, and a fresh one is opened when the last decision
+ * was `denied`/`timeout` (neither counts as allowance). `medium`/`low`/`info`
+ * confirm directly.
+ * @param {object} store - kernel store.
+ * @param {object} finding - the record that is about to be confirmed.
+ * @returns {Promise<void>} resolves when the transition may proceed.
+ * @throws {ApprovalRequired} always, when the confirmation is not yet allowed.
+ */
+async function assertConfirmationAllowed(store, finding) {
+  if (!APPROVAL_SEVERITIES.has(finding.severity)) return
+  const rows = approvalsForFinding(store, finding.taskId, finding.id)
+  if (rows.some((row) => row.status === 'allowed')) return
+  const pending = rows.find((row) => row.status === 'pending')
+  const request = pending ?? await requestApproval(store, {
+    taskId: finding.taskId,
+    findingId: finding.id,
+    severity: finding.severity,
+  })
+  throw new ApprovalRequired(request.id)
+}
+
+/**
  * Change one finding's business status. The nine statuses have no transition
- * rules (spec §2.3), so the vocabulary is the only gate here.
+ * rules (spec §2.3), so the vocabulary is the only gate here — except for
+ * `confirmed`, which the severity gate above may refuse.
  *
  * A legacy finding (node only) gets its business row written on this mutation,
  * which is the lazy migration of old data.
@@ -236,9 +331,8 @@ export async function putFinding(store, finding) {
  * @param {string} status - canonical business status.
  * @param {string} [actor] - who changed it; defaults to `human`.
  * @param {{beforeCommit?: (context: {current: object, next: object}) => unknown}} [options]
- *   Reserved extension seam: awaited before the write, so a throwing hook
- *   aborts the transition with the stored status untouched. Task 5 inserts the
- *   high-severity confirmation approval request here.
+ *   Awaited after the built-in confirmation gate and before the write, so a
+ *   throwing hook aborts the transition with the stored status untouched.
  * @returns {Promise<object>} persisted row.
  */
 export async function setFindingStatus(store, id, status, actor = 'human', options = {}) {
@@ -254,6 +348,10 @@ export async function setFindingStatus(store, id, status, actor = 'human', optio
     updatedAt: nowIso(),
   }
   delete next.synthesized
+  // The approval decision writes the request first, then this transition: by
+  // the time `decideApproval` calls here an `allowed` row exists, so the gate
+  // lets its own decision through instead of demanding approval for it.
+  if (status === 'confirmed') await assertConfirmationAllowed(store, next)
   if (typeof options.beforeCommit === 'function') await options.beforeCommit({ current, next })
   await store.putFindingRow(next)
   return next

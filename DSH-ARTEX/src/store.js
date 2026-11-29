@@ -102,6 +102,7 @@ function createStore(domain) {
   const activities = domain.table('activities')
   const findings = domain.table('findings')
   const retests = domain.table('retests')
+  const approvals = domain.table('approvals')
   // One queue per store: every compareAndSetIntent (any intent id) is serialized,
   // so a read-check-write pair never interleaves with another CAS in this process.
   const enqueueIntentCas = createSerialQueue()
@@ -260,6 +261,21 @@ function createStore(domain) {
       return [...retests.entries()]
         .map(([, value]) => value)
         .filter((row) => (findingId == null ? true : row.findingId === findingId))
+    },
+
+    // ── approvals (human decisions on high-severity confirmations) ──────
+    // One row per request, keyed by its own id; the task-scoped list is the
+    // only index the approval tab and the confirmation gate need.
+    putApprovalRow(row) {
+      return approvals.put(row.id, row)
+    },
+    getApprovalRow(id) {
+      return approvals.get(id)
+    },
+    listApprovalRows(taskId) {
+      return [...approvals.entries()]
+        .map(([, value]) => value)
+        .filter((row) => row.taskId === taskId)
     },
   }
 

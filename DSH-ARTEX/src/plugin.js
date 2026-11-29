@@ -22,6 +22,13 @@ import {
   finishRetest,
   retestView,
 } from './retests.js'
+import {
+  APPROVAL_STATUSES,
+  DECISION_SOURCES,
+  approvalView,
+  decideApproval,
+  listApprovals,
+} from './approvals.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
 
@@ -210,7 +217,10 @@ export function apply(ctx, config) {
           const store = await state.storePromise
           const task = store.taskForSession(sessionId)
           const profile = task ? PROFILES[task.profile] ?? null : null
-          return new Response(JSON.stringify(snapshotOf(store, task, profile)), {
+          // `running` comes from the engine's live run table, not the persisted
+          // row, so the snapshot reports the state the user is actually seeing.
+          const running = task ? state.engine.running(task.id) : false
+          return new Response(JSON.stringify(snapshotOf(store, task, profile, { running })), {
             status: 200,
             headers: {
               'content-type': 'application/json; charset=utf-8',
@@ -323,6 +333,13 @@ export function apply(ctx, config) {
           response.setHeader('allow', 'GET, HEAD, PATCH')
           sendJson(response, 405, { error: 'method not allowed' })
         } catch (error) {
+          // A high/critical finding may not be confirmed without a human
+          // approval (spec §2.5): the gate's typed error becomes the documented
+          // 409 body, so the client can open that approval instead of guessing.
+          if (error?.code === 'approval_required') {
+            sendJson(response, 409, { error: 'approval_required', approvalId: error.approvalId })
+            return
+          }
           sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
         }
       },
@@ -380,6 +397,33 @@ export function apply(ctx, config) {
         }
       },
     }), 'dsh-explore: active retests route')
+
+    // ── approvals: task-scoped record list + human decisions ──────────────
+    // The list is read-only, so a `resource` route serves it; the decision is
+    // a POST with the shared origin/JSON gate (same gate as the other writes).
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/approvals',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          return new Response(JSON.stringify(readApprovals(await state.storePromise, url)), {
+            status: 200,
+            headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+          })
+        } catch (error) {
+          return new Response(JSON.stringify({ error: String(error?.message ?? error) }), {
+            status: Number(error?.status) || 500,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          })
+        }
+      },
+    }), 'dsh-explore: approvals route')
+
+    registerJsonPost(scoped, '/dsh-explore/api/approvals/decide', 'approval decision', async (body) => {
+      const store = await state.storePromise
+      return applyApprovalDecision(store, body)
+    })
 
     // ── task-detail write routes ─────────────────────────────────────────
     // The webserver serves `resource` routes for GET/HEAD only, so these
@@ -725,6 +769,63 @@ function readActiveRetests(store, url) {
     .sort(byNewest)
     .map(retestView)
   return { retests, total: retests.length }
+}
+
+/**
+ * Read one task's approval records (spec §2.5/§3). `taskId` is required; both
+ * filters are validated against their shared vocabulary so a typo is a 400
+ * rather than a silently empty list. Every row is joined with its finding's
+ * name/severity/status because the approval table shows the finding column.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL.
+ * @returns {{approvals: object[], total: number}} wire payload.
+ */
+function readApprovals(store, url) {
+  const taskId = (url.searchParams.get('taskId') ?? '').trim()
+  if (!taskId) throw httpError(400, 'taskId is required')
+  const status = (url.searchParams.get('status') ?? '').trim()
+  const decisionSource = (url.searchParams.get('decisionSource') ?? '').trim()
+  if (status && !APPROVAL_STATUSES.includes(status)) {
+    throw httpError(400, `status must be one of ${APPROVAL_STATUSES.join(', ')}`)
+  }
+  if (decisionSource && !DECISION_SOURCES.includes(decisionSource)) {
+    throw httpError(400, `decisionSource must be one of ${DECISION_SOURCES.join(', ')}`)
+  }
+  const approvals = listApprovals(store, taskId, { status, decisionSource })
+    .map((row) => approvalView(store, row))
+  return { approvals, total: approvals.length }
+}
+
+/**
+ * Apply one approval decision body. Only `id`, `decision` and `note` are
+ * accepted, so a typo in a field name is a 400 instead of a silent drop. The
+ * module owns the pending-only rule; this layer only maps its typed codes onto
+ * HTTP statuses (400 invalid input, 404 unknown row, 409 already decided).
+ * @param {object} store - kernel store.
+ * @param {object} body - `{id, decision, note?}`.
+ * @returns {Promise<object>} `{ok, approval}`.
+ */
+async function applyApprovalDecision(store, body) {
+  const unexpected = Object.keys(body).filter((key) => key !== 'id' && key !== 'decision' && key !== 'note')
+  if (unexpected.length > 0) {
+    throw httpError(400, `only id, decision and note may be supplied; unexpected: ${unexpected.join(', ')}`)
+  }
+  const id = typeof body.id === 'string' ? body.id.trim() : ''
+  if (!id) throw httpError(400, 'id is required')
+  if (body.note !== undefined && typeof body.note !== 'string') {
+    throw httpError(400, 'note must be a string')
+  }
+  try {
+    const approval = await decideApproval(store, id, body.decision, body.note ?? '')
+    return { ok: true, approval: approvalView(store, approval) }
+  } catch (error) {
+    if (error?.code === 'invalid_decision' || error?.code === 'invalid_approval') {
+      throw httpError(400, String(error.message))
+    }
+    if (error?.code === 'unknown_approval') throw httpError(404, String(error.message))
+    if (error?.code === 'already_decided') throw httpError(409, String(error.message))
+    throw error
+  }
 }
 
 /**
