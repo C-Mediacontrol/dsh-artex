@@ -4,6 +4,7 @@
  * file, and findings are defects or risks in reviewed code.
  */
 import { renderTaskReport } from '../report.js'
+import { enumerateScope } from './scope.js'
 
 export const codeAuditProfile = {
   id: 'code-audit',
@@ -26,6 +27,19 @@ export const codeAuditProfile = {
 
   coverageUnit: 'file',
   findingSeverity: ['critical', 'high', 'medium', 'low', 'info'],
+
+  /**
+   * Enumerate the coverage units of one target: every file below it,
+   * recursively, as `{kind: 'file', key}` rows with a `/`-separated key relative
+   * to the target. `.git`/`node_modules`/`dist`/`build` are skipped and the list
+   * is capped at 2000 rows. The same relative key shape is what a worker writes
+   * through `explore_upsert_entity`, so scope rows and entities line up.
+   * @param {string} target - directory (or single file) to enumerate.
+   * @returns {Promise<Array<{kind: string, key: string}>>} scope rows.
+   */
+  scopeFor(target) {
+    return enumerateScope(target, { kind: 'file' })
+  },
 
   /**
    * Canonicalize a model-supplied entity key.
@@ -98,8 +112,10 @@ export const codeAuditProfile = {
    *
    * Findings only: the `## 发现` section is fed exclusively by `finding` nodes,
    * sorted by severity (critical → info). A finding enters the section when its
-   * graph state is `confirmed`; `options.includeAll` opens it to every finding
-   * node. Facts remain a count/short summary, never findings.
+   * graph state is `confirmed` and its business status is not a retraction
+   * (`false_positive`/`ignored`/`duplicate`); a fresh `pending` finding is
+   * therefore reported. `options.includeAll` opens it to every finding node.
+   * Facts remain a count/short summary, never findings.
    * @param {object} task - task record.
    * @param {object} snapshot - nodes/entities/coverage of the task.
    * @param {{includeAll?: boolean}} [options] - report options.

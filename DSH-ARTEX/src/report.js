@@ -6,8 +6,11 @@
  *
  * - the **task report** is a Markdown snapshot: only findings enter the
  *   `## 发现` section, sorted by severity (critical first); a finding is
- *   included when its business status is a confirmed-class status
- *   (`confirmed`/`fixed`/`triaged`), and `includeAll` opens the section to
+ *   included when its graph node is a confirmed observation **and** its
+ *   business status is not a retraction (`false_positive`/`ignored`/
+ *   `duplicate`). A freshly reported `pending` finding is therefore visible
+ *   (the bug this rule fixes: a new task's report read “0 发现” because every
+ *   worker finding starts at `pending`). `includeAll` opens the section to
  *   every finding. Facts are never rendered, not even as a count;
  * - the **findings export** renders the business layer (`listFindings`) so a
  *   row carries its nine-state handling status and full `report` body.
@@ -22,12 +25,20 @@ import { statusLabel } from './status.js'
 export const SEVERITY_RANK = Object.freeze({ critical: 0, high: 1, medium: 2, low: 3, info: 4 })
 
 /**
- * Business statuses a default report treats as a confirmed finding. The other
- * six statuses (`pending`/`in_progress`/`false_positive`/`ignored`/`duplicate`/
- * `risk_accepted`) describe handling state, not a conclusion, so they enter the
- * report only with `includeAll`.
+ * Business statuses that count as a *confirmed-class conclusion*. Kept for
+ * callers that need the older strict rule; the default task report no longer
+ * selects on this list (see {@link isReportableFindingView}) because a worker's
+ * fresh finding starts at `pending` and must not vanish from the report.
  */
 export const CONFIRMED_STATUSES = Object.freeze(['confirmed', 'fixed', 'triaged'])
+
+/**
+ * Business statuses a default report excludes outright: they retract the
+ * finding (误报/忽略/重复). Every other status — including `pending`,
+ * `in_progress` and `risk_accepted` — still describes work on a confirmed node
+ * and belongs in the report. `includeAll` bypasses this filter.
+ */
+export const EXCLUDED_REPORT_STATUSES = Object.freeze(['false_positive', 'ignored', 'duplicate'])
 
 /** Rank used for an unrecognized severity so it sorts after `info`. */
 const UNKNOWN_SEVERITY_RANK = 5
@@ -202,29 +213,60 @@ export function findingViews(store, taskId) {
   }
   // A business row's `nodeId` is authoritative; standalone rows written before
   // the node id split still fall back to their own id.
-  return sortFindingViews(rows.map((row) => {
-    const node = nodeById.get(row.nodeId ?? row.id) ?? null
-    const legacyUnclaimed = row.synthesized === true
-      && !claimedNodes.has(String(row.nodeId ?? row.id))
-    return toFindingView(row, node, entities, taskId, { legacyUnclaimed })
-  }))
+  const views = []
+  for (const row of rows) {
+    const nodeKey = String(row.nodeId ?? row.id)
+    const synthesized = row.synthesized === true
+    // A persisted business row is the authoritative statement about its node.
+    // Rendering the read-time synthesized placeholder for the same node would
+    // show one finding twice — with `pending` next to the row's real status —
+    // so the placeholder is dropped here rather than merely filtered later.
+    if (synthesized && claimedNodes.has(nodeKey)) continue
+    const node = nodeById.get(nodeKey) ?? null
+    views.push(toFindingView(row, node, entities, taskId, {
+      legacyUnclaimed: synthesized && !claimedNodes.has(nodeKey),
+    }))
+  }
+  return sortFindingViews(views)
 }
 
 /**
- * Findings that belong in the task report: business-confirmed statuses only,
- * unless `includeAll` opens it to every finding.
+ * Whether one finding view belongs in a **default** report.
+ *
+ * Two independent gates:
+ * 1. the graph node must be a confirmed finding — a dismissed node is a
+ *    retracted observation, whatever the business row says; a view without a
+ *    node (`nodeState` null) has no confirmed observation behind it either;
+ * 2. the business status must not be a retraction
+ *    ({@link EXCLUDED_REPORT_STATUSES}).
+ *
+ * In particular `pending` — the status every worker-written finding starts at —
+ * passes both gates. That is deliberate: a fresh task's report must show the
+ * findings the run actually produced.
+ * @param {object|null|undefined} view - finding view with `nodeState`/`status`.
+ * @returns {boolean} true when the view belongs in the default report.
+ */
+export function isReportableFindingView(view) {
+  if (!view || typeof view !== 'object') return false
+  if (typeof view.status === 'string' && EXCLUDED_REPORT_STATUSES.includes(view.status)) return false
+  return normalizeObservationState(view.nodeState) === 'confirmed'
+}
+
+/**
+ * Findings that belong in the task report: confirmed graph nodes whose business
+ * status is not a retraction, unless `includeAll` opens it to every finding.
  *
  * A legacy confirmed node with no business row already arrives with status
  * `confirmed` from {@link findingViews}, so it is included here without a second
  * rule.
  * @param {object[]} views - finding views from {@link findingViews}.
- * @param {boolean} includeAll - whether handling-only statuses are included.
+ * @param {boolean} includeAll - whether retracted/other findings are included.
  * @returns {object[]} filtered views.
  */
 export function reportFindingViews(views, includeAll = false) {
   const list = Array.isArray(views) ? views.slice() : []
   if (includeAll) return list
-  return list.filter((view) => isConfirmedStatus(view?.status))
+  return list.filter((view) => isReportableFindingView(view))
 }
 
 /**
@@ -377,17 +419,18 @@ function findingLines(view, task, index, headingLevel, options = {}) {
  * Render the task-level Markdown report.
  *
  * Strictly findings-only: facts are never counted, listed, or summarized. The
- * default selection is the business-confirmed statuses from
- * {@link CONFIRMED_STATUSES}; `includeAll` renders every finding view. A direct
- * `profile.report` call may carry only graph nodes (no business layer), so
- * confirmed nodes with no view are rendered from their payload instead.
+ * default selection is every confirmed finding node whose business status is not
+ * a retraction ({@link isReportableFindingView}); `includeAll` renders every
+ * finding view. A direct `profile.report` call may carry only graph nodes (no
+ * business layer), so confirmed nodes with no view are rendered from their
+ * payload instead.
  * @param {object} options - render inputs.
  * @param {string} options.title - product label, e.g. `审计报告`.
  * @param {object|null} options.profile - active profile.
  * @param {object} options.task - task record.
  * @param {object} options.snapshot - snapshot with `nodes` (and optionally
  *   `entities`/`findingViews`).
- * @param {boolean} [options.includeAll] - include handling-only statuses.
+ * @param {boolean} [options.includeAll] - include retracted/other findings.
  * @returns {string} Markdown.
  */
 export function renderTaskReport({ title = '审计报告', profile = null, task = {}, snapshot = {}, includeAll = false }) {

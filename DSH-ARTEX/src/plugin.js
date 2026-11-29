@@ -265,7 +265,9 @@ export function apply(ctx, config) {
 
     // ── report: live Markdown snapshot + findings CSV/JSON ────────────────
     // The report is a projection, not a stored artifact: any task state can be
-    // rendered. `includeAll` opens the finding section to unconfirmed nodes.
+    // rendered. The default selection is a confirmed graph node whose business
+    // status is not a retraction (so `pending` is visible); `includeAll` opens
+    // the finding section to every finding.
     scoped.effect(() => scoped.webServer.register({
       kind: 'exact',
       path: '/dsh-explore/api/report',

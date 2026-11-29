@@ -3,8 +3,9 @@
  *
  * These tests drive the real HTTP resource routes mounted by `apply`, so they
  * cover the route contract as well as the renderers:
- * - the report feeds `## 发现` from business-confirmed finding statuses only
- *   and sorts by severity; facts never appear anywhere in it;
+ * - the report feeds `## 发现` from confirmed finding nodes whose business status
+ *   is not a retraction, so a fresh `pending` finding is reported, and sorts by
+ *   severity; facts never appear anywhere in it;
  * - `includeAll` opens the report to every finding (including `false_positive`);
  * - `/api/nodes` paginates, validates and clamps its query;
  * - `/api/findings/export` answers `md-single`, `md-zip`, `csv` and `json`;
@@ -15,7 +16,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../src/plugin.js'
 import { buildEntity, buildNode, buildTask } from '../src/model.js'
-import { CSV_COLUMNS } from '../src/report.js'
+import { createMemoryStore } from '../src/store.js'
+import { createTask } from '../src/taskops.js'
+import { registerTools } from '../src/tools.js'
+import { codeAuditProfile } from '../src/profiles/code-audit.js'
+import {
+  CSV_COLUMNS,
+  findingViews,
+  renderTaskReport,
+  reportFindingViews,
+} from '../src/report.js'
 
 const REPORT = '/dsh-explore/api/report'
 const EXPORT = '/dsh-explore/api/findings/export'
@@ -256,7 +266,7 @@ function seedAudit(domain) {
   return { task, file, moduleEntity, high, critical, low }
 }
 
-test('任务报告严格 findings-only、只收业务确认类、按 severity 排序、标题用 description', async () => {
+test('任务报告严格 findings-only、默认收 confirmed 节点（含 pending）、排除误报、按 severity 排序、标题用 description', async () => {
   const { domain, routes } = setup()
   const { task } = seedAudit(domain)
 
@@ -271,13 +281,14 @@ test('任务报告严格 findings-only、只收业务确认类、按 severity �
   assert.equal(response.text.includes('## 事实摘要'), false)
   assert.equal(response.text.includes('普通观察：入口未做后缀校验'), false)
   assert.equal(response.text.includes('### 1. [普通观察'), false)
-  // Default selection is business-confirmed only: `high` is `pending` and `low`
-  // is `false_positive`, so only the `confirmed` critical finding is reported.
-  assert.equal(response.text.includes('[high]'), false)
+  // Default selection: the high finding is `pending` but its node is confirmed,
+  // so a fresh task's report is never empty; `false_positive` still stays out.
+  assert.equal(response.text.includes('[high]'), true)
   assert.equal(response.text.includes('[low]'), false)
-  assert.match(response.text, /- 发现：1/)
-  // status / PoC / detailed report ride along.
+  assert.match(response.text, /- 发现：2/)
+  // status / PoC / detailed report ride along; pending is shown as 待处理.
   assert.match(response.text, /- 状态：已确认（confirmed）/)
+  assert.match(response.text, /- 状态：待处理（pending）/)
   assert.match(response.text, /\*\*PoC \/ 证据：\*\*/)
   assert.match(response.text, /src\/upload\.js:41/)
   assert.match(response.text, /详细报告：路径穿越 PoC。/)
@@ -300,24 +311,85 @@ test('任务报告严格 findings-only、只收业务确认类、按 severity �
   assert.equal(byTask.status, 200)
 })
 
-test('业务状态过滤：false_positive 默认不进报告，includeAll 才出现', async () => {
+test('worker 经工具上报的 finding 默认 pending，仍进入默认报告（产品回归链路）', async () => {
+  const store = createMemoryStore()
+  const created = await createTask(store, {
+    sessionId: 's-worker',
+    target: 'fixtures/chain-demo',
+    description: 'worker 报告链路',
+    profileId: 'code-audit',
+    goals: ['审计上传'],
+    hints: [],
+    budget: { maxRounds: 2, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+  })
+  const task = created.task
+  const intent = buildNode({ taskId: task.id, kind: 'intent', state: 'open', payload: { summary: '查上传' } })
+  await store.putNode(intent)
+  assert.equal(await store.compareAndSetIntent(intent.id, 'open', 'running'), true)
+
+  const definitions = []
+  registerTools({
+    ctx: { tools: { register(definition) { definitions.push(definition) } } },
+    settings: {},
+    storePromise: Promise.resolve(store),
+    profiles: { 'code-audit': codeAuditProfile },
+    engine: { start: async () => false, running: () => false },
+  })
+  const record = definitions.find((definition) => definition.name === 'explore_record_finding')
+  const recorded = JSON.parse(await record.execute({
+    taskId: task.id,
+    intentId: intent.id,
+    title: '上传接口缺少鉴权',
+    severity: 'high',
+    evidence: 'src/api/uploads.js:20',
+  }, { agent: { id: 'worker-1', session: {} } }))
+  assert.equal(recorded.recorded, true)
+
+  // The worker path writes a confirmed node plus a `pending` business row.
+  const views = findingViews(store, task.id)
+  assert.equal(views.length, 1)
+  assert.equal(views[0].status, 'pending')
+  assert.equal(views[0].nodeState, 'confirmed')
+  assert.equal(reportFindingViews(views).length, 1)
+
+  const report = renderTaskReport({
+    profile: codeAuditProfile,
+    task: store.getTask(task.id),
+    snapshot: {
+      nodes: store.listNodes(task.id),
+      entities: store.listEntities(task.id),
+      findingViews: views,
+    },
+  })
+  assert.match(report, /上传接口缺少鉴权/)
+  assert.match(report, /- 状态：待处理（pending）/)
+  assert.equal(report.includes('_本次未确认发现。_'), false)
+})
+
+test('业务状态过滤：pending 默认进入报告，false_positive 默认不进，includeAll 全量', async () => {
   const { domain, routes } = setup()
-  const { low } = seedAudit(domain)
+  const { high, low } = seedAudit(domain)
 
   const md = await get(routes, `${REPORT}?sessionId=s1&format=md`)
+  assert.equal(md.text.includes(high.payload.title), true)
   assert.equal(md.text.includes(low.payload.title), false)
   const allMd = await get(routes, `${REPORT}?sessionId=s1&format=md&includeAll=1`)
+  assert.equal(allMd.text.includes(high.payload.title), true)
   assert.equal(allMd.text.includes(low.payload.title), true)
 
   const csv = await get(routes, `${REPORT}?sessionId=s1&format=csv`)
+  assert.equal(csv.text.includes(high.payload.title), true)
   assert.equal(csv.text.includes(low.payload.title), false)
   const allCsv = await get(routes, `${REPORT}?sessionId=s1&format=csv&includeAll=1`)
   assert.equal(allCsv.text.includes(low.payload.title), true)
+  assert.equal(csvRows(csv.text).length, 3) // header + critical + pending high
 
   const json = await get(routes, `${REPORT}?sessionId=s1&format=json`)
-  assert.equal(JSON.parse(json.text).findings.some((finding) => finding.id === low.id), false)
+  const defaultIds = JSON.parse(json.text).findings.map((finding) => finding.id)
+  assert.equal(defaultIds.includes(high.id), true)
+  assert.equal(defaultIds.includes(low.id), false)
   const allJson = await get(routes, `${REPORT}?sessionId=s1&format=json&includeAll=1`)
-  assert.equal(JSON.parse(allJson.text).findings.some((finding) => finding.id === low.id), true)
+  assert.equal(JSON.parse(allJson.text).findings.length, 3)
 })
 
 test('报告标题在 description 为空时回退 target', async () => {
@@ -327,7 +399,7 @@ test('报告标题在 description 为空时回退 target', async () => {
   assert.match(response.text, /^# 审计报告 — fixtures\/chain-demo$/m)
 })
 
-test('report?format=csv/json 保留且只含业务确认类 finding', async () => {
+test('report?format=csv/json 与 Markdown 同口径：confirmed 节点 + 非撤回状态，includeAll 全量', async () => {
   const { domain, routes } = setup()
   const { critical } = seedAudit(domain)
 
@@ -336,10 +408,11 @@ test('report?format=csv/json 保留且只含业务确认类 finding', async () =
   assert.match(csv.headers.get('content-type'), /text\/csv/)
   assert.ok(csv.text.startsWith('\ufeff'), 'CSV must start with a UTF-8 BOM')
   const rows = csvRows(csv.text)
-  assert.equal(rows.length, 2) // header + the one confirmed finding
+  assert.equal(rows.length, 3) // header + critical(confirmed) + high(pending)
   assert.equal(rows[0], CSV_COLUMNS.map((column) => `"${column}"`).join(','))
   assert.equal(rows[1].includes('[critical]'), false)
   assert.ok(rows[1].startsWith(`"${critical.id}"`))
+  assert.equal(rows[2].includes('"pending"'), true)
 
   const allCsv = await get(routes, `${REPORT}?sessionId=s1&format=csv&includeAll=1`)
   assert.equal(csvRows(allCsv.text).length, 4)
@@ -348,9 +421,10 @@ test('report?format=csv/json 保留且只含业务确认类 finding', async () =
   assert.equal(json.status, 200)
   const payload = JSON.parse(json.text)
   assert.equal(payload.task.id, seedTaskId(domain))
-  assert.equal(payload.findings.length, 1)
+  assert.equal(payload.findings.length, 2)
   assert.equal(payload.findings[0].severity, 'critical')
   assert.equal(payload.findings[0].report, '详细报告：路径穿越 PoC。')
+  assert.equal(payload.findings[1].status, 'pending')
   assert.equal(payload.findings.some((finding) => finding.severity === 'low'), false)
 
   const allJson = await get(routes, `${REPORT}?sessionId=s1&format=json&includeAll=1`)
@@ -360,7 +434,7 @@ test('report?format=csv/json 保留且只含业务确认类 finding', async () =
   assert.equal((await get(routes, `${REPORT}?sessionId=missing&format=md`)).status, 404)
 })
 
-test('默认报告收 confirmed/fixed/triaged 三类业务状态，其余六类只在 includeAll', async () => {
+test('默认报告收“图节点 confirmed 且业务状态非 false_positive/ignored/duplicate”的 finding', async () => {
   const { domain, routes } = setup()
   const task = insertTask(domain)
   const statuses = [
@@ -384,12 +458,31 @@ test('默认报告收 confirmed/fixed/triaged 三类业务状态，其余六类�
     })
     insertFindingRow(domain, node, { status })
   })
+  // A business row that still says `confirmed` cannot resurrect a dismissed
+  // graph node: the observation was retracted, so it stays out by default.
+  const dismissed = insertNode(domain, {
+    taskId: task.id,
+    kind: 'finding',
+    state: 'dismissed',
+    payload: { title: '已撤回的结论', severity: 'high' },
+    createdAt: '2026-03-10T00:00:00.000Z',
+  })
+  insertFindingRow(domain, dismissed, { status: 'confirmed' })
 
   const json = JSON.parse((await get(routes, `${REPORT}?taskId=${task.id}&format=json`)).text)
-  assert.deepEqual(json.findings.map((finding) => finding.status).sort(), ['confirmed', 'fixed', 'triaged'])
+  assert.deepEqual(json.findings.map((finding) => finding.status).sort(), [
+    'confirmed',
+    'fixed',
+    'in_progress',
+    'pending',
+    'risk_accepted',
+    'triaged',
+  ], 'every status except false_positive/ignored/duplicate is reportable')
+  assert.equal(json.findings.some((finding) => finding.title === '已撤回的结论'), false)
 
   const all = JSON.parse((await get(routes, `${REPORT}?taskId=${task.id}&format=json&includeAll=1`)).text)
-  assert.equal(all.findings.length, 9)
+  assert.equal(all.findings.length, 10)
+  assert.equal(all.findings.some((finding) => finding.title === '已撤回的结论'), true)
 })
 
 function seedTaskId(domain) {
@@ -426,8 +519,8 @@ test('findingViews 按 row.nodeId 关联图节点（允许 id != nodeId）', asy
   const response = await get(routes, `${REPORT}?taskId=${task.id}&format=json`)
   assert.equal(response.status, 200)
   const findings = JSON.parse(response.text).findings
-  // The node's own synthesized row is `pending`, so only the business row is
-  // in the default report.
+  // The persisted row claims the node, so the read-time synthesized placeholder
+  // is deduped instead of showing the same finding twice (once as `pending`).
   assert.equal(findings.length, 1)
   const view = findings[0]
   assert.equal(view.id, row.id)
@@ -513,7 +606,8 @@ test('旧 finding 节点已 confirmed 且无业务行：默认报告视为已确
   assert.equal(json.findings[0].status, 'confirmed')
   assert.equal(json.findings[0].nodeState, 'confirmed')
 
-  // A persisted pending row still stays out of the default report.
+  // A persisted `pending` row is a fresh worker finding: it is reported by
+  // default now (an empty first report was the product bug).
   const pendingNode = insertNode(domain, {
     taskId: task.id,
     kind: 'finding',
@@ -523,7 +617,7 @@ test('旧 finding 节点已 confirmed 且无业务行：默认报告视为已确
   })
   insertFindingRow(domain, pendingNode, { status: 'pending', name: '待确认结论' })
   const after = JSON.parse((await get(routes, `${REPORT}?taskId=${task.id}&format=json`)).text)
-  assert.deepEqual(after.findings.map((finding) => finding.title), ['旧结论：上传未鉴权'])
+  assert.deepEqual(after.findings.map((finding) => finding.title), ['旧结论：上传未鉴权', '待确认结论'])
 })
 
 test('Markdown 围栏：证据/报告中单独一行的 ~~~ 不提前闭合，标题换行转义', async () => {

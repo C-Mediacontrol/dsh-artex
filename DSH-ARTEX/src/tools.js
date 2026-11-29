@@ -414,6 +414,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           target: args.target,
           description: typeof args.description === 'string' ? args.description : undefined,
           profileId,
+          profile,
           goals,
           hints,
           budget,

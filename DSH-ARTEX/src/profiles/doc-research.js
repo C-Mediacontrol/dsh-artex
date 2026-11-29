@@ -3,6 +3,7 @@
  * non-security domain without any new mechanism.
  */
 import { renderTaskReport } from '../report.js'
+import { enumerateScope } from './scope.js'
 
 export const docResearchProfile = {
   id: 'doc-research',
@@ -18,6 +19,20 @@ export const docResearchProfile = {
 
   coverageUnit: 'doc',
   findingSeverity: ['high', 'medium', 'low', 'info'],
+
+  /**
+   * Enumerate the coverage units of one target: every Markdown/text document
+   * below it as a `{kind: 'doc', key}` row (`coverageUnit` is `doc`), keyed by a
+   * `/`-separated path relative to the target. Sections are read-time entities
+   * (`doc.md#heading`) and cannot be enumerated from filenames, so they are not
+   * part of the initial scope. `.git`/`node_modules`/`dist`/`build` are skipped
+   * and the list is capped at 2000 rows.
+   * @param {string} target - directory (or single document) to enumerate.
+   * @returns {Promise<Array<{kind: string, key: string}>>} scope rows.
+   */
+  scopeFor(target) {
+    return enumerateScope(target, { kind: 'doc', extensions: ['.md', '.txt'] })
+  },
 
   /**
    * Canonicalize a model-supplied entity key.
@@ -92,8 +107,9 @@ export const docResearchProfile = {
    * Render the closing report for one finished task.
    *
    * Same findings-only contract as the code-audit profile: only `finding`
-   * nodes enter the `## 发现` section, ordered by severity, confirmed by
-   * default and `options.includeAll` for every finding node.
+   * nodes enter the `## 发现` section, ordered by severity, selected by
+   * confirmed graph state plus a non-retracted business status, with
+   * `options.includeAll` for every finding node.
    * @param {object} task - task record.
    * @param {object} snapshot - nodes/entities/coverage of the task.
    * @param {{includeAll?: boolean}} [options] - report options.

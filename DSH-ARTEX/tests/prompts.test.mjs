@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  SCOPE_PROMPT_LIMIT,
   constraintLines,
   plannerPrompt,
   scopeLines,
@@ -59,6 +60,25 @@ test('constraintLines/scopeLines 忽略空文本与未登记范围', () => {
   assert.deepEqual(constraintLines(makeTask({ constraints: [] })), [
     '操作约束：无（按 profile 默认规则执行）。',
   ])
+})
+
+test('scopeLines：超过上限时按 kind 汇总采样，不再逐项铺满 prompt', () => {
+  const scope = Array.from({ length: 120 }, (_value, index) => ({
+    kind: 'file',
+    key: `src/f${String(index).padStart(3, '0')}.js`,
+  }))
+  const lines = scopeLines(makeTask({ scope }))
+  assert.ok(lines.length <= 4, 'a large scope must stay a handful of lines')
+  assert.ok(lines[0].includes('共 120 项'))
+  assert.match(lines[1], /^- file：120 项；示例：src\/f000\.js、/)
+  assert.ok(lines[1].includes('…'))
+  assert.ok(lines[lines.length - 1].includes('explore_coverage'))
+  // The verbatim list is capped by the declared threshold, not by luck.
+  const atLimit = Array.from({ length: SCOPE_PROMPT_LIMIT }, (_value, index) => ({
+    kind: 'file',
+    key: `src/f${index}.js`,
+  }))
+  assert.equal(scopeLines(makeTask({ scope: atLimit })).length, SCOPE_PROMPT_LIMIT + 1)
 })
 
 test('plannerPrompt 注入 allow/deny 约束与 scope 文本', () => {

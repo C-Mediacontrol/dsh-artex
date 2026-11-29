@@ -20,7 +20,24 @@ export function constraintLines(task) {
 }
 
 /**
+ * Maximum number of scope rows rendered verbatim in a prompt. A task created
+ * from a real repository now registers its whole target as scope (up to 2000
+ * files), and listing every row in the planner/worker/verifier prompt would
+ * dwarf the instructions; beyond this limit the scope is summarized per kind
+ * and the model is pointed at `explore_coverage` for the full list.
+ */
+export const SCOPE_PROMPT_LIMIT = 40
+
+/** Scope keys listed per kind when the scope has to be summarized. */
+const SCOPE_SAMPLE_PER_KIND = 10
+
+/**
  * Render the task's scope entries as prompt lines.
+ *
+ * Small scopes are listed verbatim (one row per line). A large scope — the
+ * normal case for a freshly created task, whose scope is the enumerated target —
+ * is summarized per kind with a bounded sample, because the authoritative
+ * uncovered list is already available through `explore_coverage`.
  * @param {object} task - task record.
  * @returns {string[]} deterministic prompt lines.
  */
@@ -28,10 +45,27 @@ export function scopeLines(task) {
   const scope = Array.isArray(task?.scope) ? task.scope : []
   const usable = scope.filter((item) => item && typeof item.key === 'string' && item.key.trim() !== '')
   if (usable.length === 0) return ['测试范围：未显式登记（以目标目录为准）。']
-  return [
-    '测试范围（scope）：',
-    ...usable.map((item) => `- ${item.kind ?? 'unknown'}：${item.key.trim()}`),
-  ]
+  if (usable.length <= SCOPE_PROMPT_LIMIT) {
+    return [
+      '测试范围（scope）：',
+      ...usable.map((item) => `- ${item.kind ?? 'unknown'}：${item.key.trim()}`),
+    ]
+  }
+  const byKind = new Map()
+  for (const item of usable) {
+    const kind = typeof item.kind === 'string' && item.kind !== '' ? item.kind : 'unknown'
+    const keys = byKind.get(kind) ?? []
+    keys.push(item.key.trim())
+    byKind.set(kind, keys)
+  }
+  const lines = [`测试范围（scope，共 ${usable.length} 项）：`]
+  for (const [kind, keys] of byKind) {
+    const sample = keys.slice(0, SCOPE_SAMPLE_PER_KIND)
+    const more = keys.length > sample.length ? ' …' : ''
+    lines.push(`- ${kind}：${keys.length} 项；示例：${sample.join('、')}${more}`)
+  }
+  lines.push('- 完整清单与未覆盖项用 explore_coverage 查询；不要臆造范围外的文件。')
+  return lines
 }
 
 /**

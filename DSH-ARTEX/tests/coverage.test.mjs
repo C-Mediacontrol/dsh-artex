@@ -1,14 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { createMemoryStore } from '../src/store.js'
 import { buildEntity, buildNode, buildTask, newId } from '../src/model.js'
 import { assetCoverageIndex, coverageGraph, taskCoverage } from '../src/coverage.js'
 import { snapshotOf } from '../src/snapshot.js'
+import { createTask } from '../src/taskops.js'
 import { registerTools } from '../src/tools.js'
 import { apply } from '../src/plugin.js'
 import { codeAuditProfile } from '../src/profiles/code-audit.js'
 import { docResearchProfile } from '../src/profiles/doc-research.js'
+import { SCOPE_LIMIT, enumerateScope } from '../src/profiles/scope.js'
 
 const ASSETS = '/dsh-explore/api/assets'
 const COVERAGE = '/dsh-explore/api/coverage'
@@ -130,6 +135,30 @@ function setupTools() {
     engine: { start: async () => false, running: () => false },
   })
   return { store, definitions }
+}
+
+/**
+ * Create a throwaway target tree for scope enumeration: two source files, one
+ * Markdown document, and one entry in each ignored directory (VCS, deps and
+ * build output must never become coverage units).
+ * @returns {Promise<string>} absolute fixture root.
+ */
+async function makeTargetFixture() {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-explore-scope-'))
+  await mkdir(path.join(root, 'src'), { recursive: true })
+  await writeFile(path.join(root, 'src', 'app.js'), 'export const app = 1\n')
+  await writeFile(path.join(root, 'src', 'util.js'), 'export const util = 1\n')
+  await writeFile(path.join(root, 'README.md'), '# fixture\n')
+  for (const [dir, file] of [
+    ['.git', 'config'],
+    ['node_modules/pkg', 'index.js'],
+    ['dist', 'bundle.js'],
+    ['build', 'out.js'],
+  ]) {
+    await mkdir(path.join(root, dir), { recursive: true })
+    await writeFile(path.join(root, dir, file), 'ignored\n')
+  }
+  return root
 }
 
 /**
@@ -460,6 +489,170 @@ test('taskCoverage / coverageGraph：无任务时返回空口径而不抛错', a
     unit: 'file',
   })
   assert.deepEqual(coverageGraph(store, null, codeAuditProfile), { nodes: [], edges: [], groups: [] })
+})
+
+// ── profile.scopeFor + createTask 自动登记 scope/实体 ───────────────────────
+
+test('profile.scopeFor：递归列文件、忽略 .git/node_modules/dist/build、相对 key 用 /、上限 2000', async () => {
+  const root = await makeTargetFixture()
+  try {
+    assert.equal(SCOPE_LIMIT, 2000)
+    const scope = await codeAuditProfile.scopeFor(root)
+    assert.deepEqual(scope, [
+      { kind: 'file', key: 'README.md' },
+      { kind: 'file', key: 'src/app.js' },
+      { kind: 'file', key: 'src/util.js' },
+    ])
+    assert.ok(scope.every((row) => !row.key.includes('\\')), 'keys must use /')
+    // The cap is enforced while walking; a caller may tighten it.
+    assert.equal((await enumerateScope(root, { kind: 'file', limit: 2 })).length, 2)
+    // A single-file target is its own coverage unit.
+    assert.deepEqual(await codeAuditProfile.scopeFor(path.join(root, 'README.md')), [
+      { kind: 'file', key: 'README.md' },
+    ])
+    // doc-research keeps its own coverageUnit (`doc`) and only takes md/txt.
+    assert.deepEqual(await docResearchProfile.scopeFor(root), [{ kind: 'doc', key: 'README.md' }])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('创建任务自动登记 scope 与实体：denominator=枚举文件数、未锚定时 tested=0/pct=0', async () => {
+  const root = await makeTargetFixture()
+  try {
+    const store = createMemoryStore()
+    const created = await createTask(store, {
+      sessionId: 's-scope',
+      // Relative target resolved against the session cwd, exactly like the
+      // command/tool path does (`target` + `cwd`).
+      cwd: path.dirname(root),
+      target: path.basename(root),
+      description: '自动登记覆盖单元',
+      profileId: 'code-audit',
+      profile: codeAuditProfile,
+      goals: ['审计 src'],
+      budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    })
+    const task = created.task
+    assert.deepEqual(task.scope, [
+      { kind: 'file', key: 'README.md' },
+      { kind: 'file', key: 'src/app.js' },
+      { kind: 'file', key: 'src/util.js' },
+    ])
+    // Every scope row resolves to an entity from the first snapshot, otherwise
+    // the denominator would stay 0 until a worker happened to report it.
+    assert.equal(store.listEntities(task.id).length, 3)
+    const cov = taskCoverage(store, task, codeAuditProfile)
+    assert.equal(cov.scopeRows, 3)
+    assert.equal(cov.denominator, 3)
+    assert.equal(cov.tested, 0)
+    assert.equal(cov.pct, 0)
+    assert.equal(cov.unit, 'file')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('scope 与 worker 实体 key 对齐：同 key 合并不重复建实体，confirmed fact 锚定后 tested>0', async () => {
+  const root = await makeTargetFixture()
+  try {
+    const { store, definitions } = setupTools()
+    const created = await createTask(store, {
+      sessionId: 's-align',
+      target: root,
+      description: 'key 对齐',
+      profileId: 'code-audit',
+      profile: codeAuditProfile,
+      budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    })
+    // The worker writes a relative file key (prompt spelling); profile
+    // normalization folds `./src/app.js` onto the scope row `src/app.js`.
+    const upserted = await callTool(definitions, 'explore_upsert_entity', {
+      taskId: created.task.id,
+      kind: 'file',
+      key: './src/app.js',
+    }, 'worker-1')
+    assert.equal(upserted.entity.key, 'src/app.js')
+    assert.equal(store.listEntities(created.task.id).length, 3)
+    const app = store.findEntity(created.task.id, 'file', 'src/app.js')
+    assert.equal(upserted.entity.id, app.id)
+
+    // A confirmed fact anchored to that entity is the coverage numerator.
+    const fact = await seedNode(store, created.task.id, 'fact', 'confirmed', { summary: '读了 src/app.js' })
+    await seedAnchor(store, created.task.id, fact.id, app.id)
+    const cov = taskCoverage(store, created.task, codeAuditProfile)
+    assert.equal(cov.denominator, 3)
+    assert.equal(cov.tested, 1)
+    assert.equal(cov.pct, 0.333)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('doc-research 创建任务：按 coverageUnit 登记 doc scope，分母=文档数、单位=doc', async () => {
+  const root = await makeTargetFixture()
+  try {
+    await mkdir(path.join(root, 'docs'), { recursive: true })
+    await writeFile(path.join(root, 'docs', 'guide.md'), '# guide\n')
+    await writeFile(path.join(root, 'notes.txt'), 'notes\n')
+    const store = createMemoryStore()
+    const created = await createTask(store, {
+      sessionId: 's-doc',
+      target: root,
+      description: '文档调研',
+      profileId: 'doc-research',
+      profile: docResearchProfile,
+      budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    })
+    assert.deepEqual(created.task.scope, [
+      { kind: 'doc', key: 'README.md' },
+      { kind: 'doc', key: 'docs/guide.md' },
+      { kind: 'doc', key: 'notes.txt' },
+    ])
+    const cov = taskCoverage(store, created.task, docResearchProfile)
+    assert.equal(cov.denominator, 3)
+    assert.equal(cov.unit, 'doc')
+    assert.equal(cov.tested, 0)
+    assert.equal(cov.pct, 0)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('scope 枚举失败不阻塞任务：目标不存在时 scope=[]、coverage 仍为 N/A', async () => {
+  const store = createMemoryStore()
+  const missing = path.join(os.tmpdir(), `dsh-explore-missing-${process.pid}-${Date.now()}`)
+  const created = await createTask(store, {
+    sessionId: 's-missing',
+    target: missing,
+    description: '目标不存在',
+    profileId: 'code-audit',
+    profile: codeAuditProfile,
+    budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+  })
+  assert.equal(typeof created.task.id, 'string')
+  assert.deepEqual(created.task.scope, [])
+  assert.equal(store.listNodes(created.task.id).filter((node) => node.state === 'origin').length, 1)
+  const cov = taskCoverage(store, created.task, codeAuditProfile)
+  assert.equal(cov.denominator, 0)
+  assert.equal(cov.pct, null)
+})
+
+test('无 scope 的旧任务：denominator=0、pct=null（自动登记只作用于新建任务）', async () => {
+  const store = createMemoryStore()
+  const legacy = buildTask({
+    sessionId: 's-legacy',
+    profile: 'code-audit',
+    target: 'fixtures/chain-demo',
+    budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+  })
+  await store.putTask(legacy)
+  await seedEntity(store, legacy.id, 'file', 'a.js')
+  const cov = taskCoverage(store, legacy, codeAuditProfile)
+  assert.equal(cov.scopeRows, 0)
+  assert.equal(cov.denominator, 0)
+  assert.equal(cov.tested, 0)
+  assert.equal(cov.pct, null)
 })
 
 // ── explore_coverage tool: must read taskCoverage scope semantics ────────────

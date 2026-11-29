@@ -1,6 +1,11 @@
 /** Shared task creation and revival used by the command, routes and engine. */
-import { buildNode, buildTask, newId, nowIso } from './model.js'
+import path from 'node:path'
+import { buildEntity, buildNode, buildTask, newId, nowIso } from './model.js'
 import { isTerminal } from './task-status.js'
+import { SCOPE_LIMIT } from './profiles/scope.js'
+
+/** Separator of the scope identity set (`kind<sep>key`). */
+const SCOPE_SEPARATOR = '\u0000'
 
 /**
  * Find a task's origin root fact, if the task was created with one.
@@ -49,12 +54,116 @@ export async function addGoalNode(store, task, text, source = 'user', origin) {
 }
 
 /**
- * Create one task with its origin root, initial goals, hints and spawns edges.
+ * Normalize, deduplicate and cap the scope rows a task will be created with.
+ *
+ * Keys go through the profile's `normalizeKey`, exactly like
+ * `explore_upsert_entity`, so the scope identity a task starts with and the
+ * entity key a worker later reports for the same unit are the same string.
+ * @param {object|null|undefined} profile - active profile.
+ * @param {unknown} rows - raw scope rows.
+ * @returns {Array<{kind: string, key: string}>} canonical scope rows.
+ */
+function normalizeScope(profile, rows) {
+  const scope = []
+  const seen = new Set()
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object') continue
+    if (typeof row.kind !== 'string' || typeof row.key !== 'string') continue
+    const kind = row.kind.trim()
+    const rawKey = row.key.trim()
+    if (kind === '' || rawKey === '') continue
+    const key = typeof profile?.normalizeKey === 'function'
+      ? profile.normalizeKey(kind, rawKey)
+      : rawKey
+    if (typeof key !== 'string' || key === '') continue
+    const identity = `${kind}${SCOPE_SEPARATOR}${key}`
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    scope.push({ kind, key })
+    if (scope.length >= SCOPE_LIMIT) break
+  }
+  return scope
+}
+
+/**
+ * Resolve a possibly-relative target against the task's working directory.
+ *
+ * The host process cwd is not the session's workspace, so resolving a relative
+ * target against it would enumerate the wrong tree (or nothing). Workers read
+ * paths relative to the session cwd, and the scope keys must describe the same
+ * files.
+ * @param {object} spec - creation spec with `target` and `cwd`.
+ * @returns {string} target to enumerate; unchanged when absolute or empty.
+ */
+function targetForScope(spec) {
+  const raw = String(spec?.target ?? '').trim()
+  if (raw === '' || path.isAbsolute(raw)) return raw
+  const cwd = String(spec?.cwd ?? '').trim()
+  return cwd === '' ? raw : path.resolve(cwd, raw)
+}
+
+/**
+ * Resolve the scope a new task starts with.
+ *
+ * An explicit `spec.scope` wins (a caller that already knows its units), then
+ * the profile enumerates the target. Any enumeration failure — a missing
+ * target, an unreadable tree — must never block task creation: the task is
+ * created with no scope instead, and coverage reports N/A until units are
+ * registered.
+ * @param {object|null|undefined} profile - active profile.
+ * @param {object} spec - creation spec.
+ * @returns {Promise<Array<{kind: string, key: string}>>} scope rows.
+ */
+async function resolveScope(profile, spec) {
+  if (Array.isArray(spec?.scope) && spec.scope.length > 0) {
+    return normalizeScope(profile, spec.scope)
+  }
+  if (typeof profile?.scopeFor !== 'function') return []
+  try {
+    return normalizeScope(profile, await profile.scopeFor(targetForScope(spec)))
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Register one entity per scope unit, so the task's coverage denominator is
+ * usable from the first snapshot instead of waiting for a worker to report the
+ * same key. Existing entities are kept (a re-created task never duplicates one).
  * @param {object} store - kernel store.
- * @param {object} spec - sessionId, cwd, target, description, profileId, goals, hints, budget.
+ * @param {object} task - task record.
+ * @param {Array<{kind: string, key: string}>} scope - canonical scope rows.
+ * @returns {Promise<void>} completion.
+ */
+async function registerScopeEntities(store, task, scope) {
+  // One listEntities read instead of a findEntity scan per row: a 2000-file
+  // scope would otherwise rescan the whole entity table 2000 times.
+  const known = new Set(
+    store.listEntities(task.id).map((entity) => `${entity.kind}${SCOPE_SEPARATOR}${entity.key}`),
+  )
+  for (const row of scope) {
+    const identity = `${row.kind}${SCOPE_SEPARATOR}${row.key}`
+    if (known.has(identity)) continue
+    known.add(identity)
+    await store.putEntity(buildEntity({ taskId: task.id, kind: row.kind, key: row.key }))
+  }
+}
+
+/**
+ * Create one task with its origin root, initial goals, hints and spawns edges.
+ *
+ * The scope is resolved first (`profile.scopeFor(target)` unless the caller
+ * supplied one), then written on the task row and registered as entities. Scope
+ * enumeration is best-effort: a failure yields an empty scope and the task is
+ * still created (coverage then reports `denominator: 0`/`pct: null`).
+ * @param {object} store - kernel store.
+ * @param {object} spec - sessionId, cwd, target, description, profileId, profile, goals, hints, budget.
+ *   `profile` is the active profile object (the same one `scopeFor` lives on);
+ *   without it no automatic scope is enumerated.
  * @returns {Promise<{task: object, goals: Array<{id: string, text: string}>, hints: string[], origin: object}>} creation result.
  */
 export async function createTask(store, spec) {
+  const scope = await resolveScope(spec?.profile, spec)
   const task = buildTask({
     sessionId: spec.sessionId,
     cwd: spec.cwd ?? null,
@@ -62,10 +171,18 @@ export async function createTask(store, spec) {
     target: spec.target,
     description: spec.description,
     constraints: spec.constraints,
-    scope: spec.scope,
+    scope,
     budget: spec.budget,
   })
   await store.putTask(task)
+
+  // Best-effort: a failed entity write leaves a valid task with a smaller
+  // denominator (scope rows without entities never inflate it).
+  try {
+    await registerScopeEntities(store, task, scope)
+  } catch {
+    // The task still starts; coverage can be re-derived from later writes.
+  }
 
   // Every task gets exactly one root fact (spec §2.2/D10). The summary falls
   // back to the target when no description was supplied.
