@@ -47,6 +47,10 @@ export const codeAuditProfile = {
       '每个观察都写成 fact（带证据 path:line 或命令摘要）；发现缺陷写成 finding（severity + 证据）。',
       '查完必须调用 explore_finish_work，即使没有发现问题也要说明查了什么。',
     ].join('\n'),
+    verifier: [
+      '你在复核一条代码审计 finding。只读原证据（相关源码、命令输出、diff），重放原触发条件或检查原修复点；',
+      '不得修改 finding 原文，结论只写入复测记录（reproduced / fixed / inconclusive）。',
+    ].join('\n'),
   },
 
   /**

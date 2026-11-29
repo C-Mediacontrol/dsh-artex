@@ -1,4 +1,5 @@
 /** Planner loop for one exploration task. Workers are planner-owned children. */
+import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -29,11 +30,11 @@ const ACTIVATION_MAX_DEPTH = 4
  */
 export function createEngine(state) {
   const runs = new Map()
-  // Independent verifier sessions, keyed by retest id. They never enter
-  // `runs`/`run.workers`, so a retest does not consume worker concurrency. The
-  // map guards against a second dispatch of the same retest, and the lifecycle
-  // controller cancels every live verifier when the plugin unloads.
-  const verifiers = new Map()
+  // Independent verifier sessions never enter `runs`/`run.workers`, so a retest
+  // does not consume worker concurrency. There is no separate verifier
+  // registry: the retest row's `pending → running` transition (serialized per
+  // finding inside retests.js) is the duplicate-dispatch guard, and the
+  // lifecycle controller cancels every live verifier when the plugin unloads.
   const lifecycle = new AbortController()
 
   /**
@@ -148,27 +149,29 @@ export function createEngine(state) {
   }
 
   /**
-   * Start the independent verifier session for one pending retest.
+   * Dispatch the independent verifier session for one pending retest.
    *
-   * This is deliberately outside the intent/worker machinery: the retest row
-   * is moved to `running` and stamped with the reserved child session id
-   * **before** dispatch, so the verifier's first `explore_get_retest_context`
-   * already resolves. The activation result decides the outcome: a saved
-   * verdict completes the row, no verdict fails it, and a cancel/error stops or
-   * fails it. The only finding write-back happens inside `finishRetest`.
+   * Dispatch and settlement are deliberately separate: this resolves as soon as
+   * the retest row is `running` and the verifier activation has been started, so
+   * the HTTP route can answer 202 without waiting for the whole review round.
+   * The activation result is awaited by a background job that owns the terminal
+   * transition (with a catch that always settles the row through
+   * `finishRetest`). `shutdown` aborts the lifecycle signal, which cancels the
+   * live child and lets that background job record `stopped`.
    * @param {string} taskId - owning task id (source of the constraints snapshot).
    * @param {string} retestId - pending retest row id.
    * @returns {Promise<{started: boolean, retest: object|null}>} dispatch outcome.
    */
   function startRetest(taskId, retestId) {
-    return runVerifier(state, verifiers, lifecycle.signal, taskId, retestId)
+    return runVerifier(state, lifecycle.signal, taskId, retestId)
   }
 
   function shutdown() {
     for (const run of runs.values()) run.controller.abort()
     runs.clear()
+    // Live verifier children observe this signal and settle their own retest row
+    // in the background; no registry has to be drained here.
     lifecycle.abort()
-    verifiers.clear()
   }
 
   return { start, stop, running, pause, finalize, startRetest, shutdown }
@@ -183,14 +186,18 @@ export function createEngine(state) {
  * reserved child id is persisted as `sessionRef` before `startActivation`, so
  * the tool context the child reads is already bound; the activation's own
  * `childId` is reconciled in case a backend allocates its own identity.
+ *
+ * The return happens after dispatch, not after the review round: the caller
+ * gets the `running` row and the activation result is awaited by a background
+ * job below. That job always settles the row (success, failure or shutdown),
+ * so a route that answered 202 never leaves a silently pending retest.
  * @param {object} state - plugin state.
- * @param {Map<string, object>} verifiers - live verifier registry (duplicate dispatch guard).
  * @param {AbortSignal} lifecycleSignal - aborted when the plugin shuts down.
  * @param {string} taskId - owning task id.
  * @param {string} retestId - retest row id.
- * @returns {Promise<{started: boolean, retest: object|null}>} outcome.
+ * @returns {Promise<{started: boolean, retest: object|null}>} dispatch outcome.
  */
-async function runVerifier(state, verifiers, lifecycleSignal, taskId, retestId) {
+async function runVerifier(state, lifecycleSignal, taskId, retestId) {
   const store = await state.storePromise
   const retest = store.getRetestRow(retestId)
   if (!retest) throw new RetestError('unknown_retest', `unknown retest: ${retestId}`)
@@ -202,10 +209,10 @@ async function runVerifier(state, verifiers, lifecycleSignal, taskId, retestId) 
     throw new RetestError('invalid_retest', `finding ${finding.id} does not belong to task ${task.id}`)
   }
   // The unique-active rule lives in retests.js; a row that is already running
-  // (or settled) is reported, never dispatched twice.
-  if (retest.status !== 'pending' || verifiers.has(retestId)) {
-    return { started: false, retest }
-  }
+  // (or settled) is reported, never dispatched twice. The row transition is the
+  // duplicate guard too: concurrent dispatchers re-read it under the per-finding
+  // lock and only one wins `pending → running`.
+  if (retest.status !== 'pending') return { started: false, retest }
   const agent = state.ctx?.agents?.get?.(task.sessionId)
   if (!agent) {
     const failed = await finishRetest(store, retestId, 'failed', 'no live task session for this retest')
@@ -232,17 +239,16 @@ async function runVerifier(state, verifiers, lifecycleSignal, taskId, retestId) 
   // Reserved identity: local children honor `childId`, and persisting it before
   // publication closes the race between the child's first tool call and the
   // sessionRef write.
-  const childId = crypto.randomUUID()
+  const childId = randomUUID()
   let running = retest
   try {
-    // Claiming `running` before the map/activation makes a duplicate dispatch
-    // lose here (the row is no longer pending), so only one caller can own the
+    // Claiming `running` before the activation makes a duplicate dispatch lose
+    // here (the row is no longer pending), so only one caller can own the
     // retest's lifecycle.
     running = await startRetestRecord(store, retestId, { sessionRef: childId, snapshot })
     if (!running) {
       return { started: false, retest: store.getRetestRow(retestId) ?? retest }
     }
-    verifiers.set(retestId, childId)
     if (signal.aborted) {
       // Shutdown raced the claim: do not publish a child into a closing plugin.
       const settled = await finishRetest(store, retestId, 'stopped', 'verifier cancelled').catch(() => null)
@@ -260,30 +266,59 @@ async function runVerifier(state, verifiers, lifecycleSignal, taskId, retestId) 
       maxDepth: ACTIVATION_MAX_DEPTH,
       childId,
     })
-    if (activation?.childId && activation.childId !== running.sessionRef) {
+    if (!activation) throw new Error('subagents.startActivation returned no activation')
+    if (activation.childId && activation.childId !== running.sessionRef) {
       const latest = store.getRetestRow(retestId)
       if (latest) await store.putRetestRow({ ...latest, sessionRef: activation.childId })
     }
-    const result = await activation.result
-    const settled = await settleVerifier(store, retestId, result)
-    await recordActivity(store, task.id, 'verifier', `finished ${retestId}`).catch(() => {})
-    return { started: true, retest: settled ?? store.getRetestRow(retestId) ?? running }
+    const dispatched = store.getRetestRow(retestId) ?? running
+    // Settlement runs off the dispatch path. The job catches its own errors and
+    // always finishes the row, so `startRetest` never leaks a rejection.
+    void (async () => {
+      try {
+        const result = await activation.result
+        await settleVerifier(store, retestId, result, signal)
+        await recordActivity(store, task.id, 'verifier', `finished ${retestId}`).catch(() => {})
+      } catch (error) {
+        const failure = verifierFailure(error, signal, lifecycleSignal)
+        const settled = await finishRetest(store, retestId, failure.status, failure.reason).catch(() => null)
+        await recordActivity(
+          store,
+          task.id,
+          'verifier',
+          `failed ${retestId}: ${failure.reason}`,
+        ).catch(() => {})
+        return settled
+      }
+    })()
+    return { started: true, retest: dispatched }
   } catch (error) {
-    const timedOut = error?.name === 'TimeoutError' || signal.reason?.name === 'TimeoutError'
-    // Plugin shutdown aborts the lifecycle signal; that is a stop, not a
-    // verifier failure. A deadline is a failure the row should show as such.
-    const cancelled = lifecycleSignal.aborted && !timedOut
-    const status = cancelled ? 'stopped' : 'failed'
-    const reason = cancelled
-      ? 'verifier cancelled'
-      : timedOut
-        ? 'verifier timed out'
-        : `verifier error: ${error?.message ?? error}`
-    const settled = await finishRetest(store, retestId, status, reason).catch(() => null)
-    await recordActivity(store, task.id, 'verifier', `failed ${retestId}: ${reason}`).catch(() => {})
-    return { started: true, retest: settled ?? store.getRetestRow(retestId) ?? running }
-  } finally {
-    verifiers.delete(retestId)
+    // Dispatch itself failed (claim or activation): no verifier exists that
+    // could later write a verdict, so the row settles now.
+    const failure = verifierFailure(error, signal, lifecycleSignal)
+    const settled = await finishRetest(store, retestId, failure.status, failure.reason).catch(() => null)
+    await recordActivity(store, task.id, 'verifier', `failed ${retestId}: ${failure.reason}`).catch(() => {})
+    return { started: false, retest: settled ?? store.getRetestRow(retestId) ?? running }
+  }
+}
+
+/**
+ * Classify a verifier failure. Plugin shutdown is a stop, a retest deadline is
+ * a failure, and anything else is reported with its message.
+ * @param {unknown} error - dispatch/result error.
+ * @param {AbortSignal} signal - combined lifecycle + retest-deadline signal.
+ * @param {AbortSignal} lifecycleSignal - plugin lifecycle signal.
+ * @returns {{status: 'stopped'|'failed', reason: string}} row disposition.
+ */
+function verifierFailure(error, signal, lifecycleSignal) {
+  const timedOut = error?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError'
+  // An aborted deadline is still a timeout, even though the lifecycle-aware
+  // signal is what surfaced it.
+  const cancelled = lifecycleSignal?.aborted && !timedOut
+  if (cancelled) return { status: 'stopped', reason: 'verifier cancelled' }
+  return {
+    status: 'failed',
+    reason: timedOut ? 'verifier timed out' : `verifier error: ${error?.message ?? error}`,
   }
 }
 
@@ -291,14 +326,24 @@ async function runVerifier(state, verifiers, lifecycleSignal, taskId, retestId) 
  * Turn one verifier activation result into the retest's terminal state. The row
  * is re-read because the verdict was written by the child through its tool
  * while the activation was running.
+ *
+ * `stopReason: 'aborted'` has two meanings: a plugin shutdown (a stop) and the
+ * retest deadline firing (a failure). The combined signal carries which one
+ * happened, so a timed-out round is never downgraded to a user stop.
  * @param {object} store - kernel store.
  * @param {string} retestId - retest row id.
  * @param {object|null} result - `SubagentResult` from the activation.
+ * @param {AbortSignal} [signal] - combined lifecycle + retest-deadline signal.
  * @returns {Promise<object|null>} settled row.
  */
-async function settleVerifier(store, retestId, result) {
+export async function settleVerifier(store, retestId, result, signal) {
   const stopReason = result?.stopReason ?? 'completed'
-  if (stopReason === 'aborted') return finishRetest(store, retestId, 'stopped', 'verifier stopped')
+  if (stopReason === 'aborted') {
+    const timedOut = signal?.reason?.name === 'TimeoutError'
+    return timedOut
+      ? finishRetest(store, retestId, 'failed', 'verifier timed out')
+      : finishRetest(store, retestId, 'stopped', 'verifier stopped')
+  }
   if (stopReason !== 'completed') {
     return finishRetest(store, retestId, 'failed', `verifier ended with ${stopReason}`)
   }

@@ -126,7 +126,7 @@ export function verifierPrompt(profile, task, finding, retest) {
     profile.prompts?.verifier ?? '',
     '',
     ...constraintLines(task),
-    scopeLines(task),
+    ...scopeLines(task),
     '',
     '执行顺序（必须遵守）：',
     '1. 先调用 explore_get_retest_context，读取复测记录、finding 快照与原任务约束；',

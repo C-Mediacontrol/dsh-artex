@@ -12,7 +12,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { apply } from '../src/plugin.js'
-import { createEngine } from '../src/engine.js'
+import { createEngine, settleVerifier } from '../src/engine.js'
 import { buildTask, nowIso } from '../src/model.js'
 import { createMemoryStore } from '../src/store.js'
 import { createTask } from '../src/taskops.js'
@@ -343,15 +343,69 @@ test('verifier 工具只认当前会话；上下文含快照与约束；结论�
   assert.equal(recorded.retest.verdict, 'reproduced')
   assert.equal(store.getRetestRow(retest.id).verdict, 'reproduced')
 
+  // A verdict alone is not reviewable proof: the schema requires the body too.
+  const resultTool = definitions.find((definition) => definition.name === 'explore_record_retest_result')
+  assert.deepEqual(resultTool.parameters.required, ['verdict', 'summary', 'evidence'])
+  // ... and whitespace-only values are refused at execution time.
+  const noBody = await callTool(definitions, 'explore_record_retest_result', { verdict: 'fixed' }, 'verifier-1')
+  assert.equal(noBody.recorded, false)
+  assert.match(noBody.error, /summary is required/)
+  const blankEvidence = await callTool(definitions, 'explore_record_retest_result', {
+    verdict: 'fixed',
+    summary: '补丁后不再复现',
+    evidence: '   ',
+  }, 'verifier-1')
+  assert.equal(blankEvidence.recorded, false)
+  assert.match(blankEvidence.error, /evidence is required/)
+  assert.equal(store.getRetestRow(retest.id).verdict, 'reproduced')
+
   const invalid = await callTool(definitions, 'explore_record_retest_result', { verdict: 'maybe' }, 'verifier-1')
   assert.equal(invalid.recorded, false)
   assert.match(invalid.error, /verdict must be one of/)
-  const conflict = await callTool(definitions, 'explore_record_retest_result', { verdict: 'fixed' }, 'verifier-1')
+  const conflict = await callTool(definitions, 'explore_record_retest_result', {
+    verdict: 'fixed',
+    summary: '改口',
+    evidence: 'e',
+  }, 'verifier-1')
   assert.equal(conflict.recorded, false)
   assert.match(conflict.error, /already has verdict reproduced/)
   // The original finding is read-only for the verifier.
   assert.equal(getFinding(store, 'f1').status, 'pending')
   assert.equal(getFinding(store, 'f1').summary, '上传接口缺少会话校验')
+})
+
+test('verifier 会话写工具一律被拒：create_intents 不变图，worker 仍可写', async () => {
+  const { store, definitions } = setupTools()
+  const task = await makeTask(store)
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+  await startRetest(store, retest.id, { sessionRef: 'verifier-1' })
+  const intentCount = () => store.listNodes(task.id).filter((node) => node.kind === 'intent').length
+
+  // A verifier session is bound to a retest row, so the gate resolves it even
+  // though the task session differs. The write is refused and nothing is created.
+  const blocked = await callTool(definitions, 'explore_create_intents', {
+    taskId: task.id,
+    intents: JSON.stringify([{ summary: 'verifier 想派意图' }]),
+  }, 'verifier-1')
+  assert.equal(blocked.created, 0)
+  assert.match(blocked.error, /verifier session/)
+  assert.equal(intentCount(), 0)
+
+  const todoBlocked = await callTool(definitions, 'explore_set_todo', {
+    taskId: task.id,
+    todo: JSON.stringify(['verifier 想改待办']),
+  }, 'verifier-1')
+  assert.equal(todoBlocked.error, 'verifier sessions may not change the todo list')
+  assert.deepEqual(store.getTask(task.id).todo, [])
+
+  // The same planner tool still accepts a non-verifier child session.
+  const allowed = await callTool(definitions, 'explore_create_intents', {
+    taskId: task.id,
+    intents: JSON.stringify([{ summary: 'worker 派意图', entityIds: [] }]),
+  }, 'worker-1')
+  assert.equal(allowed.created, 1)
+  assert.equal(intentCount(), 1)
 })
 
 // ── engine: independent verifier child ────────────────────────────────────
@@ -370,6 +424,11 @@ function engineHarness(options = {}) {
   const subagents = {
     startActivation(spec) {
       calls.push(spec)
+      // A shutdown can race the dispatch; never start a verifier whose signal is
+      // already aborted, or the test would wait forever for a result.
+      if (spec.signal.aborted) {
+        return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      }
       return Promise.resolve({ childId: spec.childId, result: handler(spec) })
     },
   }
@@ -412,11 +471,16 @@ test('startRetest 派发 explore-verifier：快照/会话绑定/verdict=fixed �
   })())
 
   const task = await makeTask(store, [{ kind: 'deny', text: '不要修改生产配置' }])
+  task.scope = [{ kind: 'file', key: 'src/api/uploads.js' }]
+  await store.putTask(task)
   await makeFinding(store, { id: 'f1', taskId: task.id })
   const retest = await createRetest(store, { findingId: 'f1', notes: '使用原测试账号验证' })
 
   const run = await engine.startRetest(task.id, retest.id)
   assert.equal(run.started, true)
+  // Dispatch resolves before the review round ends: the route must not block on
+  // the verifier. Settlement happens in the background and is polled below.
+  assert.equal(run.retest.status, 'running')
 
   // One independent child, parented to the task session, carrying the finding
   // snapshot and the original constraints.
@@ -436,7 +500,12 @@ test('startRetest 派发 explore-verifier：快照/会话绑定/verdict=fixed �
   assert.match(prompt, /使用原测试账号验证/)
   assert.match(prompt, /复核提示（profile）/)
   assert.match(prompt, /不得修改 finding 原文/)
+  // The scope block is spread into the prompt (a missing `...` used to render
+  // an array as one comma-joined line).
+  assert.match(prompt, /测试范围（scope）：/)
+  assert.match(prompt, /- file：src\/api\/uploads\.js/)
 
+  await waitFor(() => store.getRetestRow(retest.id)?.status === 'completed', 'verifier completed')
   const settled = store.getRetestRow(retest.id)
   assert.equal(settled.status, 'completed')
   assert.equal(settled.verdict, 'fixed')
@@ -462,6 +531,8 @@ test('verifier 正常结束但没有 verdict：复测 failed，finding 不被写
 
   const run = await engine.startRetest(task.id, retest.id)
   assert.equal(run.started, true)
+  assert.equal(run.retest.status, 'running')
+  await waitFor(() => store.getRetestRow(retest.id)?.status === 'failed', 'verifier failed')
   const settled = store.getRetestRow(retest.id)
   assert.equal(settled.status, 'failed')
   assert.match(settled.error, /without a verdict/)
@@ -476,6 +547,10 @@ test('verifier 异常结束落 failed；无活跃任务会话时不派发并直�
   await makeFinding(abnormal.store, { id: 'f1', taskId: taskA.id })
   const retestA = await createRetest(abnormal.store, { findingId: 'f1' })
   await abnormal.engine.startRetest(taskA.id, retestA.id)
+  await waitFor(
+    () => abnormal.store.getRetestRow(retestA.id)?.status === 'failed',
+    'verifier abnormal stop',
+  )
   const failedRow = abnormal.store.getRetestRow(retestA.id)
   assert.equal(failedRow.status, 'failed')
   assert.match(failedRow.error, /verifier ended with error/)
@@ -493,6 +568,52 @@ test('verifier 异常结束落 failed；无活跃任务会话时不派发并直�
   assert.match(offlineRow.error, /no live task session/)
 })
 
+test('verifier 超时拒绝（TimeoutError）落 failed，而不是 stopped', async () => {
+  const harness = engineHarness()
+  harness.setHandler(() => Promise.reject(Object.assign(new Error('deadline'), { name: 'TimeoutError' })))
+  const { store, engine } = harness
+  const task = await makeTask(store)
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+
+  const dispatch = await engine.startRetest(task.id, retest.id)
+  assert.equal(dispatch.started, true)
+  assert.equal(dispatch.retest.status, 'running')
+  await waitFor(
+    () => store.getRetestRow(retest.id)?.status === 'failed',
+    'verifier timeout failure',
+  )
+  const row = store.getRetestRow(retest.id)
+  assert.equal(row.status, 'failed')
+  assert.match(row.error, /timed out/)
+  assert.equal(getFinding(store, 'f1').status, 'pending')
+})
+
+test('settleVerifier：aborted 只在非超时时是 stopped，超时信号映射 failed', async () => {
+  const store = createMemoryStore()
+  await makeFinding(store)
+  const stopped = await createRetest(store, { findingId: 'f1' })
+  await startRetest(store, stopped.id)
+
+  // Not aborted at all: an aborted turn is a stop.
+  const plainSignal = new AbortController().signal
+  const stoppedRow = await settleVerifier(store, stopped.id, { stopReason: 'aborted' }, plainSignal)
+  assert.equal(stoppedRow.status, 'stopped')
+
+  const timed = await createRetest(store, { findingId: 'f1' })
+  await startRetest(store, timed.id)
+  // A real AbortController reason mimics the deadline signal without keeping the
+  // test alive on an unref'd AbortSignal.timeout timer.
+  const timeout = new AbortController()
+  setTimeout(() => {
+    timeout.abort(Object.assign(new Error('deadline'), { name: 'TimeoutError' }))
+  }, 0)
+  await waitFor(() => timeout.signal.aborted, 'timeout signal')
+  const timedRow = await settleVerifier(store, timed.id, { stopReason: 'aborted' }, timeout.signal)
+  assert.equal(timedRow.status, 'failed')
+  assert.match(timedRow.error, /timed out/)
+})
+
 test('插件关闭中止 verifier：复测落 stopped，不会被误标 failed', async () => {
   const harness = engineHarness()
   harness.setHandler((spec) => new Promise((_resolve, reject) => {
@@ -505,10 +626,10 @@ test('插件关闭中止 verifier：复测落 stopped，不会被误标 failed',
   await makeFinding(store, { id: 'f1', taskId: task.id })
   const retest = await createRetest(store, { findingId: 'f1' })
 
-  const pending = engine.startRetest(task.id, retest.id)
-  await waitFor(() => store.getRetestRow(retest.id)?.status === 'running', 'verifier running')
+  const dispatch = await engine.startRetest(task.id, retest.id)
+  assert.equal(dispatch.retest.status, 'running')
   engine.shutdown()
-  await pending
+  await waitFor(() => store.getRetestRow(retest.id)?.status === 'stopped', 'verifier stopped')
 
   const settled = store.getRetestRow(retest.id)
   assert.equal(settled.status, 'stopped')
@@ -539,16 +660,17 @@ function createFakeDomain() {
   return { table, close() {} }
 }
 
-function createFakeContext(domain) {
+function createFakeContext(domain, options = {}) {
   const routes = []
   const cleanups = []
+  const toolDefinitions = []
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
     storageDomain: { open: async () => domain },
-    tools: { register() {} },
+    tools: { register(definition) { toolDefinitions.push(definition) } },
     commands: { register() {} },
-    subagents: { startActivation: async () => ({ result: Promise.resolve() }) },
-    agents: { get: () => null },
+    subagents: options.subagents ?? { startActivation: async () => ({ result: Promise.resolve() }) },
+    agents: options.agents ?? { get: () => null },
     effect(fn) {
       if (typeof fn === 'function') {
         const cleanup = fn()
@@ -572,16 +694,17 @@ function createFakeContext(domain) {
       callback(scoped)
     },
   }
-  return { ctx, routes, cleanups }
+  return { ctx, routes, cleanups, toolDefinitions }
 }
 
-function setupPlugin() {
+function setupPlugin(options) {
   const domain = createFakeDomain()
-  const { ctx, routes, cleanups } = createFakeContext(domain)
+  const { ctx, routes, cleanups, toolDefinitions } = createFakeContext(domain, options)
   apply(ctx, { digest: false })
   return {
     domain,
     routes,
+    toolDefinitions,
     dispose() {
       for (const cleanup of cleanups.reverse()) cleanup()
     },
@@ -749,6 +872,7 @@ test('POST /retests：202 新建、200 复用活跃、400/403/404、GET 历史',
   assert.equal(created.status, 202)
   assert.equal(created.payload.ok, true)
   assert.equal(created.payload.created, true)
+  assert.equal(created.payload.notesApplied, true)
   // This harness has no live task session, so dispatch fails closed and the
   // record is already terminal when the POST answers.
   assert.equal(created.payload.started, false)
@@ -771,6 +895,8 @@ test('POST /retests：202 新建、200 复用活跃、400/403/404、GET 历史',
   const reused = await postRetest(routes, { findingId: finding.id })
   assert.equal(reused.status, 200)
   assert.equal(reused.payload.created, false)
+  // The existing active row keeps its own notes; this POST's notes are dropped.
+  assert.equal(reused.payload.notesApplied, false)
   assert.equal(reused.payload.started, false)
   assert.equal(reused.payload.retest.id, active.id)
   assert.equal(
@@ -815,6 +941,63 @@ test('POST /retests：202 新建、200 复用活跃、400/403/404、GET 历史',
   assert.equal(wrongMethod.headers.allow, 'GET, HEAD, POST')
 
   dispose()
+})
+
+test('POST /retests 不阻塞到 verifier 结束：202 时 still running，结算后 completed', async () => {
+  const domain = createFakeDomain()
+  const task = insertTask(domain)
+  const finding = insertFinding(domain, task.id)
+  const activations = []
+  let releaseResult
+  const { ctx, routes, cleanups, toolDefinitions } = createFakeContext(domain, {
+    agents: {
+      get: (id) => (id === task.sessionId ? { id, session: { cwd: null }, inject() {} } : null),
+    },
+    subagents: {
+      startActivation(spec) {
+        activations.push(spec)
+        return {
+          childId: spec.childId,
+          // Deliberately unresolved: the POST must not wait for this.
+          result: new Promise((resolve) => { releaseResult = resolve }),
+        }
+      },
+    },
+  })
+  apply(ctx, { digest: false })
+  const dispose = () => {
+    for (const cleanup of cleanups.reverse()) cleanup()
+  }
+  try {
+    const created = await postRetest(routes, { findingId: finding.id, notes: '最小复核' })
+    assert.equal(created.status, 202)
+    assert.equal(created.payload.started, true)
+    // The route answered while the review round is still in flight.
+    assert.equal(created.payload.retest.status, 'running')
+    assert.equal(activations.length, 1)
+    assert.equal(domain.table('retests').get(created.payload.retest.id).status, 'running')
+    assert.equal(typeof releaseResult, 'function')
+
+    // The verifier's verdict lands through its own tool while the activation is
+    // still open; then the result resolves and the background job settles.
+    const recorded = await callTool(toolDefinitions, 'explore_record_retest_result', {
+      verdict: 'fixed',
+      summary: '补丁后不再复现',
+      evidence: 'npm test',
+    }, activations[0].childId)
+    assert.equal(recorded.recorded, true)
+
+    releaseResult({ stopReason: 'completed', output: [] })
+    await waitFor(
+      () => domain.table('retests').get(created.payload.retest.id)?.status === 'completed',
+      'retest background settlement',
+    )
+    const row = domain.table('retests').get(created.payload.retest.id)
+    assert.equal(row.verdict, 'fixed')
+    assert.equal(domain.table('findings').get(finding.id).status, 'fixed')
+  } finally {
+    dispose()
+  }
 })
 
 test('GET /retests/active：只返回该任务 pending/running，400/404 显式', async () => {

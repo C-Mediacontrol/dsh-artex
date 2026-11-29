@@ -1,7 +1,7 @@
 /** Model-facing kernel tools: five-node exploration graph, domain-neutral. */
 import { buildEntity, buildNode, clampInt, isObservationFact, newId, nowIso } from './model.js'
 import { getFinding, putFinding } from './findings.js'
-import { recordVerdict, retestForSession, retestView } from './retests.js'
+import { isRetestVerdict, recordVerdict, retestForSession, retestView } from './retests.js'
 import { addGoalNode, createTask } from './taskops.js'
 import { isTerminal } from './task-status.js'
 
@@ -62,6 +62,19 @@ function bool(description) {
  */
 function isCommander(exec, task) {
   return Boolean(exec?.agent?.id && task?.sessionId && exec.agent.id === task.sessionId)
+}
+
+/**
+ * Whether the caller is a verifier session. A verifier is bound to a retest row
+ * (`retestForSession`) and may only read evidence and save its verdict; every
+ * exploration-graph write is refused by this gate, not just discouraged by the
+ * prompt. The retest tools stay available.
+ * @param {object} store - kernel store.
+ * @param {object} exec - tool execution context.
+ * @returns {boolean} true for a verifier session.
+ */
+function isVerifierSession(store, exec) {
+  return Boolean(retestForSession(store, exec?.agent?.id))
 }
 
 function objectSchema(properties, required = []) {
@@ -423,6 +436,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ added: false, error: 'verifier sessions may not add goals' })
+        }
         const task = store.taskForSession(exec.agent?.id)
         if (!task) return dump({ added: false, note: 'No exploration task in this session.' })
         if (task.sessionId !== exec.agent?.id) return dump({ added: false, note: 'Only the task session may add goals.' })
@@ -439,6 +455,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ added: false, error: 'verifier sessions may not add hints' })
+        }
         const task = store.taskForSession(exec.agent?.id)
         if (!task) return dump({ added: false, note: 'No exploration task in this session.' })
         if (task.sessionId !== exec.agent?.id) return dump({ added: false, note: 'Only the task session may add hints.' })
@@ -460,6 +479,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ error: 'verifier sessions may not change the todo list' })
+        }
         const task = store.getTask(args.taskId)
         if (!task) return dump({ error: `unknown task ${args.taskId}` })
         if (isCommander(exec, task)) return dump({ error: 'planner-only tool' })
@@ -484,6 +506,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ created: 0, error: 'verifier sessions may not create intents' })
+        }
         const task = store.getTask(args.taskId)
         if (!task) return dump({ created: 0, error: `unknown task ${args.taskId}` })
         if (isCommander(exec, task)) return dump({ created: 0, error: 'planner-only tool' })
@@ -562,7 +587,11 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       }, ['taskId', 'intentId']),
       output: textOutput(),
       isConcurrencySafe: () => true,
-      async execute() {
+      async execute(_args, exec) {
+        const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ ran: false, error: 'verifier sessions may not dispatch workers' })
+        }
         // Kept only so old prompts that still call it get a clear answer. The
         // engine owns claiming (CAS open → running); this tool never claims.
         return dump({ ran: false, error: 'workers are dispatched by the engine; create intents and end this round' })
@@ -583,6 +612,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ proven: false, error: 'verifier sessions may not prove goals' })
+        }
         const goal = store.getNode(args.goalId)
         if (!goal || goal.kind !== 'goal') return dump({ proven: false, error: `unknown goal ${args.goalId}` })
         const task = store.getTask(goal.taskId)
@@ -682,9 +714,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         + 'different one is refused.',
       parameters: objectSchema({
         verdict: str('reproduced, fixed or inconclusive.'),
-        summary: str('Optional conclusion summary.'),
-        evidence: str('Optional evidence Markdown (path:line, command output or citation).'),
-      }, ['verdict']),
+        summary: str('Conclusion summary; required, must not be empty.'),
+        evidence: str('Evidence Markdown (path:line, command output or citation); required, must not be empty.'),
+      }, ['verdict', 'summary', 'evidence']),
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
@@ -692,14 +724,18 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         if (!retest) {
           return dump({ recorded: false, error: 'no retest context for this session; this tool is verifier-only' })
         }
+        const verdict = typeof args.verdict === 'string' ? args.verdict.trim() : ''
+        if (!isRetestVerdict(verdict)) {
+          return dump({ recorded: false, error: 'verdict must be one of reproduced, fixed, inconclusive' })
+        }
+        // A verdict without a body is not reviewable evidence, so both fields are
+        // mandatory; only whitespace counts as empty.
+        const summary = typeof args.summary === 'string' ? args.summary.trim() : ''
+        if (summary === '') return dump({ recorded: false, error: 'summary is required and must not be empty' })
+        const evidence = typeof args.evidence === 'string' ? args.evidence.trim() : ''
+        if (evidence === '') return dump({ recorded: false, error: 'evidence is required and must not be empty' })
         try {
-          const updated = await recordVerdict(
-            store,
-            retest.id,
-            typeof args.verdict === 'string' ? args.verdict : '',
-            args.summary ?? '',
-            args.evidence ?? '',
-          )
+          const updated = await recordVerdict(store, retest.id, verdict, summary, evidence)
           return dump({ recorded: true, retest: retestView(updated) })
         } catch (error) {
           return dump({ recorded: false, error: String(error?.message ?? error) })
@@ -737,6 +773,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ recorded: false, error: 'verifier sessions may not record facts' })
+        }
         const task = store.getTask(args.taskId)
         const intent = store.getNode(args.intentId)
         if (!task || !intent || intent.kind !== 'intent' || intent.taskId !== task.id) {
@@ -798,6 +837,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ recorded: false, error: 'verifier sessions may not record findings' })
+        }
         const task = store.getTask(args.taskId)
         const intent = store.getNode(args.intentId)
         if (!task || !intent || intent.kind !== 'intent' || intent.taskId !== task.id) {
@@ -885,6 +927,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ entity: null, error: 'verifier sessions may not write entities' })
+        }
         const task = store.getTask(args.taskId)
         if (!task) return dump({ entity: null, error: `unknown task ${args.taskId}` })
         if (isCommander(exec, task)) return dump({ entity: null, error: 'worker-only tool' })
@@ -921,6 +966,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        if (isVerifierSession(store, exec)) {
+          return dump({ finished: false, error: 'verifier sessions may not finish work' })
+        }
         const intent = store.getNode(args.intentId)
         if (!intent || intent.kind !== 'intent') return dump({ finished: false, error: `unknown intent ${args.intentId}` })
         const task = store.getTask(intent.taskId)

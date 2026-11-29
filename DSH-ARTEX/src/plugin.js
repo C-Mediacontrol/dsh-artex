@@ -729,11 +729,14 @@ function readActiveRetests(store, url) {
 
 /**
  * Apply one retest POST body: create (or reuse) the active record, then dispatch
- * the independent verifier session. A dispatch failure is recorded on the row
- * rather than leaving a silent `pending` forever.
+ * the independent verifier session. Dispatch returns as soon as the row is
+ * `running`, so a 202 answers while the verifier is still reviewing; responses
+ * carry `notesApplied` because a reused active row keeps its original notes. A
+ * dispatch failure is recorded on the row rather than leaving a silent
+ * `pending` forever.
  * @param {object} state - plugin state.
  * @param {object} body - `{findingId, notes?}`.
- * @returns {Promise<object>} `{ok, created, started, retest}`.
+ * @returns {Promise<object>} `{ok, created, notesApplied, started, retest}`.
  */
 async function startRetestFromApi(state, body) {
   const unexpected = Object.keys(body).filter((key) => key !== 'findingId' && key !== 'notes')
@@ -774,7 +777,15 @@ async function startRetestFromApi(state, body) {
         .catch(() => store.getRetestRow(retest.id) ?? retest)
     }
   }
-  return { ok: true, created: outcome.created, started, retest: retestView(retest) }
+  return {
+    ok: true,
+    created: outcome.created,
+    // A reused active row keeps its own notes; the notes in this POST are not
+    // applied. The flag makes that drop explicit instead of silent.
+    notesApplied: outcome.created,
+    started,
+    retest: retestView(retest),
+  }
 }
 
 /**

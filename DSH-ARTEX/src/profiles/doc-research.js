@@ -43,6 +43,10 @@ export const docResearchProfile = {
       '每个观察写成 fact（带证据：文件路径 + 引文片段）；资料间矛盾或结论风险写成 finding。',
       '查完必须调用 explore_finish_work，即使没有发现问题也要说明读了哪些文档。',
     ].join('\n'),
+    verifier: [
+      '你在复核一条文档调研 finding。只读原始文档与引文片段，用原引文重放判断该说法是否仍成立；',
+      '不得修改 finding 原文，结论只写入复测记录（reproduced / fixed / inconclusive）。',
+    ].join('\n'),
   },
 
   /**
