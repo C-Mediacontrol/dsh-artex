@@ -22,6 +22,7 @@ import {
   isFindingStatus,
   listFindings,
   putFinding,
+  requestApproval,
   setFindingStatus,
 } from '../src/findings.js'
 
@@ -422,7 +423,43 @@ test('setFindingStatus 的 beforeCommit 钩子：抛错则状态不变（Task 5 
   assert.equal(getFinding(store, 'f1').status, 'confirmed')
 })
 
-// ── module: legacy node synthesis ─────────────────────────────────────────
+// ── module: approval request writer (taskId derived, pending reuse) ───────
+
+test('requestApproval：taskId 从 finding 派生（缺失为 null）、复用 pending、append 另开一条', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'high' })
+  await putFinding(store, { id: 'f2', severity: 'critical' })
+
+  const first = await requestApproval(store, { findingId: 'f1' })
+  assert.equal(first.taskId, 't1')
+  assert.equal(first.severity, 'high')
+  assert.equal(first.status, 'pending')
+  assert.equal(first.executionStatus, 'not_started')
+  // The confirmation gate's lookup is serialized and reuses the open request.
+  assert.equal((await requestApproval(store, { findingId: 'f1' })).id, first.id)
+  assert.equal(store.listApprovalRows(null, 'f1').length, 1)
+
+  // `append` is the explicit recorder (`createApproval`): a second row is real.
+  const appended = await requestApproval(store, { findingId: 'f1' }, { append: true })
+  assert.notEqual(appended.id, first.id)
+  assert.equal(store.listApprovalRows(null, 'f1').length, 2)
+
+  // A finding without a task files its request under `null`, never under a
+  // caller-supplied task id: the finding is the only owner.
+  const unowned = await requestApproval(store, { findingId: 'f2', taskId: 't9' })
+  assert.equal(unowned.taskId, null)
+  assert.equal(unowned.severity, 'critical')
+  // A deleted/never-written finding still produces a truthful `null` task.
+  const orphan = await requestApproval(store, { findingId: 'finding_missing', severity: 'high' })
+  assert.equal(orphan.taskId, null)
+  assert.equal(orphan.findingId, 'finding_missing')
+
+  await assert.rejects(
+    () => requestApproval(store, {}),
+    (error) => error instanceof FindingError && error.code === 'invalid_finding',
+  )
+})
+
 
 test('旧 finding 节点读时合成业务行：默认 pending、不写库、业务行优先', async () => {
   const store = createMemoryStore()

@@ -252,44 +252,128 @@ export async function putFinding(store, finding) {
 }
 
 /**
- * Mint one `pending` approval request (spec §2.5).
+ * Per-store, per-finding promise chains. The kernel domain has no transaction
+ * primitive, so this guarantees only **single-process atomicity** for the
+ * approval read-check-write pairs: the confirmation gate's "reuse a pending
+ * request or open one" decision and the human decision on any of that finding's
+ * requests cannot interleave inside this process. Cross-process writers would
+ * still need a domain-layer transaction. (Same model as `retests.js`'s lock.)
+ * @type {WeakMap<object, Map<string, Promise<unknown>>>}
+ */
+const findingLocks = new WeakMap()
+
+/**
+ * Run one job after every earlier job for the same store + finding has settled.
+ * Keyed by the finding id alone: a legacy finding may carry no task id, so the
+ * task cannot be part of the serialization identity (I2).
+ * @param {object} store - kernel store.
+ * @param {string} findingId - serialization key (a finding id).
+ * @param {Function} job - async job.
+ * @returns {Promise<unknown>} job result.
+ */
+export function withFindingLock(store, findingId, job) {
+  let byKey = findingLocks.get(store)
+  if (!byKey) {
+    byKey = new Map()
+    findingLocks.set(store, byKey)
+  }
+  const previous = byKey.get(findingId) ?? Promise.resolve()
+  const run = previous.then(job)
+  // Keep the chain alive after a rejected job; callers still see the rejection.
+  const tail = run.catch(() => {})
+  byKey.set(findingId, tail)
+  // Drop the entry once this is still the newest job, so a long-lived store
+  // does not accumulate one promise per finding forever.
+  tail.finally(() => {
+    if (byKey.get(findingId) === tail) byKey.delete(findingId)
+  })
+  return run
+}
+
+/**
+ * The approval rows of one finding. The finding id is the index — never the
+ * task id — because a legacy finding may carry no task at all and its request
+ * must still be reusable and decidable. A finding accumulates a handful of
+ * requests at most, so scanning the approval table is cheaper than another
+ * index.
+ * @param {object} store - kernel store.
+ * @param {string} findingId - finding id.
+ * @returns {object[]} rows in store order.
+ */
+function approvalRowsFor(store, findingId) {
+  return store.listApprovalRows(null, findingId)
+}
+
+/**
+ * Whether an `allowed` request already exists for one finding. Decisions are
+ * terminal (`allowed` never returns to `pending`), so this lock-free read is
+ * monotone and safe as a fast path outside {@link withFindingLock}. It is what
+ * lets `decideApproval` write the `allowed` row first and then call
+ * `setFindingStatus` without re-entering the per-finding queue.
+ * @param {object} store - kernel store.
+ * @param {string} findingId - finding id.
+ * @returns {boolean} true when the confirmation is already granted.
+ */
+function hasAllowedApproval(store, findingId) {
+  return approvalRowsFor(store, findingId).some((row) => row.status === 'allowed')
+}
+
+/**
+ * Open the finding's approval request (spec §2.5).
  *
  * This is the only place the approval record shape is written, so a request
  * looks identical whether the confirmation gate opened it or `approvals.js`'s
  * `createApproval` did. The row lives next to the transition it guards; the
  * decision lifecycle (`approvals.js`) is layered on top and the dependency
  * only points one way, `approvals → findings`.
+ *
+ * The whole "reuse a pending request, otherwise open one" decision runs on the
+ * per-finding queue (I1), so two concurrent confirmations cannot each create a
+ * record: the loser observes the winner's pending row and points at it. The
+ * queue body also re-checks for an `allowed` row, because a decision may have
+ * landed between the gate's lock-free fast path and this lock; it then returns
+ * that allowance instead of opening a request nobody needs.
+ *
+ * `taskId` is **derived from the finding**, never taken from the caller: a
+ * request may not be filed under a task its finding does not belong to, and a
+ * legacy/unowned finding yields `null`.
  * @param {object} store - kernel store.
- * @param {{taskId?: string|null, findingId: string, severity?: string}} input - request target.
- * @returns {Promise<object>} persisted approval row.
+ * @param {{findingId: string, severity?: string}} input - request target.
+ * @param {{append?: boolean}} [options] - `append: true` skips the reuse check
+ *   and always opens a new row (`createApproval`'s explicit recording path).
+ * @returns {Promise<object>} the reused/`allowed` row, or the persisted
+ *   `pending` request.
  */
-export async function requestApproval(store, { taskId, findingId, severity }) {
-  const row = {
-    id: newId('approval'),
-    taskId: taskId ?? null,
-    findingId,
-    severity: severity ?? DEFAULT_SEVERITY,
-    status: 'pending',
-    decisionSource: 'human',
-    reason: '',
-    executionStatus: 'not_started',
-    createdAt: nowIso(),
-    decidedAt: null,
-  }
-  await store.putApprovalRow(row)
-  return row
-}
-
-/**
- * The approval rows of one finding. A finding accumulates a handful of
- * requests at most, so scanning the task's rows is cheaper than another index.
- * @param {object} store - kernel store.
- * @param {string|null} taskId - owning task (approval rows carry it).
- * @param {string} findingId - finding id.
- * @returns {object[]} rows in store order.
- */
-function approvalsForFinding(store, taskId, findingId) {
-  return store.listApprovalRows(taskId).filter((row) => row.findingId === findingId)
+export async function requestApproval(store, { findingId, severity } = {}, { append = false } = {}) {
+  const id = typeof findingId === 'string' ? findingId.trim() : ''
+  if (!id) throw new FindingError('invalid_finding', 'findingId is required')
+  const explicitSeverity = typeof severity === 'string' && severity.trim() !== ''
+    ? severity.trim()
+    : null
+  return withFindingLock(store, id, async () => {
+    if (!append) {
+      const rows = approvalRowsFor(store, id)
+      const allowed = rows.find((row) => row.status === 'allowed')
+      if (allowed) return allowed
+      const pending = rows.find((row) => row.status === 'pending')
+      if (pending) return pending
+    }
+    const finding = getFinding(store, id)
+    const row = {
+      id: newId('approval'),
+      taskId: finding?.taskId ?? null,
+      findingId: id,
+      severity: explicitSeverity ?? finding?.severity ?? DEFAULT_SEVERITY,
+      status: 'pending',
+      decisionSource: 'human',
+      reason: '',
+      executionStatus: 'not_started',
+      createdAt: nowIso(),
+      decidedAt: null,
+    }
+    await store.putApprovalRow(row)
+    return row
+  })
 }
 
 /**
@@ -297,10 +381,14 @@ function approvalsForFinding(store, taskId, findingId) {
  *
  * A `high`/`critical` finding may only reach `confirmed` with an `allowed`
  * approval. Without one the transition is refused and the refusal carries a
- * `pending` request: an already open request is reused so repeated attempts
- * point at the same record, and a fresh one is opened when the last decision
- * was `denied`/`timeout` (neither counts as allowance). `medium`/`low`/`info`
- * confirm directly.
+ * `pending` request: {@link requestApproval} reuses an already open request so
+ * repeated attempts point at the same record, and opens a fresh one when the
+ * last decision was `denied`/`timeout` (neither counts as allowance).
+ * `medium`/`low`/`info` confirm directly.
+ *
+ * The lookup is by finding id, not task id: an approval row whose task id is
+ * `null` (legacy finding without a task) must still be found, reused and later
+ * honoured by the decision lifecycle.
  * @param {object} store - kernel store.
  * @param {object} finding - the record that is about to be confirmed.
  * @returns {Promise<void>} resolves when the transition may proceed.
@@ -308,14 +396,17 @@ function approvalsForFinding(store, taskId, findingId) {
  */
 async function assertConfirmationAllowed(store, finding) {
   if (!APPROVAL_SEVERITIES.has(finding.severity)) return
-  const rows = approvalsForFinding(store, finding.taskId, finding.id)
-  if (rows.some((row) => row.status === 'allowed')) return
-  const pending = rows.find((row) => row.status === 'pending')
-  const request = pending ?? await requestApproval(store, {
-    taskId: finding.taskId,
+  // Fast path: `allowed` is terminal, so this read cannot admit a transition
+  // the serialized path would refuse; it also avoids re-entering the queue from
+  // `decideApproval` (which holds this finding's lock while it writes).
+  if (hasAllowedApproval(store, finding.id)) return
+  const request = await requestApproval(store, {
     findingId: finding.id,
     severity: finding.severity,
   })
+  // A concurrent human decision may have granted the allowance while this call
+  // waited for the queue; that is a pass, not another refusal.
+  if (request.status === 'allowed') return
   throw new ApprovalRequired(request.id)
 }
 

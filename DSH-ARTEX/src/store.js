@@ -282,18 +282,32 @@ function createStore(domain) {
     },
 
     // ── approvals (human decisions on high-severity confirmations) ──────
-    // One row per request, keyed by its own id; the task-scoped list is the
-    // only index the approval tab and the confirmation gate need.
+    // One row per request, keyed by its own id; a request is found either by
+    // its task (the approval tab's list) or by its finding (the confirmation
+    // gate and the decision lifecycle).
     putApprovalRow(row) {
       return approvals.put(row.id, row)
     },
     getApprovalRow(id) {
       return approvals.get(id)
     },
-    listApprovalRows(taskId) {
+    /**
+     * List approval rows through one of two indexes:
+     * - `taskId` (default): the task-scoped list the approval tab reads;
+     * - `findingId`: the finding-scoped list the confirmation gate and the
+     *   decision lifecycle read. A `taskId` may be supplied as an extra
+     *   constraint, but the gate passes `null` for it because a legacy finding
+     *   may carry no task at all — its request must still be found by finding.
+     * @param {string|null} taskId - owning task; only applied when `findingId` is omitted or null.
+     * @param {string} [findingId] - owning finding; omitted means the task index.
+     * @returns {object[]} stored rows in table order.
+     */
+    listApprovalRows(taskId, findingId) {
       return [...approvals.entries()]
         .map(([, value]) => value)
-        .filter((row) => row.taskId === taskId)
+        .filter((row) => (findingId == null
+          ? row.taskId === taskId
+          : row.findingId === findingId && (taskId == null || row.taskId === taskId)))
     },
   }
 
@@ -362,7 +376,11 @@ export function createMemoryStore() {
     listRetestRows: (findingId) => list('retests', (row) => (findingId == null ? true : row.findingId === findingId)),
     putApprovalRow: (row) => (table('approvals').set(row.id, row), row),
     getApprovalRow: (id) => table('approvals').get(id),
-    listApprovalRows: (taskId) => list('approvals', (row) => row.taskId === taskId),
+    // Same two-index contract as the durable store (task list / finding lookup).
+    listApprovalRows: (taskId, findingId) => (findingId == null
+      ? list('approvals', (row) => row.taskId === taskId)
+      : list('approvals', (row) => row.findingId === findingId
+        && (taskId == null || row.taskId === taskId))),
     compareAndSetIntent(id, expected, next, patch = {}) {
       return enqueueIntentCas(async () => {
         if (!INTENT_STATES.includes(expected) || !INTENT_STATES.includes(next)) return false

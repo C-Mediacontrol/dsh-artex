@@ -17,12 +17,20 @@
  * Semantics fixed by spec §2.5:
  * - a new request starts `pending` / `not_started`, `decisionSource: 'human'`;
  * - `allowed` → finding `confirmed` and `executionStatus: 'succeeded'`;
+ * - `allowed` on a finding that is already `confirmed` (another approval won)
+ *   records `allowed` / `not_executed` and never rewrites the finding;
+ * - `allowed` on a missing finding records `allowed` / `unknown`, because the
+ *   execution layer cannot know whether the write ran (`unknown` ≠ `failed`);
  * - `denied` → finding `false_positive` and `executionStatus: 'not_executed'`;
+ *   a denial against an already `confirmed` finding is `stale_approval` (409)
+ *   and leaves the finding alone;
  * - `timeout` → only the record changes (`status: 'timeout'`), the finding
  *   stays `pending` and the execution layer keeps its value: a missed deadline
- *   must never silently confirm a high-severity finding.
+ *   must never silently confirm a high-severity finding;
+ * - once any decision takes effect, the finding's other open requests settle to
+ *   `timeout` so they cannot be decided later against the new status.
  */
-import { getFinding, requestApproval, setFindingStatus } from './findings.js'
+import { getFinding, requestApproval, setFindingStatus, withFindingLock } from './findings.js'
 import { nowIso } from './model.js'
 import { STATUS } from './status.js'
 
@@ -52,7 +60,7 @@ export const DECISION_SOURCES = Object.freeze(['human', 'rule', 'model'])
  */
 export class ApprovalError extends Error {
   /**
-   * @param {'invalid_approval'|'invalid_decision'|'unknown_approval'|'already_decided'} code - machine-readable reason.
+   * @param {'invalid_approval'|'invalid_decision'|'unknown_approval'|'already_decided'|'stale_approval'} code - machine-readable reason.
    * @param {string} message - human-readable message.
    */
   constructor(code, message) {
@@ -63,38 +71,23 @@ export class ApprovalError extends Error {
 }
 
 /**
- * Per-store, per-approval promise chains. The kernel domain has no transaction
- * primitive, so this guarantees only **single-process atomicity** for the
- * pending-check-then-decide pair; two clicks cannot both be accepted. Cross-
- * process writers would still need a domain-layer transaction.
- * @type {WeakMap<object, Map<string, Promise<unknown>>>}
- */
-const locks = new WeakMap()
-
-/**
- * Run one job after every earlier job for the same store key has settled.
+ * Serialize one approval mutation on its **finding**. The kernel domain has no
+ * transaction primitive, so this guarantees only **single-process atomicity**:
+ * a decision cannot interleave with another decision on a sibling request, nor
+ * with the confirmation gate's request creation, because both use the same
+ * per-finding queue (I1). Cross-process writers would still need a domain-layer
+ * transaction.
  * @param {object} store - kernel store.
- * @param {string} key - serialization key (an approval id).
- * @param {Function} job - async job.
- * @returns {Promise<unknown>} job result.
+ * @param {string} approvalId - approval row id.
+ * @param {(row: object|undefined) => Promise<unknown>} job - work inside the lock.
+ * @returns {Promise<unknown>} job result; unknown ids resolve through the job.
  */
-function withApprovalLock(store, key, job) {
-  let byKey = locks.get(store)
-  if (!byKey) {
-    byKey = new Map()
-    locks.set(store, byKey)
-  }
-  const previous = byKey.get(key) ?? Promise.resolve()
-  const run = previous.then(job)
-  // Keep the chain alive after a rejected job; callers still see the rejection.
-  const tail = run.catch(() => {})
-  byKey.set(key, tail)
-  // Drop the entry once this is still the newest job, so a long-lived store
-  // does not accumulate one promise per approval forever.
-  tail.finally(() => {
-    if (byKey.get(key) === tail) byKey.delete(key)
-  })
-  return run
+function withApprovalLock(store, approvalId, job) {
+  const preview = store.getApprovalRow(approvalId)
+  // The finding id is the lock key — not the approval id — so all requests of
+  // one finding (and the gate that mints/reuses them) share one queue.
+  const key = preview?.findingId ?? approvalId
+  return withFindingLock(store, key, () => job(store.getApprovalRow(approvalId)))
 }
 
 /**
@@ -121,26 +114,28 @@ function byNewest(left, right) {
 }
 
 /**
- * Open one pending approval request for a finding (spec §2.5). Severity and
- * taskId default to the finding's own values, so a caller may supply just the
- * finding id. Repeated calls append records: deduplication belongs to the
- * confirmation gate, which reuses an open request instead of opening a second.
+ * Open one pending approval request for a finding (spec §2.5). Severity
+ * defaults to the finding's own value, so a caller may supply just the finding
+ * id; `taskId` is always derived from the finding (a legacy/unowned finding
+ * yields `null`), never from the caller.
+ *
+ * This is the explicit recording path: repeated calls append records (the
+ * confirmation gate is what reuses an open request instead). Keeping the two
+ * apart means `createApproval` stays a truthful "record another request now"
+ * primitive while the gate's automatic path is deduplicated under the
+ * per-finding queue.
  * @param {object} store - kernel store.
- * @param {{taskId?: string|null, findingId: string, severity?: string}} input - request target.
+ * @param {{findingId: string, severity?: string}} input - request target.
  * @returns {Promise<object>} persisted `pending` / `not_started` row.
  */
-export async function createApproval(store, { taskId, findingId, severity } = {}) {
+export async function createApproval(store, { findingId, severity } = {}) {
   const id = typeof findingId === 'string' ? findingId.trim() : ''
   if (!id) throw new ApprovalError('invalid_approval', 'findingId is required')
   const finding = getFinding(store, id)
   const value = typeof severity === 'string' && severity.trim() !== ''
     ? severity.trim()
     : finding?.severity ?? 'info'
-  return requestApproval(store, {
-    taskId: taskId ?? finding?.taskId ?? null,
-    findingId: id,
-    severity: value,
-  })
+  return requestApproval(store, { findingId: id, severity: value }, { append: true })
 }
 
 /**
@@ -162,19 +157,61 @@ export function listApprovals(store, taskId, { status, decisionSource } = {}) {
 }
 
 /**
+ * Close every other open request of the finding once one decision took effect.
+ *
+ * A finding carries at most one meaningful decision: leaving sibling `pending`
+ * rows open would let the approval tab (or a stale UI) offer a second decision
+ * that must be refused anyway, and a later deny would fight with the finding
+ * status this decision just settled. They are recorded as `timeout` — the
+ * deadline outcome the vocabulary already has for "this request died without a
+ * decision" — with a reason naming the decision that superseded them. Only the
+ * record layer moves; the finding and the execution layer are untouched.
+ * @param {object} store - kernel store.
+ * @param {string} findingId - finding whose requests are being settled.
+ * @param {string} decidedId - the approval that just took effect.
+ * @returns {Promise<void>} resolves after every sibling write.
+ */
+async function settlePendingSiblings(store, findingId, decidedId) {
+  const siblings = store.listApprovalRows(null, findingId)
+    .filter((row) => row.id !== decidedId && row.status === 'pending')
+  if (siblings.length === 0) return
+  const decidedAt = nowIso()
+  for (const sibling of siblings) {
+    await store.putApprovalRow({
+      ...sibling,
+      status: 'timeout',
+      reason: `superseded by approval ${decidedId}`,
+      decidedAt,
+    })
+  }
+}
+
+/**
  * Record a human decision on a pending approval and apply it to its finding.
  *
  * Only a `pending` row may be decided: a replay is a conflict, never a second
- * write. Order matters — the decision layer is persisted **before** the finding
- * write so the confirmation gate sees the `allowed` row and admits its own
- * decision, and the execution layer then reports what the write actually did:
- * `succeeded` when the finding moved, `failed` when it did not (spec §2.5).
- * A denied decision marks the finding `false_positive` and stays `not_executed`.
+ * write. The decision layer is persisted **before** the finding write so the
+ * confirmation gate sees the `allowed` row and admits its own decision; the
+ * execution layer then reports what this decision actually did.
+ *
+ * A decision may be **stale**: another approval of the same finding already
+ * settled it. Nothing is ever flipped back —
+ * - when the finding is already `confirmed`, an `allowed` decision records
+ *   `allowed` / `not_executed` and leaves the finding untouched;
+ * - when the finding is already `confirmed`, a `denied` decision is refused
+ *   with `stale_approval` (HTTP 409) and the finding keeps `confirmed`;
+ * - a missing finding still records the `allowed` decision, but its execution
+ *   is `unknown` (the row cannot say whether the write ran or the finding
+ *   vanished), never `failed` (spec: `unknown` and `failed` are not the same).
+ *
+ * Whatever the decision, the finding's other open requests are settled to
+ * `timeout` so they cannot be misused afterwards.
  * @param {object} store - kernel store.
  * @param {string} id - approval id.
  * @param {'allowed'|'denied'} decision - human decision.
  * @param {string} [note] - reason text.
  * @returns {Promise<object>} settled approval row.
+ * @throws {ApprovalError} `stale_approval` when a denial targets a confirmed finding.
  */
 export async function decideApproval(store, id, decision, note = '') {
   const approvalId = typeof id === 'string' ? id.trim() : ''
@@ -184,45 +221,99 @@ export async function decideApproval(store, id, decision, note = '') {
     throw new ApprovalError('invalid_decision', `decision must be one of ${APPROVAL_DECISIONS.join(', ')}`)
   }
   const reason = normalizeNote(note)
-  return withApprovalLock(store, approvalId, async () => {
-    const row = store.getApprovalRow(approvalId)
+  return withApprovalLock(store, approvalId, async (row) => {
     if (!row) throw new ApprovalError('unknown_approval', `unknown approval: ${approvalId}`)
     if (row.status !== 'pending') {
       throw new ApprovalError('already_decided', `approval ${approvalId} is ${row.status}`)
     }
-    const decided = {
-      ...row,
-      status: value,
-      reason,
-      decidedAt: nowIso(),
-      // `awaiting_result` is the honest intermediate state of an approval that
-      // was granted before its finding write is attempted.
-      executionStatus: value === 'allowed' ? 'awaiting_result' : 'not_executed',
-    }
-    await store.putApprovalRow(decided)
+    const finding = getFinding(store, row.findingId)
+    const decidedAt = nowIso()
 
-    const findingStatus = value === 'allowed' ? 'confirmed' : 'false_positive'
-    try {
-      await setFindingStatus(store, row.findingId, findingStatus, 'approval')
-    } catch (error) {
-      if (value !== 'allowed') {
+    if (value === 'denied') {
+      // The finding was confirmed by another approval (or by a human) after
+      // this request was opened: a denial is stale and must not flip it back.
+      if (finding?.status === 'confirmed') {
+        throw new ApprovalError(
+          'stale_approval',
+          `finding ${row.findingId} is already confirmed; approval ${approvalId} cannot deny it`,
+        )
+      }
+      const decided = {
+        ...row,
+        status: 'denied',
+        reason,
+        decidedAt,
+        executionStatus: 'not_executed',
+      }
+      await store.putApprovalRow(decided)
+      try {
+        await setFindingStatus(store, row.findingId, 'false_positive', 'approval')
+      } catch {
         // The decision itself is recorded and the finding can be retried later;
         // `not_executed` stays truthful about the intercepted action.
-        return decided
       }
-      // The approval was granted but the finding write did not land: keep the
-      // decision and report the execution layer as failed (spec §2.5).
-      const failed = { ...decided, executionStatus: 'failed' }
-      await store.putApprovalRow(failed)
-      return failed
+      await settlePendingSiblings(store, row.findingId, approvalId)
+      return decided
     }
 
-    if (value === 'allowed') {
-      const succeeded = { ...decided, executionStatus: 'succeeded' }
-      await store.putApprovalRow(succeeded)
-      return succeeded
+    // A deleted finding is not evidence that the write failed: the execution
+    // layer cannot know whether it ran, so it reports `unknown`.
+    if (!finding) {
+      const unknown = {
+        ...row,
+        status: 'allowed',
+        reason,
+        decidedAt,
+        executionStatus: 'unknown',
+      }
+      await store.putApprovalRow(unknown)
+      await settlePendingSiblings(store, row.findingId, approvalId)
+      return unknown
     }
-    return decided
+
+    // Another approval already produced the requested end state: keep the
+    // decision, skip the write, and say so honestly (`not_executed`).
+    if (finding.status === 'confirmed') {
+      const skipped = {
+        ...row,
+        status: 'allowed',
+        reason,
+        decidedAt,
+        executionStatus: 'not_executed',
+      }
+      await store.putApprovalRow(skipped)
+      await settlePendingSiblings(store, row.findingId, approvalId)
+      return skipped
+    }
+
+    // `awaiting_result` is the honest intermediate state of an approval that
+    // was granted before its finding write is attempted.
+    const awaiting = {
+      ...row,
+      status: 'allowed',
+      reason,
+      decidedAt,
+      executionStatus: 'awaiting_result',
+    }
+    await store.putApprovalRow(awaiting)
+    try {
+      await setFindingStatus(store, row.findingId, 'confirmed', 'approval')
+    } catch (error) {
+      // The approval was granted but the finding write did not land: keep the
+      // decision and report the execution layer truthfully. A finding that
+      // disappeared mid-flight is `unknown`, every other failure is `failed`.
+      const failed = {
+        ...awaiting,
+        executionStatus: error?.code === 'unknown_finding' ? 'unknown' : 'failed',
+      }
+      await store.putApprovalRow(failed)
+      await settlePendingSiblings(store, row.findingId, approvalId)
+      return failed
+    }
+    const succeeded = { ...awaiting, executionStatus: 'succeeded' }
+    await store.putApprovalRow(succeeded)
+    await settlePendingSiblings(store, row.findingId, approvalId)
+    return succeeded
   })
 }
 
@@ -239,8 +330,7 @@ export async function timeoutApproval(store, id, note = '') {
   const approvalId = typeof id === 'string' ? id.trim() : ''
   if (!approvalId) throw new ApprovalError('invalid_approval', 'approval id is required')
   const reason = normalizeNote(note)
-  return withApprovalLock(store, approvalId, async () => {
-    const row = store.getApprovalRow(approvalId)
+  return withApprovalLock(store, approvalId, async (row) => {
     if (!row) throw new ApprovalError('unknown_approval', `unknown approval: ${approvalId}`)
     // A late timer must never overwrite an allowed/denied/timeout decision.
     if (row.status !== 'pending') {

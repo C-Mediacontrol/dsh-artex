@@ -345,6 +345,195 @@ test('timeoutApproval：finding 保持 pending、执行态不变、不覆盖已�
   assert.equal(getFinding(store, 'f1').status, 'confirmed')
 })
 
+test('过期决策不翻状态：allow A 后同 finding 其他 pending 置 timeout；晚到 denied 返回 stale_approval', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'high' })
+
+  let first = null
+  await assert.rejects(
+    () => setFindingStatus(store, 'f1', 'confirmed'),
+    (error) => { first = error; return error.code === 'approval_required' },
+  )
+  // A second request for the same finding can exist (another tab, a replayed
+  // gate call before serialization). Both are pending now.
+  const sibling = await createApproval(store, { findingId: 'f1' })
+  assert.equal(store.listApprovalRows(null, 'f1').filter((row) => row.status === 'pending').length, 2)
+
+  const allowed = await decideApproval(store, first.approvalId, 'allowed', '确认')
+  assert.equal(allowed.status, 'allowed')
+  assert.equal(allowed.executionStatus, 'succeeded')
+  assert.equal(getFinding(store, 'f1').status, 'confirmed')
+
+  // The losing request is terminal, so a late decision cannot fight with the
+  // status the winning decision just wrote.
+  const settled = store.getApprovalRow(sibling.id)
+  assert.equal(settled.status, 'timeout')
+  assert.match(settled.reason, new RegExp(first.approvalId))
+  assert.equal(settled.executionStatus, 'not_started')
+  await assert.rejects(
+    () => decideApproval(store, sibling.id, 'denied'),
+    (error) => error instanceof ApprovalError && error.code === 'already_decided',
+  )
+  await assert.rejects(
+    () => timeoutApproval(store, sibling.id),
+    (error) => error instanceof ApprovalError && error.code === 'already_decided',
+  )
+  assert.equal(getFinding(store, 'f1').status, 'confirmed')
+
+  // A request recorded *after* the finding was confirmed is stale when denied:
+  // 409 stale_approval, no flip back to false_positive, and the row stays
+  // pending (a failed decision never consumes the request).
+  const late = await createApproval(store, { findingId: 'f1' })
+  await assert.rejects(
+    () => decideApproval(store, late.id, 'denied', '晚到的拒绝'),
+    (error) => error instanceof ApprovalError && error.code === 'stale_approval',
+  )
+  assert.equal(store.getApprovalRow(late.id).status, 'pending')
+  assert.equal(getFinding(store, 'f1').status, 'confirmed')
+
+  // Allowing the stale request is not an error, but it executes nothing: the
+  // finding is already in the requested state, so the record says so.
+  const lateAllowed = await decideApproval(store, late.id, 'allowed')
+  assert.equal(lateAllowed.status, 'allowed')
+  assert.equal(lateAllowed.executionStatus, 'not_executed')
+  assert.equal(getFinding(store, 'f1').status, 'confirmed')
+})
+
+test('denied 决策同样结算同 finding 的其他 pending', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'high' })
+  let first = null
+  await assert.rejects(
+    () => setFindingStatus(store, 'f1', 'confirmed'),
+    (error) => { first = error; return error.code === 'approval_required' },
+  )
+  const sibling = await createApproval(store, { findingId: 'f1' })
+
+  const denied = await decideApproval(store, first.approvalId, 'denied', '误报')
+  assert.equal(denied.status, 'denied')
+  assert.equal(denied.executionStatus, 'not_executed')
+  assert.equal(getFinding(store, 'f1').status, 'false_positive')
+  const settled = store.getApprovalRow(sibling.id)
+  assert.equal(settled.status, 'timeout')
+  assert.match(settled.reason, new RegExp(first.approvalId))
+  // The sibling cannot be decided any more, and the finding is untouched.
+  await assert.rejects(
+    () => decideApproval(store, sibling.id, 'allowed'),
+    (error) => error instanceof ApprovalError && error.code === 'already_decided',
+  )
+  assert.equal(getFinding(store, 'f1').status, 'false_positive')
+})
+
+test('审批创建串行化：并发 confirmed 只产生一条 pending（I1）', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'high' })
+  const original = store.putApprovalRow
+  let writes = 0
+  // Async publish: without the per-finding queue every gate call reads "no
+  // pending" before the first row lands and opens its own record.
+  store.putApprovalRow = async (row) => {
+    writes += 1
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    return original(row)
+  }
+  try {
+    const results = await Promise.allSettled([
+      setFindingStatus(store, 'f1', 'confirmed', 'human'),
+      setFindingStatus(store, 'f1', 'confirmed', 'human'),
+      setFindingStatus(store, 'f1', 'confirmed', 'human'),
+    ])
+    assert.deepEqual(results.map((result) => result.status), ['rejected', 'rejected', 'rejected'])
+    const ids = results.map((result) => result.reason?.approvalId)
+    assert.ok(ids.every((id) => typeof id === 'string'))
+    // One record, one id: the losers reused the winner's pending request.
+    assert.equal(new Set(ids).size, 1)
+    assert.equal(writes, 1)
+    assert.equal(store.listApprovalRows(null, 'f1').length, 1)
+    assert.equal(getFinding(store, 'f1').status, 'pending')
+  } finally {
+    store.putApprovalRow = original
+  }
+
+  // The serialized request is still the one a decision targets.
+  const [row] = store.listApprovalRows(null, 'f1')
+  const allowed = await decideApproval(store, row.id, 'allowed')
+  assert.equal(allowed.executionStatus, 'succeeded')
+  assert.equal(getFinding(store, 'f1').status, 'confirmed')
+  assert.equal((await setFindingStatus(store, 'f1', 'confirmed')).status, 'confirmed')
+})
+
+test('无 taskId 的旧 finding：闸门按 findingId 查，confirm→pending→allowed→confirmed（I2）', async () => {
+  const store = createMemoryStore()
+  const node = buildNode({
+    taskId: null,
+    kind: 'finding',
+    state: 'done',
+    payload: { title: '旧高危 finding', severity: 'high', evidence: 'src/a.js:1' },
+  })
+  await store.putNode(node)
+  assert.equal(getFinding(store, node.id).taskId, null)
+
+  let first = null
+  await assert.rejects(
+    () => setFindingStatus(store, node.id, 'confirmed', 'human'),
+    (error) => {
+      first = error
+      return error.code === 'approval_required' && typeof error.approvalId === 'string'
+    },
+  )
+  const rows = store.listApprovalRows(null, node.id)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].id, first.approvalId)
+  assert.equal(rows[0].taskId, null)
+  assert.equal(rows[0].findingId, node.id)
+  // The task-scoped index cannot see a null-task request, so a taskId-based
+  // gate would mint a second request on the next attempt.
+  assert.equal(store.listApprovalRows('t1').length, 0)
+  await assert.rejects(
+    () => setFindingStatus(store, node.id, 'confirmed', 'human'),
+    (error) => error.code === 'approval_required' && error.approvalId === first.approvalId,
+  )
+  assert.equal(store.listApprovalRows(null, node.id).length, 1)
+
+  const allowed = await decideApproval(store, first.approvalId, 'allowed', '确认')
+  assert.equal(allowed.status, 'allowed')
+  assert.equal(allowed.executionStatus, 'succeeded')
+  assert.equal(getFinding(store, node.id).status, 'confirmed')
+  assert.equal((await setFindingStatus(store, node.id, 'confirmed', 'human')).status, 'confirmed')
+  assert.equal(store.listApprovalRows(null, node.id).length, 1)
+})
+
+test('finding 缺失时 allowed 记 unknown（不是 failed）', async () => {
+  const store = createMemoryStore()
+  // The finding was deleted between the request and the decision: the execution
+  // layer cannot know whether the write ran, so it is `unknown`, not `failed`.
+  const row = await createApproval(store, { findingId: 'finding_missing', severity: 'high' })
+  assert.equal(row.taskId, null)
+
+  const decided = await decideApproval(store, row.id, 'allowed', '目标已消失')
+  assert.equal(decided.status, 'allowed')
+  assert.equal(decided.executionStatus, 'unknown')
+  assert.notEqual(decided.executionStatus, 'failed')
+  assert.equal(getFinding(store, 'finding_missing'), undefined)
+  assert.match(decided.reason, /目标已消失/)
+})
+
+test('listApprovalRows 的 findingId 过滤与 taskId 索引可以组合', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'high' })
+  await putFinding(store, { id: 'f2', taskId: 't1', severity: 'high' })
+  const first = await createApproval(store, { findingId: 'f1' })
+  await createApproval(store, { findingId: 'f2' })
+
+  assert.equal(store.listApprovalRows('t1').length, 2)
+  assert.deepEqual(store.listApprovalRows(null, 'f1').map((row) => row.id), [first.id])
+  assert.deepEqual(store.listApprovalRows('t1', 'f1').map((row) => row.id), [first.id])
+  // A task that does not own the finding matches nothing, even with the same
+  // finding id supplied: both indexes are constraints when both are present.
+  assert.equal(store.listApprovalRows('t2', 'f1').length, 0)
+  assert.equal(store.listApprovalRows(null, 'finding_missing').length, 0)
+})
+
 // ── module: high-severity confirmation gate ───────────────────────────────
 
 test('闸门：high 转 confirmed 被拒（带 approvalId）、finding 不变、pending 复用', async () => {
@@ -508,6 +697,80 @@ test('GET /approvals：200 列表（含 finding 名称/严重度、status 过滤
   dispose()
 })
 
+test('GET /approvals：total + page/size 分页（默认 20）、source 别名、冲突与非法参数 400', async () => {
+  const { domain, routes, dispose } = setupPlugin()
+  const task = insertTask(domain)
+  const base = Date.parse('2026-01-01T00:00:00.000Z')
+  for (let index = 0; index < 25; index += 1) {
+    const id = `approval_seed_${String(index).padStart(2, '0')}`
+    domain.table('approvals').put(id, {
+      id,
+      taskId: task.id,
+      findingId: `finding_seed_${index}`,
+      severity: 'high',
+      status: index % 2 === 0 ? 'pending' : 'allowed',
+      decisionSource: 'human',
+      reason: '',
+      executionStatus: index % 2 === 0 ? 'not_started' : 'succeeded',
+      createdAt: new Date(base + index * 1000).toISOString(),
+      decidedAt: null,
+    })
+  }
+
+  const first = await getJson(routes, `${APPROVALS}?taskId=${task.id}`)
+  assert.equal(first.status, 200)
+  assert.equal(first.payload.total, 25)
+  assert.equal(first.payload.page, 1)
+  assert.equal(first.payload.size, 20)
+  assert.equal(first.payload.approvals.length, 20)
+  // Newest first, so page 1 starts at the last seeded row.
+  assert.equal(first.payload.approvals[0].id, 'approval_seed_24')
+
+  const second = await getJson(routes, `${APPROVALS}?taskId=${task.id}&page=2`)
+  assert.equal(second.status, 200)
+  assert.equal(second.payload.page, 2)
+  assert.equal(second.payload.total, 25)
+  assert.equal(second.payload.approvals.length, 5)
+  assert.equal(second.payload.approvals.at(-1).id, 'approval_seed_00')
+  // A page past the end is an empty page, never an error.
+  const beyond = await getJson(routes, `${APPROVALS}?taskId=${task.id}&page=9`)
+  assert.equal(beyond.status, 200)
+  assert.equal(beyond.payload.approvals.length, 0)
+  assert.equal(beyond.payload.total, 25)
+
+  const custom = await getJson(routes, `${APPROVALS}?taskId=${task.id}&size=10&page=3`)
+  assert.equal(custom.payload.size, 10)
+  assert.equal(custom.payload.page, 3)
+  assert.equal(custom.payload.approvals.length, 5)
+  // `total` counts the filtered set, not the page.
+  assert.equal(custom.payload.total, 25)
+  const filtered = await getJson(routes, `${APPROVALS}?taskId=${task.id}&status=pending&size=5`)
+  assert.equal(filtered.payload.total, 13)
+  assert.equal(filtered.payload.approvals.length, 5)
+
+  // `source` is accepted as the ARTEX spelling of `decisionSource`.
+  assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&source=human`)).payload.total, 25)
+  assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&source=rule`)).payload.total, 0)
+  assert.equal(
+    (await getJson(routes, `${APPROVALS}?taskId=${task.id}&source=human&decisionSource=human`)).payload.total,
+    25,
+  )
+  assert.equal(
+    (await getJson(routes, `${APPROVALS}?taskId=${task.id}&source=rule&decisionSource=human`)).status,
+    400,
+  )
+  assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&source=oracle`)).status, 400)
+  assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&page=x`)).status, 400)
+  assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&size=big`)).status, 400)
+  // Out-of-range pagination is clamped by the shared query parser, so an
+  // oversized page cannot be demanded.
+  const capped = await getJson(routes, `${APPROVALS}?taskId=${task.id}&size=1000`)
+  assert.equal(capped.payload.size, 200)
+  assert.equal(capped.payload.approvals.length, 25)
+
+  dispose()
+})
+
 test('POST /approvals/decide：200 决策联动 finding、400/404/409、403/405 门禁', async () => {
   const { domain, routes, dispose } = setupPlugin()
   const task = insertTask(domain)
@@ -591,6 +854,30 @@ test('POST /approvals/decide：200 决策联动 finding、400/404/409、403/405 
   assert.equal(replay.status, 409)
   assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&status=allowed`)).payload.total, 1)
   assert.equal(domain.table('approvals').get(approvalId).status, 'allowed')
+
+  // A request that shows up after the finding was confirmed is stale when
+  // denied: `409 {error:'stale_approval'}`, and the finding never flips back.
+  const late = {
+    id: 'approval_late',
+    taskId: task.id,
+    findingId: node.id,
+    severity: 'critical',
+    status: 'pending',
+    decisionSource: 'human',
+    reason: '',
+    executionStatus: 'not_started',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    decidedAt: null,
+  }
+  domain.table('approvals').put(late.id, late)
+  const stale = await callRoute(routes, DECIDE, {
+    method: 'POST', headers: SAME_ORIGIN, body: { id: late.id, decision: 'denied', note: '晚到的拒绝' },
+  })
+  assert.equal(stale.status, 409)
+  assert.equal(stale.payload.error, 'stale_approval')
+  assert.match(stale.payload.message, /already confirmed/)
+  assert.equal(domain.table('findings').get(node.id).status, 'confirmed')
+  assert.equal(domain.table('approvals').get(late.id).status, 'pending')
 
   dispose()
 })

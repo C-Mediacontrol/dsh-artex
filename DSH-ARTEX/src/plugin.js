@@ -632,10 +632,32 @@ export function apply(ctx, config) {
       },
     }), 'dsh-explore: approvals route')
 
-    registerJsonPost(scoped, '/dsh-explore/api/approvals/decide', 'approval decision', async (body) => {
-      const store = await state.storePromise
-      return applyApprovalDecision(store, body)
-    })
+    // The decision route needs a dedicated handler so a `stale_approval`
+    // refusal can answer `409 {error:'stale_approval', message}` instead of the
+    // generic `{error: <message>}` body (`registerJsonPost` has no code-aware
+    // status). Every other branch still goes through `serveJsonWrite`, so the
+    // origin/content-type gate and 400/404/409 mapping are unchanged.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/approvals/decide',
+      handler: async (request, response) => {
+        try {
+          await serveJsonWrite(request, response, 'POST', async (body) => {
+            const store = await state.storePromise
+            return applyApprovalDecision(store, body)
+          })
+        } catch (error) {
+          if (error?.code === 'stale_approval') {
+            sendJson(response, 409, {
+              error: 'stale_approval',
+              message: String(error.message),
+            })
+            return
+          }
+          sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: approval decision route')
 
     // ── sessions: ledger, transcript, steer and kill ──────────────────────
     // The ledger is a pure store projection (engine's live-run bit included),
@@ -1243,36 +1265,62 @@ function readActiveRetests(store, url) {
   return { retests, total: retests.length }
 }
 
+/** Default/maximum page size of the approval list. */
+const APPROVALS_PAGE_DEFAULT_SIZE = 20
+const APPROVALS_PAGE_MAX_SIZE = 200
+
 /**
- * Read one task's approval records (spec §2.5/§3). `taskId` is required; both
+ * Read one task's approval records (spec §2.5/§3). `taskId` is required; the
  * filters are validated against their shared vocabulary so a typo is a 400
- * rather than a silently empty list. Every row is joined with its finding's
+ * rather than a silently empty list. `source` is accepted as a synonym of
+ * `decisionSource` (the ARTEX field name vs. the record field name), and both
+ * may be sent as long as they agree.
+ *
+ * The list is paged: `page` defaults to 1 and `size` to 20 (capped at
+ * {@link APPROVALS_PAGE_MAX_SIZE}); `total` always reports the filtered count,
+ * not the page length. Every row is joined with its finding's
  * name/severity/status because the approval table shows the finding column.
  * @param {object} store - kernel store.
  * @param {URL} url - request URL.
- * @returns {{approvals: object[], total: number}} wire payload.
+ * @returns {{approvals: object[], total: number, page: number, size: number}} wire payload.
  */
 function readApprovals(store, url) {
   const taskId = (url.searchParams.get('taskId') ?? '').trim()
   if (!taskId) throw httpError(400, 'taskId is required')
   const status = (url.searchParams.get('status') ?? '').trim()
   const decisionSource = (url.searchParams.get('decisionSource') ?? '').trim()
+  const source = (url.searchParams.get('source') ?? '').trim()
   if (status && !APPROVAL_STATUSES.includes(status)) {
     throw httpError(400, `status must be one of ${APPROVAL_STATUSES.join(', ')}`)
   }
   if (decisionSource && !DECISION_SOURCES.includes(decisionSource)) {
     throw httpError(400, `decisionSource must be one of ${DECISION_SOURCES.join(', ')}`)
   }
-  const approvals = listApprovals(store, taskId, { status, decisionSource })
-    .map((row) => approvalView(store, row))
-  return { approvals, total: approvals.length }
+  if (source && !DECISION_SOURCES.includes(source)) {
+    throw httpError(400, `source must be one of ${DECISION_SOURCES.join(', ')}`)
+  }
+  if (source && decisionSource && source !== decisionSource) {
+    throw httpError(400, 'source and decisionSource must agree when both are supplied')
+  }
+  const page = queryInt(url.searchParams.get('page'), 1, 1, Number.MAX_SAFE_INTEGER)
+  const size = queryInt(
+    url.searchParams.get('size'),
+    APPROVALS_PAGE_DEFAULT_SIZE,
+    1,
+    APPROVALS_PAGE_MAX_SIZE,
+  )
+  const rows = listApprovals(store, taskId, { status, decisionSource: decisionSource || source })
+  const start = (page - 1) * size
+  const approvals = rows.slice(start, start + size).map((row) => approvalView(store, row))
+  return { approvals, total: rows.length, page, size }
 }
 
 /**
  * Apply one approval decision body. Only `id`, `decision` and `note` are
  * accepted, so a typo in a field name is a 400 instead of a silent drop. The
  * module owns the pending-only rule; this layer only maps its typed codes onto
- * HTTP statuses (400 invalid input, 404 unknown row, 409 already decided).
+ * HTTP statuses (400 invalid input, 404 unknown row, 409 already decided or
+ * stale against the finding's current business status).
  * @param {object} store - kernel store.
  * @param {object} body - `{id, decision, note?}`.
  * @returns {Promise<object>} `{ok, approval}`.
@@ -1296,6 +1344,12 @@ async function applyApprovalDecision(store, body) {
     }
     if (error?.code === 'unknown_approval') throw httpError(404, String(error.message))
     if (error?.code === 'already_decided') throw httpError(409, String(error.message))
+    if (error?.code === 'stale_approval') {
+      // The route handler turns this code into `409 {error:'stale_approval'}`.
+      const stale = httpError(409, String(error.message))
+      stale.code = 'stale_approval'
+      throw stale
+    }
     throw error
   }
 }
