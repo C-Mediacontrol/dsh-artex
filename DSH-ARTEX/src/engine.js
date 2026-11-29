@@ -4,12 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { isObservationFact, newId, nowIso } from './model.js'
 import { snapshotOf } from './snapshot.js'
-import { plannerPrompt, workerPrompt } from './prompts.js'
+import { plannerPrompt, verifierPrompt, workerPrompt } from './prompts.js'
 import { compactTask } from './digest.js'
+import { getFinding } from './findings.js'
+import { RetestError, finishRetest, startRetest as startRetestRecord } from './retests.js'
 import { isTerminal } from './task-status.js'
 
 const STEP_TIMEOUT_MS = 30 * 60 * 1000
 const WORKER_TIMEOUT_MS = 15 * 60 * 1000
+// A verifier is a minimal review round, not a full exploration pass; it gets the
+// same ceiling as one worker.
+const RETEST_TIMEOUT_MS = 15 * 60 * 1000
 const HEARTBEAT_MS = 30 * 1000
 // Explicit depth so a task started inside a delegated session can still spawn
 // planner (n+1) and worker (n+2); the host's configured default applies only
@@ -20,10 +25,16 @@ const ACTIVATION_MAX_DEPTH = 4
  * Create the per-task engine. Each run owns an AbortController and is removed
  * from the registry when its loop settles.
  * @param {object} state - plugin state (ctx, settings, profiles, storePromise).
- * @returns {{start: Function, stop: Function, running: Function, shutdown: Function}} engine API.
+ * @returns {{start: Function, stop: Function, running: Function, pause: Function, finalize: Function, startRetest: Function, shutdown: Function}} engine API.
  */
 export function createEngine(state) {
   const runs = new Map()
+  // Independent verifier sessions, keyed by retest id. They never enter
+  // `runs`/`run.workers`, so a retest does not consume worker concurrency. The
+  // map guards against a second dispatch of the same retest, and the lifecycle
+  // controller cancels every live verifier when the plugin unloads.
+  const verifiers = new Map()
+  const lifecycle = new AbortController()
 
   /**
    * Start the planner loop for one task.
@@ -136,12 +147,166 @@ export function createEngine(state) {
     return runs.has(taskId)
   }
 
+  /**
+   * Start the independent verifier session for one pending retest.
+   *
+   * This is deliberately outside the intent/worker machinery: the retest row
+   * is moved to `running` and stamped with the reserved child session id
+   * **before** dispatch, so the verifier's first `explore_get_retest_context`
+   * already resolves. The activation result decides the outcome: a saved
+   * verdict completes the row, no verdict fails it, and a cancel/error stops or
+   * fails it. The only finding write-back happens inside `finishRetest`.
+   * @param {string} taskId - owning task id (source of the constraints snapshot).
+   * @param {string} retestId - pending retest row id.
+   * @returns {Promise<{started: boolean, retest: object|null}>} dispatch outcome.
+   */
+  function startRetest(taskId, retestId) {
+    return runVerifier(state, verifiers, lifecycle.signal, taskId, retestId)
+  }
+
   function shutdown() {
     for (const run of runs.values()) run.controller.abort()
     runs.clear()
+    lifecycle.abort()
+    verifiers.clear()
   }
 
-  return { start, stop, running, pause, finalize, shutdown }
+  return { start, stop, running, pause, finalize, startRetest, shutdown }
+}
+
+/**
+ * Dispatch one independent verifier child for a pending retest.
+ *
+ * The retest row is read for its finding id, the finding and task provide the
+ * start-time snapshot (finding + original allow/deny constraints), and the
+ * child session is registered as `explore-verifier` under the task agent. The
+ * reserved child id is persisted as `sessionRef` before `startActivation`, so
+ * the tool context the child reads is already bound; the activation's own
+ * `childId` is reconciled in case a backend allocates its own identity.
+ * @param {object} state - plugin state.
+ * @param {Map<string, object>} verifiers - live verifier registry (duplicate dispatch guard).
+ * @param {AbortSignal} lifecycleSignal - aborted when the plugin shuts down.
+ * @param {string} taskId - owning task id.
+ * @param {string} retestId - retest row id.
+ * @returns {Promise<{started: boolean, retest: object|null}>} outcome.
+ */
+async function runVerifier(state, verifiers, lifecycleSignal, taskId, retestId) {
+  const store = await state.storePromise
+  const retest = store.getRetestRow(retestId)
+  if (!retest) throw new RetestError('unknown_retest', `unknown retest: ${retestId}`)
+  const task = store.getTask(taskId)
+  if (!task) throw new RetestError('unknown_task', `unknown task: ${taskId}`)
+  const finding = getFinding(store, retest.findingId)
+  if (!finding) throw new RetestError('unknown_finding', `unknown finding: ${retest.findingId}`)
+  if (finding.taskId && finding.taskId !== task.id) {
+    throw new RetestError('invalid_retest', `finding ${finding.id} does not belong to task ${task.id}`)
+  }
+  // The unique-active rule lives in retests.js; a row that is already running
+  // (or settled) is reported, never dispatched twice.
+  if (retest.status !== 'pending' || verifiers.has(retestId)) {
+    return { started: false, retest }
+  }
+  const agent = state.ctx?.agents?.get?.(task.sessionId)
+  if (!agent) {
+    const failed = await finishRetest(store, retestId, 'failed', 'no live task session for this retest')
+      .catch(() => null)
+    return { started: false, retest: failed ?? store.getRetestRow(retestId) ?? retest }
+  }
+  const subagents = state.ctx?.subagents
+  if (!subagents?.startActivation) {
+    const failed = await finishRetest(store, retestId, 'failed', 'subagents service is unavailable')
+      .catch(() => null)
+    return { started: false, retest: failed ?? store.getRetestRow(retestId) ?? retest }
+  }
+
+  // The verifier reads the finding as it stood when the retest started, plus
+  // the original task constraints; it never gets a live write path to either.
+  const { synthesized: _synthesized, ...findingSnapshot } = finding
+  const snapshot = {
+    finding: findingSnapshot,
+    constraints: Array.isArray(task.constraints) ? [...task.constraints] : [],
+    capturedAt: nowIso(),
+  }
+
+  const signal = AbortSignal.any([lifecycleSignal, AbortSignal.timeout(RETEST_TIMEOUT_MS)])
+  // Reserved identity: local children honor `childId`, and persisting it before
+  // publication closes the race between the child's first tool call and the
+  // sessionRef write.
+  const childId = crypto.randomUUID()
+  let running = retest
+  try {
+    // Claiming `running` before the map/activation makes a duplicate dispatch
+    // lose here (the row is no longer pending), so only one caller can own the
+    // retest's lifecycle.
+    running = await startRetestRecord(store, retestId, { sessionRef: childId, snapshot })
+    if (!running) {
+      return { started: false, retest: store.getRetestRow(retestId) ?? retest }
+    }
+    verifiers.set(retestId, childId)
+    if (signal.aborted) {
+      // Shutdown raced the claim: do not publish a child into a closing plugin.
+      const settled = await finishRetest(store, retestId, 'stopped', 'verifier cancelled').catch(() => null)
+      return { started: false, retest: settled ?? store.getRetestRow(retestId) ?? running }
+    }
+    const profile = state.profiles?.[task.profile] ?? {}
+    await recordActivity(store, task.id, 'verifier', `dispatch ${retestId}`).catch(() => {})
+    const activation = await subagents.startActivation({
+      provider: 'spawn',
+      label: 'explore-verifier',
+      prompt: [{ type: 'text', text: verifierPrompt(profile, task, finding, running) }],
+      parent: agent,
+      signal,
+      delivery: 'caller',
+      maxDepth: ACTIVATION_MAX_DEPTH,
+      childId,
+    })
+    if (activation?.childId && activation.childId !== running.sessionRef) {
+      const latest = store.getRetestRow(retestId)
+      if (latest) await store.putRetestRow({ ...latest, sessionRef: activation.childId })
+    }
+    const result = await activation.result
+    const settled = await settleVerifier(store, retestId, result)
+    await recordActivity(store, task.id, 'verifier', `finished ${retestId}`).catch(() => {})
+    return { started: true, retest: settled ?? store.getRetestRow(retestId) ?? running }
+  } catch (error) {
+    const timedOut = error?.name === 'TimeoutError' || signal.reason?.name === 'TimeoutError'
+    // Plugin shutdown aborts the lifecycle signal; that is a stop, not a
+    // verifier failure. A deadline is a failure the row should show as such.
+    const cancelled = lifecycleSignal.aborted && !timedOut
+    const status = cancelled ? 'stopped' : 'failed'
+    const reason = cancelled
+      ? 'verifier cancelled'
+      : timedOut
+        ? 'verifier timed out'
+        : `verifier error: ${error?.message ?? error}`
+    const settled = await finishRetest(store, retestId, status, reason).catch(() => null)
+    await recordActivity(store, task.id, 'verifier', `failed ${retestId}: ${reason}`).catch(() => {})
+    return { started: true, retest: settled ?? store.getRetestRow(retestId) ?? running }
+  } finally {
+    verifiers.delete(retestId)
+  }
+}
+
+/**
+ * Turn one verifier activation result into the retest's terminal state. The row
+ * is re-read because the verdict was written by the child through its tool
+ * while the activation was running.
+ * @param {object} store - kernel store.
+ * @param {string} retestId - retest row id.
+ * @param {object|null} result - `SubagentResult` from the activation.
+ * @returns {Promise<object|null>} settled row.
+ */
+async function settleVerifier(store, retestId, result) {
+  const stopReason = result?.stopReason ?? 'completed'
+  if (stopReason === 'aborted') return finishRetest(store, retestId, 'stopped', 'verifier stopped')
+  if (stopReason !== 'completed') {
+    return finishRetest(store, retestId, 'failed', `verifier ended with ${stopReason}`)
+  }
+  const row = store.getRetestRow(retestId)
+  if (!row?.verdict) {
+    return finishRetest(store, retestId, 'failed', 'verifier finished without a verdict')
+  }
+  return finishRetest(store, retestId, 'completed')
 }
 
 /**

@@ -101,6 +101,7 @@ function createStore(domain) {
   const edges = domain.table('edges')
   const activities = domain.table('activities')
   const findings = domain.table('findings')
+  const retests = domain.table('retests')
   // One queue per store: every compareAndSetIntent (any intent id) is serialized,
   // so a read-check-write pair never interleaves with another CAS in this process.
   const enqueueIntentCas = createSerialQueue()
@@ -236,6 +237,30 @@ function createStore(domain) {
         .map(([, value]) => value)
         .filter((row) => row.taskId === taskId)
     },
+
+    // ── retests (independent verifier sessions) ──────────────────────────
+    // One row per finding verdict round, keyed by its own id. The active
+    // uniqueness (at most one pending/running per finding) is enforced by
+    // retests.js, not by the table.
+    putRetestRow(row) {
+      return retests.put(row.id, row)
+    },
+    getRetestRow(id) {
+      return retests.get(id)
+    },
+    /**
+     * List retest rows, optionally narrowed to one finding. Omitting the
+     * finding is the same contract as the memory store: the verifier tool and
+     * the active-route lookup resolve a row by sessionRef/taskId, which no
+     * single finding id can answer.
+     * @param {string} [findingId] - owning finding; omitted means every row.
+     * @returns {object[]} stored rows in table order.
+     */
+    listRetestRows(findingId) {
+      return [...retests.entries()]
+        .map(([, value]) => value)
+        .filter((row) => (findingId == null ? true : row.findingId === findingId))
+    },
   }
 
   return store
@@ -246,7 +271,7 @@ function createStore(domain) {
  * full look-alike of {@link createStore}: it covers only the domain
  * name/version pair, single-key meta storage (`putMeta` ignores `row.id` and
  * always writes the fixed key `'meta'`, `listMeta` returns `[meta]` or `[]`),
- * event filtering, and the `compareAndSetIntent` CAS rule (only an `intent`
+ * event filtering, the retest table, and the `compareAndSetIntent` CAS rule (only an `intent`
  * node in the expected state may advance; legacy `queued`/`failed` rows match
  * `open`/`blocked`). Rows are stored at their `id` and reads return the stored
  * objects, except that a legacy intent row is copied with its state
@@ -296,7 +321,8 @@ export function createMemoryStore() {
     listFindingRows: (taskId) => list('findings', (row) => row.taskId === taskId),
     putRetestRow: (row) => (table('retests').set(row.id, row), row),
     getRetestRow: (id) => table('retests').get(id),
-    listRetestRows: (findingId) => list('retests', (row) => row.findingId === findingId),
+    // Same optional-filter contract as the durable store.
+    listRetestRows: (findingId) => list('retests', (row) => (findingId == null ? true : row.findingId === findingId)),
     putApprovalRow: (row) => (table('approvals').set(row.id, row), row),
     getApprovalRow: (id) => table('approvals').get(id),
     listApprovalRows: (taskId) => list('approvals', (row) => row.taskId === taskId),

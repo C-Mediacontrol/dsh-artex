@@ -1,6 +1,7 @@
 /** Model-facing kernel tools: five-node exploration graph, domain-neutral. */
 import { buildEntity, buildNode, clampInt, isObservationFact, newId, nowIso } from './model.js'
-import { putFinding } from './findings.js'
+import { getFinding, putFinding } from './findings.js'
+import { recordVerdict, retestForSession, retestView } from './retests.js'
 import { addGoalNode, createTask } from './taskops.js'
 import { isTerminal } from './task-status.js'
 
@@ -636,6 +637,73 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         }
         await store.putNode(updated)
         return dump({ proven: nextState === 'proven', asserted: nextState === 'asserted', goalId: goal.id, provesEdge })
+      },
+    },
+
+    // ── verifier tools (independent retest session) ──────────────────────
+    // Both tools take **no finding id**: the server resolves the retest from the
+    // calling session, so a verifier can only review the finding it was started
+    // for (ARTEX §5.4). They are unavailable to the commander or a planner by
+    // construction, because those sessions have no retest bound to them.
+    {
+      name: 'explore_get_retest_context',
+      description:
+        'Verifier-only: read the retest bound to this verifier session, its finding snapshot and the '
+        + 'original task constraints. Call this before any verification.',
+      parameters: objectSchema({}),
+      output: textOutput(),
+      async execute(_args, exec) {
+        const store = await storePromise
+        const retest = retestForSession(store, exec?.agent?.id)
+        if (!retest) {
+          return dump({
+            retest: null,
+            finding: null,
+            constraints: [],
+            error: 'no retest context for this session; this tool is verifier-only',
+          })
+        }
+        // The snapshot is the evidence the plan was built from; a legacy row
+        // without one falls back to the live business row.
+        const finding = retest.snapshot?.finding ?? getFinding(store, retest.findingId) ?? null
+        const task = finding?.taskId ? store.getTask(finding.taskId) : undefined
+        const constraints = Array.isArray(task?.constraints)
+          ? task.constraints
+          : (Array.isArray(retest.snapshot?.constraints) ? retest.snapshot.constraints : [])
+        return dump({ retest: retestView(retest), finding, constraints })
+      },
+    },
+
+    {
+      name: 'explore_record_retest_result',
+      description:
+        'Verifier-only: save this retest\'s verdict (reproduced, fixed or inconclusive) with a summary and '
+        + 'evidence. Only a running retest accepts a verdict; replaying the same verdict is allowed, a '
+        + 'different one is refused.',
+      parameters: objectSchema({
+        verdict: str('reproduced, fixed or inconclusive.'),
+        summary: str('Optional conclusion summary.'),
+        evidence: str('Optional evidence Markdown (path:line, command output or citation).'),
+      }, ['verdict']),
+      output: textOutput(),
+      async execute(args, exec) {
+        const store = await storePromise
+        const retest = retestForSession(store, exec?.agent?.id)
+        if (!retest) {
+          return dump({ recorded: false, error: 'no retest context for this session; this tool is verifier-only' })
+        }
+        try {
+          const updated = await recordVerdict(
+            store,
+            retest.id,
+            typeof args.verdict === 'string' ? args.verdict : '',
+            args.summary ?? '',
+            args.evidence ?? '',
+          )
+          return dump({ recorded: true, retest: retestView(updated) })
+        } catch (error) {
+          return dump({ recorded: false, error: String(error?.message ?? error) })
+        }
       },
     },
 

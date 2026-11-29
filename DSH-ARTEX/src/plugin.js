@@ -16,6 +16,12 @@ import {
   listFindings,
   setFindingStatus,
 } from './findings.js'
+import {
+  ACTIVE_RETEST_STATUSES,
+  createRetestRecord,
+  finishRetest,
+  retestView,
+} from './retests.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
 
@@ -141,8 +147,21 @@ export function apply(ctx, config) {
   // keep a derived `running` status (the engine run table is empty), so it is
   // paused at `created` and any claim still marked `running` is paused with it.
   // `/explore resume` reopens paused intents to `open` through engine.start.
+  //
+  // A verifier child cannot outlive the host either: an active retest left over
+  // from the previous process is stopped. Without that it would hold the
+  // unique-active slot forever and every new POST would answer 200.
+  const mountedAt = nowIso()
   state.storePromise.then(async (store) => {
     let paused = 0
+    let stoppedRetests = 0
+    for (const row of store.listRetestRows()) {
+      if (row.status !== 'pending' && row.status !== 'running') continue
+      // A row created after this mount belongs to the current process.
+      if (String(row.createdAt ?? '') >= mountedAt) continue
+      const stopped = await finishRetest(store, row.id, 'stopped', 'interrupted by restart').catch(() => null)
+      if (stopped) stoppedRetests += 1
+    }
     for (const task of store.listTasks()) {
       let changed = false
       for (const node of store.listNodes(task.id)) {
@@ -171,6 +190,9 @@ export function apply(ctx, config) {
     }
     if (paused > 0) {
       ctx.logger?.warn?.(`[dsh-explore] ${paused} task(s) paused after restart`)
+    }
+    if (stoppedRetests > 0) {
+      ctx.logger?.warn?.(`[dsh-explore] ${stoppedRetests} retest(s) stopped after restart`)
     }
   }).catch((error) => {
     ctx.logger?.error?.(`[dsh-explore] reconciliation failed: ${error?.message ?? error}`)
@@ -305,6 +327,59 @@ export function apply(ctx, config) {
         }
       },
     }), 'dsh-explore: findings route')
+
+    // ── retests: history + start on one exact path ────────────────────────
+    // POST creates a retest record (202) or returns the active one (200) and
+    // dispatches the independent verifier session. GET lists the finding's
+    // retest history. The path is shared by both methods, hence a `handler`
+    // route rather than `resource`/`registerJsonPost`.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/retests',
+      handler: async (request, response) => {
+        try {
+          if (request.method === 'GET' || request.method === 'HEAD') {
+            const url = new URL(request.url, 'http://127.0.0.1')
+            sendJson(response, 200, readRetests(await state.storePromise, url))
+            return
+          }
+          if (request.method === 'POST') {
+            await serveJsonWrite(
+              request,
+              response,
+              'POST',
+              (body) => startRetestFromApi(state, body),
+              (payload) => (payload.created ? 202 : 200),
+            )
+            return
+          }
+          response.setHeader('allow', 'GET, HEAD, POST')
+          sendJson(response, 405, { error: 'method not allowed' })
+        } catch (error) {
+          sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: retests route')
+
+    // Active retests for one task, polled by the retests tab/list badge.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/retests/active',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          return new Response(JSON.stringify(readActiveRetests(await state.storePromise, url)), {
+            status: 200,
+            headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+          })
+        } catch (error) {
+          return new Response(JSON.stringify({ error: String(error?.message ?? error) }), {
+            status: Number(error?.status) || 500,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          })
+        }
+      },
+    }), 'dsh-explore: active retests route')
 
     // ── task-detail write routes ─────────────────────────────────────────
     // The webserver serves `resource` routes for GET/HEAD only, so these
@@ -453,9 +528,13 @@ function assertWriteOrigin(request) {
  * @param {import('node:http').ServerResponse} response - response.
  * @param {string} method - the only accepted HTTP method.
  * @param {(body: object) => Promise<object>} handle - body handler.
+ * @param {number|((payload: object) => number)} [statusOf] - response status, or
+ *   a resolver for handlers whose success status depends on the outcome (the
+ *   retest POST answers 202 when it created a row and 200 when it returned the
+ *   active one). Defaults to 200.
  * @returns {Promise<void>} resolves once a response has been written.
  */
-async function serveJsonWrite(request, response, method, handle) {
+async function serveJsonWrite(request, response, method, handle, statusOf = 200) {
   if (request.method !== method) {
     response.setHeader('allow', method)
     sendJson(response, 405, { error: 'method not allowed' })
@@ -478,7 +557,9 @@ async function serveJsonWrite(request, response, method, handle) {
     sendJson(response, 400, { error: 'body must be a JSON object' })
     return
   }
-  sendJson(response, 200, await handle(body))
+  const payload = await handle(body)
+  const status = typeof statusOf === 'function' ? statusOf(payload) : statusOf
+  sendJson(response, status, payload)
 }
 
 /**
@@ -598,6 +679,102 @@ async function applyFindingStatus(store, body) {
     if (error?.code === 'unknown_finding') throw httpError(404, String(error.message))
     throw error
   }
+}
+
+/**
+ * Deterministic newest-first ordering for retest history. `createdAt` is the
+ * primary key and the id breaks ties, so equal timestamps stay stable.
+ * @param {object} left - retest row.
+ * @param {object} right - retest row.
+ * @returns {number} comparator result.
+ */
+function byNewest(left, right) {
+  const order = String(right.createdAt ?? '').localeCompare(String(left.createdAt ?? ''))
+  return order !== 0 ? order : String(right.id).localeCompare(String(left.id))
+}
+
+/**
+ * Read one finding's retest history.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL (`findingId` required).
+ * @returns {{retests: object[], total: number}} wire payload.
+ */
+function readRetests(store, url) {
+  const findingId = (url.searchParams.get('findingId') ?? '').trim()
+  if (!findingId) throw httpError(400, 'findingId is required')
+  if (!getFinding(store, findingId)) throw httpError(404, `unknown finding ${findingId}`)
+  const retests = store.listRetestRows(findingId).slice().sort(byNewest).map(retestView)
+  return { retests, total: retests.length }
+}
+
+/**
+ * Read the active (`pending`/`running`) retests of one task. A retest row has
+ * no taskId of its own, so the finding's business row is the join path.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL (`taskId` required).
+ * @returns {{retests: object[], total: number}} wire payload.
+ */
+function readActiveRetests(store, url) {
+  const taskId = (url.searchParams.get('taskId') ?? '').trim()
+  if (!taskId) throw httpError(400, 'taskId is required')
+  if (!store.getTask(taskId)) throw httpError(404, `unknown task ${taskId}`)
+  const active = new Set(ACTIVE_RETEST_STATUSES)
+  const retests = store.listRetestRows()
+    .filter((row) => active.has(row.status))
+    .filter((row) => getFinding(store, row.findingId)?.taskId === taskId)
+    .sort(byNewest)
+    .map(retestView)
+  return { retests, total: retests.length }
+}
+
+/**
+ * Apply one retest POST body: create (or reuse) the active record, then dispatch
+ * the independent verifier session. A dispatch failure is recorded on the row
+ * rather than leaving a silent `pending` forever.
+ * @param {object} state - plugin state.
+ * @param {object} body - `{findingId, notes?}`.
+ * @returns {Promise<object>} `{ok, created, started, retest}`.
+ */
+async function startRetestFromApi(state, body) {
+  const unexpected = Object.keys(body).filter((key) => key !== 'findingId' && key !== 'notes')
+  if (unexpected.length > 0) {
+    throw httpError(400, `only findingId and notes may be supplied; unexpected: ${unexpected.join(', ')}`)
+  }
+  const findingId = typeof body.findingId === 'string' ? body.findingId.trim() : ''
+  if (!findingId) throw httpError(400, 'findingId is required')
+  if (body.notes !== undefined && typeof body.notes !== 'string') {
+    throw httpError(400, 'notes must be a string')
+  }
+  const store = await state.storePromise
+  const finding = getFinding(store, findingId)
+  if (!finding) throw httpError(404, `unknown finding ${findingId}`)
+  const task = finding.taskId ? store.getTask(finding.taskId) : null
+  if (!task) throw httpError(404, `unknown task for finding ${findingId}`)
+
+  let outcome
+  try {
+    outcome = await createRetestRecord(store, { findingId, notes: body.notes ?? '' })
+  } catch (error) {
+    if (error?.code === 'unknown_finding') throw httpError(404, String(error.message))
+    if (error?.code) throw httpError(400, String(error.message))
+    throw error
+  }
+
+  let retest = outcome.retest
+  let started = false
+  if (outcome.created) {
+    try {
+      const dispatch = await state.engine.startRetest(task.id, retest.id)
+      started = dispatch?.started === true
+      retest = dispatch?.retest ?? store.getRetestRow(retest.id) ?? retest
+    } catch (error) {
+      // The record already exists; failing it is honest and keeps the unique
+      // active slot free for a retry.
+      retest = await finishRetest(store, retest.id, 'failed', `start failed: ${error?.message ?? error}`)
+        .catch(() => store.getRetestRow(retest.id) ?? retest)
+    }
+  }
+  return { ok: true, created: outcome.created, started, retest: retestView(retest) }
 }
 
 /**

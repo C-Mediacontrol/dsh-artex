@@ -79,6 +79,70 @@ export function plannerPrompt(profile, task, overview) {
 }
 
 /**
+ * Finding fields a verifier is allowed to see, in a stable order. The original
+ * finding stays read-only for the verifier (spec §2.4); the prompt carries a
+ * copy but never an id the tool would accept as a write target.
+ * @param {object} finding - finding business row.
+ * @returns {object} prompt-safe view.
+ */
+function findingView(finding) {
+  return {
+    id: finding.id,
+    taskId: finding.taskId ?? null,
+    name: finding.name ?? '',
+    vulnclass: finding.vulnclass ?? null,
+    severity: finding.severity ?? 'info',
+    summary: finding.summary ?? '',
+    evidence: finding.evidence ?? '',
+    report: finding.report ?? '',
+    assetIds: Array.isArray(finding.assetIds) ? finding.assetIds : [],
+    status: finding.status ?? 'pending',
+  }
+}
+
+/**
+ * Prompt for the independent verifier session of one retest. It opens with the
+ * finding snapshot and the **original task constraints**, and closes with the
+ * four rules that make the round auditable: read the context first, verify
+ * minimally, never rewrite the finding, and save a verdict before ending.
+ * @param {object} profile - active profile.
+ * @param {object} task - task record.
+ * @param {object} finding - finding business row captured at start.
+ * @param {object} retest - running retest row (its `notes` are shown).
+ * @returns {string} prompt text.
+ */
+export function verifierPrompt(profile, task, finding, retest) {
+  return [
+    '你是独立复测会话的 verifier（复核者）。你不属于任务的 planner/worker，只对一条 finding 做最小针对性复核。',
+    `复测 id：${retest.id}；finding id：${finding.id}；任务 id：${task.id}`,
+    `任务目标：${task.target}（profile：${task.profile}）`,
+    '',
+    '待复核 finding（发起瞬间的快照，只读）：',
+    '```json',
+    JSON.stringify(findingView(finding), null, 2),
+    '```',
+    ...(retest.notes ? [`用户补充说明（notes）：${retest.notes}`] : []),
+    '',
+    profile.prompts?.verifier ?? '',
+    '',
+    ...constraintLines(task),
+    scopeLines(task),
+    '',
+    '执行顺序（必须遵守）：',
+    '1. 先调用 explore_get_retest_context，读取复测记录、finding 快照与原任务约束；',
+    '2. 再做最小针对性验证：重放原证据路径、原触发条件或针对原修复点检查，不做无关的全量探索；',
+    '3. 不得修改 finding 原文（name/summary/evidence/report）；结论只写入复测记录；',
+    '4. 结束前必须调用 explore_record_retest_result，verdict 取 reproduced、fixed 或 inconclusive，'
+      + '并给出 summary 与 evidence；没有保存结论的会话会被记为 failed。',
+    '',
+    '硬性要求：',
+    '- 只读原证据，不调用 explore_record_fact / explore_record_finding / explore_finish_work；',
+    '- 本会话不占用任务的 worker 并发，也不需要也不能派 intent；',
+    '- 原任务约束（allow/deny）同样适用于本会话。',
+  ].join('\n')
+}
+
+/**
  * Worker prompt for one claimed intent.
  * @param {object} profile - active profile.
  * @param {object} task - task record.
