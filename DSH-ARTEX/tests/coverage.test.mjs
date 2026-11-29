@@ -349,7 +349,7 @@ test('taskCoverage：scopeRows=0 不 fallback 全量，denominator=0、pct=null'
   assert.deepEqual(cov.byKind, [])
 })
 
-test('taskCoverage：scope 行没有对应实体时不计入分母，pct 仍为 null', async () => {
+test('taskCoverage：分母读取声明的 scope，未物化实体也计入', async () => {
   const store = await createMemoryStore()
   const task = makeTask({ scope: [{ kind: 'file', key: 'a.js' }, { kind: 'file', key: 'missing.js' }] })
   const a = await seedEntity(store, task.id, 'file', 'a.js')
@@ -358,14 +358,14 @@ test('taskCoverage：scope 行没有对应实体时不计入分母，pct 仍为 
 
   const cov = taskCoverage(store, task, codeAuditProfile)
   assert.equal(cov.scopeRows, 2)
-  assert.equal(cov.denominator, 1)
+  assert.equal(cov.denominator, 2)
   assert.equal(cov.tested, 1)
-  assert.equal(cov.pct, 1)
+  assert.equal(cov.pct, 0.5)
 
   const empty = taskCoverage(store, makeTask({ scope: [{ kind: 'file', key: 'missing.js' }] }), codeAuditProfile)
   assert.equal(empty.scopeRows, 1)
-  assert.equal(empty.denominator, 0)
-  assert.equal(empty.pct, null)
+  assert.equal(empty.denominator, 1)
+  assert.equal(empty.pct, 0)
 })
 
 test('taskCoverage：scopeRows 按 kind+key 去重，与 scopeIndex 口径一致', async () => {
@@ -394,7 +394,7 @@ test('taskCoverage：scopeRows 按 kind+key 去重，与 scopeIndex 口径一致
   await seedEntity(store, spelledTask.id, 'file', 'a.js')
   const spelled = taskCoverage(store, spelledTask, codeAuditProfile)
   assert.equal(spelled.scopeRows, 2)
-  assert.equal(spelled.denominator, 1)
+  assert.equal(spelled.denominator, 2)
 })
 
 test('snapshotOf：coverage 与 taskCoverage 同源，并保留 UI 旧字段', async () => {

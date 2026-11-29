@@ -176,12 +176,15 @@ export async function createTask(store, spec) {
   })
   await store.putTask(task)
 
-  // Best-effort: a failed entity write leaves a valid task with a smaller
-  // denominator (scope rows without entities never inflate it).
-  try {
-    await registerScopeEntities(store, task, scope)
-  } catch {
-    // The task still starts; coverage can be re-derived from later writes.
+  // Eager entities are a UI convenience, not a requirement (coverage reads the
+  // declared scope). Only tiny scopes are seeded; a large task must not pay
+  // hundreds of durable writes before its planner starts.
+  if (scope.length <= 5) {
+    try {
+      await registerScopeEntities(store, task, scope)
+    } catch {
+      // The task still starts; workers materialize entities later.
+    }
   }
 
   // Every task gets exactly one root fact (spec §2.2/D10). The summary falls

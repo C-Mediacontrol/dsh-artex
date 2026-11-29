@@ -198,17 +198,29 @@ export function taskCoverage(store, task, profile) {
 
   const entities = store.listEntities(task.id)
   const { inScope, tested } = assetCoverageIndex(store, task)
-  const scoped = entities.filter((entity) => inScope.has(entity.id))
-  const denominator = scoped.length
-  const testedInScope = scoped.filter((entity) => tested.has(entity.id)).length
+  const scope = scopeIndex(task)
+  const entityByIdentity = new Map(
+    entities.map((entity) => [entityIndexKey(entity.kind, entity.key), entity]),
+  )
 
+  // The denominator is the declared scope, not the entities that happen to be
+  // materialized: eagerly writing one entity per scope row is far too slow on
+  // durable storage and must never delay task creation. Coverage is usable
+  // immediately; workers materialize entities as they report anchors.
   const counts = new Map()
-  for (const entity of scoped) {
-    const bucket = counts.get(entity.kind) ?? { total: 0, tested: 0 }
+  const seen = new Set()
+  for (const row of scopeRowsOf(task)) {
+    const identity = entityIndexKey(row.kind, row.key)
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    const bucket = counts.get(row.kind) ?? { total: 0, tested: 0 }
     bucket.total += 1
-    if (tested.has(entity.id)) bucket.tested += 1
-    counts.set(entity.kind, bucket)
+    const entity = entityByIdentity.get(identity)
+    if (entity && tested.has(entity.id)) bucket.tested += 1
+    counts.set(row.kind, bucket)
   }
+  const denominator = scope.size
+  const testedInScope = [...counts.values()].reduce((sum, bucket) => sum + bucket.tested, 0)
 
   const byKind = sortKinds(profile, counts.keys()).map((kind) => {
     const bucket = counts.get(kind)
@@ -226,7 +238,7 @@ export function taskCoverage(store, task, profile) {
   })
 
   return {
-    scopeRows: scopeIndex(task).size,
+    scopeRows: scope.size,
     implicit: entities.filter((entity) => !inScope.has(entity.id)).length,
     denominator,
     tested: testedInScope,
