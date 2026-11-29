@@ -38,6 +38,26 @@ export function normalizeIntentState(state) {
 }
 
 /**
+ * Legacy observation spellings. The old writer reused the intent word `done`
+ * for a confirmed `fact`/`finding` node. This table is intentionally separate
+ * from {@link LEGACY_INTENT_STATES}: `failed` only ever meant a blocked intent
+ * and must never be folded onto an observation node.
+ */
+const LEGACY_OBSERVATION_STATES = Object.freeze(Object.assign(Object.create(null), {
+  done: 'confirmed',
+}))
+
+/**
+ * Map one stored observation state (`fact`/`finding`) onto the canonical
+ * vocabulary.
+ * @param {unknown} state - state read from storage.
+ * @returns {unknown} canonical state, or the input when it is not a legacy alias.
+ */
+export function normalizeObservationState(state) {
+  return Object.hasOwn(LEGACY_OBSERVATION_STATES, state) ? LEGACY_OBSERVATION_STATES[state] : state
+}
+
+/**
  * Whether one node is a counted observation fact. The task root is stored as a
  * fact with `state: 'origin'`; it is context, not a conclusion, so snapshot,
  * overview, digest and report fact counts must exclude it.
@@ -49,17 +69,26 @@ export function isObservationFact(node) {
 }
 
 /**
- * Read-time adapter for exploration nodes, mirroring `normalizeTask`: only
- * legacy intent states are folded, nothing is written back. Rows that already
- * use a canonical state are returned unchanged (same object).
+ * Read-time adapter for exploration nodes, mirroring `normalizeTask`: legacy
+ * intent spellings (`queued`/`failed`) and the legacy observation `done` are
+ * folded onto the canonical vocabulary, and nothing is written back. `failed`
+ * stays intent-only, so an observation carrying it is returned unchanged.
+ *
+ * Folding `done → confirmed` is what lets a finding node written before the
+ * business layer existed act as confirmed evidence for `explore_prove_goal`.
+ * Rows that already use a canonical state are returned unchanged (same object).
  * @param {object|null|undefined} node - stored node record.
  * @returns {object|null|undefined} normalized node, or the input when absent.
  */
 export function normalizeNode(node) {
-  if (!node || typeof node !== 'object' || node.kind !== 'intent') return node
-  const state = normalizeIntentState(node.state)
-  if (state === node.state) return node
-  return { ...node, state }
+  if (!node || typeof node !== 'object') return node
+  if (node.kind === 'intent') {
+    const state = normalizeIntentState(node.state)
+    return state === node.state ? node : { ...node, state }
+  }
+  if (node.kind !== 'fact' && node.kind !== 'finding') return node
+  const state = normalizeObservationState(node.state)
+  return state === node.state ? node : { ...node, state }
 }
 
 /**

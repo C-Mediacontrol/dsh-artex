@@ -325,6 +325,71 @@ test('putFinding 更新不清空状态与 createdAt', async () => {
   assert.equal(getFinding(store, 'f1').name, '新名')
 })
 
+test('putFinding 合并收敛：undefined 不覆盖/不清空、taskId 不可改、只覆盖已定义键', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, {
+    id: 'f1',
+    taskId: 't1',
+    nodeId: 'node_1',
+    name: '原名',
+    vulnclass: 'sqli',
+    severity: 'high',
+    summary: '原摘要',
+    evidence: 'src/a.js:1',
+    assetIds: ['ent_1'],
+    worker: 'worker-1',
+  })
+
+  // Explicit `undefined` means "not supplied": it neither clears a stored field
+  // nor overwrites a default.
+  const kept = await putFinding(store, {
+    id: 'f1',
+    taskId: 't1',
+    name: undefined,
+    vulnclass: undefined,
+    severity: undefined,
+    summary: undefined,
+    evidence: undefined,
+    assetIds: undefined,
+    worker: undefined,
+    nodeId: undefined,
+    report: undefined,
+    status: undefined,
+  })
+  assert.equal(kept.name, '原名')
+  assert.equal(kept.vulnclass, 'sqli')
+  assert.equal(kept.severity, 'high')
+  assert.equal(kept.summary, '原摘要')
+  assert.equal(kept.evidence, 'src/a.js:1')
+  assert.deepEqual(kept.assetIds, ['ent_1'])
+  assert.equal(kept.worker, 'worker-1')
+  assert.equal(kept.nodeId, 'node_1')
+  assert.equal(kept.report, '')
+
+  // A fresh row still gets its defaults when the supplied value is undefined.
+  const fresh = await putFinding(store, { id: 'f2', taskId: 't1', name: undefined, severity: undefined, assetIds: undefined })
+  assert.equal(fresh.name, '')
+  assert.equal(fresh.severity, 'info')
+  assert.deepEqual(fresh.assetIds, [])
+  assert.equal(fresh.nodeId, null)
+  assert.equal(fresh.status, 'pending')
+
+  // `taskId` is identity: a row may be claimed once, never moved to another task.
+  await assert.rejects(
+    () => putFinding(store, { id: 'f1', taskId: 't2', name: '换任务' }),
+    (error) => error instanceof FindingError
+      && error.code === 'invalid_finding'
+      && /taskId cannot be changed/.test(error.message),
+  )
+  assert.equal(getFinding(store, 'f1').taskId, 't1')
+  assert.equal(getFinding(store, 'f1').name, '原名')
+
+  const unowned = await putFinding(store, { id: 'f3' })
+  assert.equal(unowned.taskId, null)
+  assert.equal((await putFinding(store, { id: 'f3', taskId: 't1' })).taskId, 't1')
+  assert.equal((await putFinding(store, { id: 'f3', taskId: 't1', name: '补名' })).name, '补名')
+})
+
 test('setFindingStatus 的 beforeCommit 钩子：抛错则状态不变（Task 5 审批插入点）', async () => {
   const store = createMemoryStore()
   await putFinding(store, { id: 'f1', taskId: 't1', severity: 'critical', name: '高危' })
@@ -422,13 +487,84 @@ test('旧节点改状态时落业务行（惰性迁移，不是批量写）', as
   assert.equal(row.nodeId, node.id)
   assert.equal(row.name, '旧 finding')
   assert.ok(store.getFindingRow(node.id))
-  // The node itself is untouched.
-  assert.equal(store.getNode(node.id).state, 'done')
+  // Reads fold the legacy `done` spelling to `confirmed` (model.normalizeNode),
+  // but the stored node is not rewritten: the memory store keeps the same
+  // object, so the local reference still holds the original state.
+  assert.equal(store.getNode(node.id).state, 'confirmed')
+  assert.equal(node.state, 'done')
+})
+
+test('旧 fact/finding 的 done 读时折叠为 confirmed：不写回，failed 只归一到 intent', async () => {
+  const store = createMemoryStore()
+  const legacyFinding = buildNode({
+    taskId: 't1', kind: 'finding', state: 'done', payload: { title: '旧 finding', severity: 'high' },
+  })
+  const legacyFact = buildNode({ taskId: 't1', kind: 'fact', state: 'done', payload: { summary: '旧事实' } })
+  const canonical = buildNode({ taskId: 't1', kind: 'finding', state: 'confirmed', payload: { title: '正常' } })
+  const legacyIntent = buildNode({ taskId: 't1', kind: 'intent', state: 'failed', payload: { summary: '旧意图' } })
+  // `failed` never meant a finding state; folding it would invent a domain value.
+  const failedFinding = buildNode({ taskId: 't1', kind: 'finding', state: 'failed', payload: { title: '不该归一' } })
+  for (const node of [legacyFinding, legacyFact, canonical, legacyIntent, failedFinding]) await store.putNode(node)
+
+  assert.equal(store.getNode(legacyFinding.id).state, 'confirmed')
+  assert.equal(store.getNode(legacyFact.id).state, 'confirmed')
+  // A canonical node is returned unchanged (same object, no copy).
+  assert.equal(store.getNode(canonical.id), canonical)
+  assert.equal(store.getNode(legacyIntent.id).state, 'blocked')
+  assert.equal(store.getNode(failedFinding.id).state, 'failed')
+
+  // listNodes goes through the same adapter.
+  const listed = store.listNodes('t1')
+  assert.equal(listed.find((node) => node.id === legacyFinding.id).state, 'confirmed')
+  assert.equal(listed.find((node) => node.id === failedFinding.id).state, 'failed')
+
+  // Read-time only: neither the stored records nor the business table change.
+  assert.equal(legacyFinding.state, 'done')
+  assert.equal(legacyFact.state, 'done')
+  assert.equal(legacyIntent.state, 'failed')
+  assert.equal(failedFinding.state, 'failed')
+  assert.equal(store.getFindingRow(legacyFinding.id), undefined)
+})
+
+test('旧 finding（state done、无业务行）可作 explore_prove_goal 的证据', async () => {
+  const { store, definitions } = setupTools()
+  const task = await makeTask(store)
+  const goal = store.listNodes(task.id).find((node) => node.kind === 'goal')
+  assert.ok(goal)
+  const legacy = buildNode({
+    taskId: task.id,
+    kind: 'finding',
+    state: 'done',
+    payload: { title: '上传未鉴权', severity: 'high', evidence: 'src/api/uploads.js:20' },
+  })
+  await store.putNode(legacy)
+  assert.equal(store.getFindingRow(legacy.id), undefined)
+
+  // A planner (not the commander) proves with the legacy finding id.
+  const out = await callTool(
+    definitions,
+    'explore_prove_goal',
+    { goalId: goal.id, evidenceId: legacy.id, evidence: '旧发现' },
+    'planner-1',
+  )
+  assert.equal(out.proven, true)
+  assert.deepEqual(out.provesEdge, { from: legacy.id, to: goal.id })
+  assert.equal(store.getNode(goal.id).state, 'proven')
+  assert.ok(store.listEdges(task.id).some((edge) => edge.relation === 'proves'
+    && edge.from === legacy.id
+    && edge.to === goal.id))
+
+  // The proof did not rewrite the legacy node nor materialize a business row.
+  assert.equal(legacy.state, 'done')
+  assert.equal(store.getFindingRow(legacy.id), undefined)
+  const synthesized = getFinding(store, legacy.id)
+  assert.equal(synthesized.status, 'pending')
+  assert.equal(synthesized.synthesized, true)
 })
 
 // ── tool: record_finding double write ─────────────────────────────────────
 
-test('explore_record_finding 写 confirmed 节点 + pending 业务行（severity/evidence/assetIds）', async () => {
+test('explore_record_finding 写 confirmed 节点 + pending 业务行（severity/evidence/assetIds/summary）', async () => {
   const { store, definitions } = setupTools()
   const task = await makeTask(store)
   const intentId = await makeRunningIntent(store, task.id, '检查上传接口')
@@ -439,6 +575,7 @@ test('explore_record_finding 写 confirmed 节点 + pending 业务行（severity
     title: '上传未鉴权',
     severity: 'critical',
     evidence: 'src/api/uploads.js:20',
+    summary: '上传接口缺少会话校验',
     entities: JSON.stringify([{ kind: 'file', key: 'src/api/uploads.js' }]),
   })
   assert.equal(out.recorded, true)
@@ -450,6 +587,9 @@ test('explore_record_finding 写 confirmed 节点 + pending 业务行（severity
   assert.equal(node.state, 'confirmed')
   assert.equal(node.ownerIntentId, intentId)
   assert.equal(node.payload.severity, 'critical')
+  assert.equal(node.payload.summary, '上传接口缺少会话校验')
+  // A title without ASCII alphanumerics keeps itself as the class.
+  assert.equal(node.payload.vulnclass, '上传未鉴权')
   assert.equal(node.payload.evidence, 'src/api/uploads.js:20')
   assert.equal(node.payload.findingId, out.findingId)
   assert.deepEqual(node.payload.entityIds, out.entities)
@@ -466,6 +606,8 @@ test('explore_record_finding 写 confirmed 节点 + pending 业务行（severity
   assert.equal(row.status, 'pending')
   assert.equal(row.name, '上传未鉴权')
   assert.equal(row.severity, 'critical')
+  assert.equal(row.summary, '上传接口缺少会话校验')
+  assert.equal(row.vulnclass, '上传未鉴权')
   assert.equal(row.evidence, 'src/api/uploads.js:20')
   assert.deepEqual(row.assetIds, out.entities)
   assert.equal(row.worker, 'worker-1')
@@ -481,6 +623,93 @@ test('explore_record_finding 写 confirmed 节点 + pending 业务行（severity
   const finished = await callTool(definitions, 'explore_finish_work', { intentId, outcome: 'done' })
   assert.equal(finished.state, 'done')
   assert.equal(store.getNode(intentId).state, 'done')
+})
+
+test('explore_record_finding 的 summary 默认空、vulnclass 由 title 派生', async () => {
+  const { store, definitions } = setupTools()
+  const task = await makeTask(store)
+  const intentId = await makeRunningIntent(store, task.id, '检查上传接口')
+
+  // An ASCII title derives a slug.
+  const slugged = await callTool(definitions, 'explore_record_finding', {
+    taskId: task.id,
+    intentId,
+    title: 'SQL Injection in Uploads',
+    severity: 'high',
+    evidence: 'src/a.js:1',
+  })
+  const slugNode = store.getNode(slugged.findingId)
+  assert.equal(slugNode.payload.summary, '')
+  assert.equal(slugNode.payload.vulnclass, 'sql-injection-in-uploads')
+  const slugRow = store.getFindingRow(slugged.findingId)
+  assert.equal(slugRow.summary, '')
+  assert.equal(slugRow.vulnclass, 'sql-injection-in-uploads')
+
+  // A CJK title has no ASCII slug, so the class falls back to the title itself;
+  // neither field is left as an empty placeholder.
+  const cjk = await callTool(definitions, 'explore_record_finding', {
+    taskId: task.id,
+    intentId,
+    title: '上传未鉴权',
+    severity: 'critical',
+    evidence: 'src/b.js:2',
+    summary: '未校验会话',
+  })
+  const cjkNode = store.getNode(cjk.findingId)
+  assert.equal(cjkNode.payload.summary, '未校验会话')
+  assert.equal(cjkNode.payload.vulnclass, '上传未鉴权')
+  assert.equal(store.getFindingRow(cjk.findingId).summary, '未校验会话')
+  assert.equal(store.getFindingRow(cjk.findingId).vulnclass, '上传未鉴权')
+
+  // The synthesized row (no business row) reads both fields from the payload.
+  assert.equal(listFindings(store, task.id).length, 2)
+})
+
+test('explore_record_finding 业务行写失败：节点/边/锚点已在，可合成 pending', async () => {
+  const { store, definitions } = setupTools()
+  const task = await makeTask(store)
+  const intentId = await makeRunningIntent(store, task.id, '检查上传接口')
+  const original = store.putFindingRow
+  store.putFindingRow = async () => {
+    throw new Error('findings table unavailable')
+  }
+
+  await assert.rejects(
+    () => callTool(definitions, 'explore_record_finding', {
+      taskId: task.id,
+      intentId,
+      title: '上传未鉴权',
+      severity: 'high',
+      evidence: 'src/api/uploads.js:20',
+      entities: JSON.stringify([{ kind: 'file', key: 'src/api/uploads.js' }]),
+    }),
+    /findings table unavailable/,
+  )
+  store.putFindingRow = original
+
+  // Ownership landed before the row, so the failure leaves a valid legacy
+  // finding rather than an unowned node.
+  const findingNode = store.listNodes(task.id).find((node) => node.kind === 'finding')
+  assert.ok(findingNode)
+  assert.equal(findingNode.state, 'confirmed')
+  assert.equal(findingNode.ownerIntentId, intentId)
+  assert.ok(store.listEdges(task.id).some((edge) => edge.relation === 'yields'
+    && edge.from === intentId
+    && edge.to === findingNode.id))
+  const entityIds = new Set(store.listEntities(task.id).map((entity) => entity.id))
+  const anchored = store.listEdges(task.id).filter((edge) => edge.relation === 'anchors'
+    && (edge.from === findingNode.id || edge.from === intentId)
+    && entityIds.has(edge.to))
+  assert.equal(anchored.length, 2)
+
+  // The business row is absent, and the read path synthesizes a pending one.
+  assert.equal(store.getFindingRow(findingNode.id), undefined)
+  const synthesized = listFindings(store, task.id)
+  assert.equal(synthesized.length, 1)
+  assert.equal(synthesized[0].id, findingNode.id)
+  assert.equal(synthesized[0].status, 'pending')
+  assert.equal(synthesized[0].name, '上传未鉴权')
+  assert.equal(synthesized[0].synthesized, true)
 })
 
 test('explore_record_finding 拒绝非 running intent，且不写业务行', async () => {
@@ -519,8 +748,9 @@ test('GET /findings：列表 200（query 过滤）、缺 taskId/非法过滤 400
   assert.equal(list.payload.findings.length, 1)
   assert.equal(list.payload.findings[0].id, node.id)
   assert.equal(list.payload.findings[0].status, 'pending')
-  // `report` is detail-only.
+  // `report` and the internal `synthesized` marker are detail-only.
   assert.equal(list.payload.findings[0].report, undefined)
+  assert.equal(list.payload.findings[0].synthesized, undefined)
 
   const filtered = await callFindings(routes, { query: `?taskId=${task.id}&severity=high` })
   assert.equal(filtered.status, 200)
@@ -538,6 +768,8 @@ test('GET /findings：列表 200（query 过滤）、缺 taskId/非法过滤 400
   assert.equal(detail.payload.finding.id, node.id)
   assert.equal(detail.payload.finding.report, '')
   assert.equal(detail.payload.finding.status, 'pending')
+  // Detail keeps the read-time marker: this row was derived from the node.
+  assert.equal(detail.payload.finding.synthesized, true)
   assert.equal((await callFindings(routes, { query: '?id=finding_missing' })).status, 404)
 
   dispose()
@@ -570,6 +802,8 @@ test('PATCH /findings：200 改状态；400 非法状态/缺 id/多余字段；4
 
   const detail = await callFindings(routes, { query: `?id=${node.id}` })
   assert.equal(detail.payload.finding.status, 'fixed')
+  // The row is now persisted, so the read-time marker is gone.
+  assert.equal(detail.payload.finding.synthesized, undefined)
 
   // The materialized row is what the list filters on now.
   const fixed = await callFindings(routes, { query: `?taskId=${task.id}&status=fixed` })

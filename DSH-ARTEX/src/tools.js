@@ -134,6 +134,24 @@ async function anchor(store, taskId, nodeId, entityId) {
 }
 
 /**
+ * Derive one finding's `vulnclass` from its title. An ASCII title becomes a
+ * lowercase hyphen slug; a title with no ASCII alphanumerics (CJK, punctuation)
+ * keeps its original text, so the field is never an empty placeholder.
+ * @param {unknown} title - finding title.
+ * @returns {string} slug, or the trimmed title when no slug can be derived.
+ */
+function vulnclassOf(title) {
+  const text = String(title ?? '').trim()
+  const slug = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/g, '')
+  return slug || text
+}
+
+/**
  * Register every kernel tool on the plugin context.
  * @param {object} state - plugin state from `apply`.
  */
@@ -706,6 +724,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         title: str('Short finding title.'),
         severity: str('Severity from the profile scale: critical, high, medium, low or info.'),
         evidence: str('Evidence: path:line, command output, or citation.'),
+        summary: str('Optional one-line summary; defaults to an empty string.'),
         entities: str('JSON array of { kind, key, attrs? } to register and anchor.'),
       }, ['taskId', 'intentId', 'title', 'severity', 'evidence']),
       output: textOutput(),
@@ -723,6 +742,8 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         if (Array.isArray(profile.findingSeverity) && !profile.findingSeverity.includes(severity)) {
           return dump({ recorded: false, error: `severity must be one of ${profile.findingSeverity.join(', ')}` })
         }
+        const summary = typeof args.summary === 'string' ? args.summary.trim() : ''
+        const vulnclass = vulnclassOf(args.title)
         const index = entityIndex(store, task.id)
         const specs = parseJson(args.entities, [])
         const entityIds = []
@@ -740,7 +761,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           ownerIntentId: intent.id,
           payload: {
             title: args.title,
+            vulnclass,
             severity,
+            summary,
             evidence: args.evidence ?? null,
             entityIds,
           },
@@ -749,19 +772,10 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         // a reader holding only the node can find its business row.
         node.payload = { ...node.payload, findingId: node.id }
         await store.putNode(node)
-        // Node first, row second: a failed row write leaves a valid legacy
-        // finding that findings.js still reads by synthesizing `pending`.
-        await putFinding(store, {
-          id: node.id,
-          nodeId: node.id,
-          taskId: task.id,
-          name: args.title,
-          severity,
-          summary: '',
-          evidence: args.evidence ?? '',
-          assetIds: entityIds,
-          worker: exec?.agent?.id ?? null,
-        })
+        // Ownership before payload: the yields edge and the anchors are what
+        // make this node a readable legacy finding. Writing the business row
+        // last means a failed row write leaves a valid `pending` legacy finding
+        // (node + edge + anchors) instead of an unowned node.
         await store.putEdge({
           id: newId('edge'),
           taskId: task.id,
@@ -774,6 +788,18 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           await anchor(store, task.id, node.id, entityId)
           await anchor(store, task.id, intent.id, entityId)
         }
+        await putFinding(store, {
+          id: node.id,
+          nodeId: node.id,
+          taskId: task.id,
+          name: args.title,
+          vulnclass,
+          severity,
+          summary,
+          evidence: args.evidence ?? '',
+          assetIds: entityIds,
+          worker: exec?.agent?.id ?? null,
+        })
         return dump({ recorded: true, findingId: node.id, entities: entityIds })
       },
     },

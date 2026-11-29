@@ -121,7 +121,7 @@
 | `GET /api/tasks` | 历史任务摘要（已有） |
 | `GET /api/snapshot` | 图/面板（已有） |
 
-所有写操作需 commander 或显式角色；未知 id → 404；非合法状态 → 409。实现上 `webServer.register` 使用固定路径 + query 参数（如 `/api/findings?id=`），避免动态路由；上表的 `:id` 只是语义写法。
+所有写操作需 commander 或显式角色；未知 id → 404；非法输入（非法状态值、缺字段、多余字段）→ 400。状态码只有两档：400（非法输入）/404（未知）。实现上 `webServer.register` 使用固定路径 + query 参数（如 `/api/findings?id=`），避免动态路由；上表的 `:id` 只是语义写法。
 
 ## 4. UI 信息架构
 

@@ -6,7 +6,9 @@
  * Reads are lazy. A finding node written before the business table existed has
  * no row, so {@link getFinding}/{@link listFindings} synthesize one from the
  * node payload without writing anything; a row is only persisted by an actual
- * mutation (`putFinding`/`setFindingStatus`).
+ * mutation (`putFinding`/`setFindingStatus`). A synthesized record carries the
+ * internal `synthesized` marker; like `report`, it is a detail-view field and
+ * is stripped from the list response (see `readFindings` in `plugin.js`).
  */
 import { nowIso } from './model.js'
 import { STATUS } from './status.js'
@@ -90,6 +92,9 @@ function isFindingNode(node) {
  * existed. The default `pending` status matches a freshly reported finding, and
  * `synthesized: true` marks the record as derived (it is never persisted with
  * that marker).
+ *
+ * A legacy node's `state: 'done'` is folded to `confirmed` by
+ * `model.normalizeNode`, so the same node can also prove a goal.
  * @param {object} node - finding node.
  * @returns {object} read-only business row.
  */
@@ -157,6 +162,11 @@ export function listFindings(store, taskId, filters = {}) {
  * Insert or update one business row. Defaults fill a fresh report; on update
  * the stored row is the base, so omitting `status` keeps the current one and
  * `createdAt` never moves. `id` is the finding id and normally the node id.
+ *
+ * The merge is deliberately narrow: only **defined** values are applied, so an
+ * explicit `undefined` means "not supplied" and neither clears a stored field
+ * nor overwrites a default. `id`/`taskId` are identity — `taskId` may be
+ * filled once on a row that has none, but never moved to another task.
  * @param {object} store - kernel store.
  * @param {object} finding - business fields (spec §2.3) plus `id`/`taskId`.
  * @returns {Promise<object>} persisted row.
@@ -171,6 +181,19 @@ export async function putFinding(store, finding) {
     throw new FindingError('invalid_status', `invalid finding status: ${finding.status}`)
   }
   const existing = store.getFindingRow(id) ?? null
+  // `Object.entries` reports a key even when its value is `undefined`, so an
+  // explicit `undefined` is dropped here instead of being spread over a stored
+  // value or a default.
+  const supplied = {}
+  for (const [key, value] of Object.entries(finding)) {
+    if (value !== undefined) supplied[key] = value
+  }
+  if (existing?.taskId != null && supplied.taskId != null && supplied.taskId !== existing.taskId) {
+    throw new FindingError(
+      'invalid_finding',
+      `finding ${id} belongs to task ${existing.taskId}; taskId cannot be changed`,
+    )
+  }
   const row = {
     taskId: null,
     nodeId: null,
@@ -186,12 +209,14 @@ export async function putFinding(store, finding) {
     status: 'pending',
     statusChangedBy: null,
     ...(existing ?? {}),
-    ...finding,
+    ...supplied,
     id,
-    nodeId: finding.nodeId ?? existing?.nodeId ?? null,
-    assetIds: asStringArray(finding.assetIds ?? existing?.assetIds),
+    // Identity: the stored owner wins, and a row with no task may be claimed once.
+    taskId: existing?.taskId ?? supplied.taskId ?? null,
+    nodeId: supplied.nodeId ?? existing?.nodeId ?? null,
+    assetIds: asStringArray(supplied.assetIds ?? existing?.assetIds),
     // Creation time is stable across updates: a caller may not rewrite it.
-    createdAt: existing?.createdAt ?? finding.createdAt ?? nowIso(),
+    createdAt: existing?.createdAt ?? supplied.createdAt ?? nowIso(),
     updatedAt: nowIso(),
   }
   // The marker only exists on read-time records and must never be stored.

@@ -16,7 +16,7 @@
 - 存储域固定 `dsh_explore`；新表只能新增，不改旧表主键。
 - 状态词与中文标签以 spec §2 为准；`rose` 仅用于 critical。
 - 所有新路由固定路径 + query 参数（`/api/findings?id=`），不改用动态路由。
-- 写操作必须 commander/worker/planner 角色校验；未知 id 404，非法状态 409。
+- 写操作必须 commander/worker/planner 角色校验；未知 id 404，非法输入 400（与 spec §3 一致）。
 - 旧数据读时归一：缺字段按默认值处理，不批量改写。
 - 版本目标 0.6.0；每个任务结束必须能通过 `node --check` 与 `npm test`。
 

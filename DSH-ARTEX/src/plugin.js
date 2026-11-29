@@ -548,6 +548,10 @@ function readFindings(store, url) {
   if (id) {
     const finding = getFinding(store, id)
     if (!finding) throw httpError(404, `unknown finding ${id}`)
+    // The detail view keeps the two internal fields: `report` is the Markdown
+    // body (spec §3 makes it detail-only), and `synthesized: true` is a
+    // read-time marker meaning the record was derived from a legacy finding
+    // node and has no persisted business row yet.
     return { finding }
   }
   const taskId = (url.searchParams.get('taskId') ?? '').trim()
@@ -560,10 +564,10 @@ function readFindings(store, url) {
   if (severity && !isFindingSeverity(severity)) {
     throw httpError(400, `severity must be one of ${FINDING_SEVERITIES.join(', ')}`)
   }
-  // The Markdown `report` belongs to the detail view only (spec §3); the list
-  // stays bounded even after report generation fills it in.
+  // `report` and the internal `synthesized` marker belong to the detail view
+  // only (spec §3); the list stays bounded and exposes no read-time marker.
   const findings = listFindings(store, taskId, { status, severity }).map((finding) => {
-    const { report: _report, ...rest } = finding
+    const { report: _report, synthesized: _synthesized, ...rest } = finding
     return rest
   })
   return { findings }
