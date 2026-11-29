@@ -453,10 +453,12 @@ export function apply(ctx, config) {
       },
     }), 'dsh-explore: task list route')
 
-    // ── assets: scope-backed inventory (GET) and scope registration (POST) ─
+    // ── assets: scope-backed inventory (GET), scope registration (POST) and
+    //    scope detachment (DELETE) ─────────────────────────────────────────
     // `webServer.register` rejects a duplicate `(kind, path)`, so the read and
-    // the write share this one `handler` route; the POST branch reuses the same
-    // origin/content-type gate as the other write routes.
+    // the writes share this one `handler` route; both write branches reuse the
+    // same origin gate as the other write routes (DELETE has no JSON body, so it
+    // skips the content-type part of the gate).
     scoped.effect(() => scoped.webServer.register({
       kind: 'exact',
       path: '/dsh-explore/api/assets',
@@ -473,7 +475,13 @@ export function apply(ctx, config) {
             ))
             return
           }
-          response.setHeader('allow', 'GET, HEAD, POST')
+          if (request.method === 'DELETE') {
+            const url = new URL(request.url, 'http://127.0.0.1')
+            assertWriteOrigin(request, { requireJsonContentType: false })
+            sendJson(response, 200, await applyAssetDelete(state, await state.storePromise, url))
+            return
+          }
+          response.setHeader('allow', 'GET, HEAD, POST, DELETE')
           sendJson(response, 405, { error: 'method not allowed' })
         } catch (error) {
           sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
@@ -838,9 +846,11 @@ function readJsonBody(request) {
  * principal on a loopback route, so it only rejects requests a browser marks
  * as cross-site, sends with a foreign Origin, or fails to type as JSON.
  * @param {import('node:http').IncomingMessage} request - request.
+ * @param {{requireJsonContentType?: boolean}} [options] - DELETE carries no JSON
+ *   body, so it checks only the origin/site part of the gate.
  * @returns {void}
  */
-function assertWriteOrigin(request) {
+function assertWriteOrigin(request, options = {}) {
   const header = (name) => {
     const value = request.headers?.[name]
     return Array.isArray(value) ? value[0] : value
@@ -862,6 +872,7 @@ function assertWriteOrigin(request) {
       throw httpError(403, 'cross-origin write rejected')
     }
   }
+  if (options.requireJsonContentType === false) return
   const contentType = String(header('content-type') ?? '').split(';')[0].trim().toLowerCase()
   if (contentType !== 'application/json') {
     throw httpError(403, 'content-type must be application/json')
@@ -1033,6 +1044,23 @@ function readFindings(store, url) {
 }
 
 /**
+ * Validate one entity kind against the profile vocabulary. A missing/empty kind
+ * is left to the caller (the write path answers “kind is required”); a profile
+ * without an `entityKinds` table accepts any kind rather than guessing one.
+ * @param {object|null|undefined} profile - active profile.
+ * @param {string} kind - candidate entity kind.
+ * @returns {void}
+ */
+function assertAssetKind(profile, kind) {
+  if (typeof kind !== 'string' || kind === '') return
+  const knownKinds = Object.keys(profile?.entityKinds ?? {})
+  if (knownKinds.length === 0) return
+  if (!knownKinds.includes(kind)) {
+    throw httpError(400, `kind must be one of ${knownKinds.join(', ')}`)
+  }
+}
+
+/**
  * Read one assets query into its JSON payload.
  *
  * The list is the task-scoped entity table enriched with the coverage facts the
@@ -1048,10 +1076,7 @@ function readAssets(store, url) {
   const { task, profile } = taskContextFromQuery(store, url)
   const kindFilter = (url.searchParams.get('kind') ?? '').trim()
   const coverageFilter = (url.searchParams.get('coverage') ?? '').trim()
-  const knownKinds = Object.keys(profile?.entityKinds ?? {})
-  if (kindFilter && knownKinds.length > 0 && !knownKinds.includes(kindFilter)) {
-    throw httpError(400, `kind must be one of ${knownKinds.join(', ')}`)
-  }
+  assertAssetKind(profile, kindFilter)
   if (coverageFilter && !ASSET_COVERAGE_FILTERS.includes(coverageFilter)) {
     throw httpError(400, `coverage must be one of ${ASSET_COVERAGE_FILTERS.join(', ')}`)
   }
@@ -1084,23 +1109,53 @@ function readAssets(store, url) {
 
 /**
  * Apply one assets write body: `add` registers the range entry and ensures the
- * entity exists, `remove` only unmaps the scope entry (the entity, its anchors
- * and its history stay). Both delegate to the Task 1 scope implementation so the
- * normalization/notification rules have a single owner.
+ * entity exists, `remove`/`delete` only unmaps the scope entry (the entity, its
+ * anchors and its history stay). Both delegate to the Task 1 scope
+ * implementation so the normalization/notification rules have a single owner.
+ * `kind` is validated against the profile vocabulary exactly like the GET
+ * filter, so a typo is a 400 here too.
  * @param {object} state - plugin state.
  * @param {object} store - kernel store.
  * @param {object} body - `{taskId, action, kind, key}`.
  * @returns {Promise<object>} JSON result.
  */
 async function applyAssetAction(state, store, body) {
-  const action = requireAction(body.action, ['add', 'remove'])
+  const action = requireAction(body.action, ['add', 'remove', 'delete'])
+  const task = requireTask(store, body.taskId)
+  const kind = typeof body.kind === 'string' ? body.kind.trim() : ''
+  assertAssetKind(PROFILES[task.profile] ?? null, kind)
   const result = await applyScopeAction(state, store, {
-    taskId: body.taskId,
+    taskId: task.id,
     action: action === 'add' ? 'add' : 'delete',
     kind: body.kind,
     key: body.key,
   })
   return { ok: true, action, scope: result.scope, entityId: result.entityId }
+}
+
+/**
+ * Apply one assets DELETE: resolve the entity by id, unmap its scope entry and
+ * keep the entity itself. The task is derived from the entity, so a caller that
+ * only knows the asset id can detach it; a supplied `taskId` must match.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL (`id` required, `taskId` optional).
+ * @returns {Promise<object>} JSON result.
+ */
+async function applyAssetDelete(state, store, url) {
+  const id = (url.searchParams.get('id') ?? '').trim()
+  if (!id) throw httpError(400, 'id is required')
+  const entity = store.getEntity(id)
+  if (!entity) throw httpError(404, `unknown asset ${id}`)
+  const taskId = (url.searchParams.get('taskId') ?? '').trim()
+  if (taskId && taskId !== entity.taskId) throw httpError(404, `unknown asset ${id}`)
+  const result = await applyScopeAction(state, store, {
+    taskId: entity.taskId,
+    action: 'delete',
+    kind: entity.kind,
+    key: entity.key,
+  })
+  return { ok: true, action: 'delete', scope: result.scope, entityId: result.entityId }
 }
 
 /**

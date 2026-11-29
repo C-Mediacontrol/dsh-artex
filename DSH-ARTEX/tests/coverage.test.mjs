@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events'
 import { createMemoryStore } from '../src/store.js'
 import { buildEntity, buildNode, buildTask, newId } from '../src/model.js'
 import { assetCoverageIndex, coverageGraph, taskCoverage } from '../src/coverage.js'
+import { snapshotOf } from '../src/snapshot.js'
 import { apply } from '../src/plugin.js'
 import { codeAuditProfile } from '../src/profiles/code-audit.js'
 import { docResearchProfile } from '../src/profiles/doc-research.js'
@@ -305,6 +306,71 @@ test('taskCoverage：scope 行没有对应实体时不计入分母，pct 仍为 
   assert.equal(empty.pct, null)
 })
 
+test('taskCoverage：scopeRows 按 kind+key 去重，与 scopeIndex 口径一致', async () => {
+  const store = await createMemoryStore()
+  // Legacy data can repeat an identity (an older writer skipped the dedupe).
+  const task = makeTask({ scope: [
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'b.js' },
+  ] })
+  await seedEntity(store, task.id, 'file', 'a.js')
+  await seedEntity(store, task.id, 'file', 'b.js')
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(cov.scopeRows, 2)
+  assert.equal(cov.denominator, 2)
+  assert.equal(cov.byKind[0].total, 2)
+
+  // The same kind under another spelling is a different identity; normalization
+  // is the writer's job (applyScopeAction), not the coverage reader's.
+  const spelledTask = makeTask({ scope: [
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: './a.js' },
+  ] })
+  await seedEntity(store, spelledTask.id, 'file', 'a.js')
+  const spelled = taskCoverage(store, spelledTask, codeAuditProfile)
+  assert.equal(spelled.scopeRows, 2)
+  assert.equal(spelled.denominator, 1)
+})
+
+test('snapshotOf：coverage 与 taskCoverage 同源，并保留 UI 旧字段', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'b.js' },
+  ] })
+  const a = await seedEntity(store, task.id, 'file', 'a.js')
+  await seedEntity(store, task.id, 'file', 'b.js')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  const snap = snapshotOf(store, task, codeAuditProfile)
+  assert.equal(snap.coverage.covered, cov.tested)
+  assert.equal(snap.coverage.total, cov.denominator)
+  assert.equal(snap.coverage.unit, 'file')
+  assert.equal(snap.coverage.pct, 0.5)
+  // `ratio` stays for the current panel; it is the same source value.
+  assert.equal(snap.coverage.ratio, cov.pct)
+  assert.equal(snap.coverage.scopeRows, 2)
+  assert.deepEqual(snap.coverage.byKind, cov.byKind)
+  // The panel reads covered/total/unit directly.
+  assert.equal(`${snap.coverage.covered} / ${snap.coverage.total} ${snap.coverage.unit}`, '1 / 2 file')
+
+  // Empty scope: both projections report N/A (pct null) instead of 0% or 100%.
+  const emptyTask = makeTask({ scope: [] })
+  await seedEntity(store, emptyTask.id, 'file', 'a.js')
+  const emptyCov = taskCoverage(store, emptyTask, codeAuditProfile)
+  const emptySnap = snapshotOf(store, emptyTask, codeAuditProfile)
+  assert.equal(emptyCov.pct, null)
+  assert.equal(emptySnap.coverage.pct, null)
+  assert.equal(emptySnap.coverage.ratio, null)
+  assert.equal(emptySnap.coverage.covered, 0)
+  assert.equal(emptySnap.coverage.total, 0)
+})
+
 test('taskCoverage：byKind 按 profile order 排序并带 label/icon/总数/已测', async () => {
   const store = await createMemoryStore()
   const task = makeTask({ scope: [
@@ -428,9 +494,14 @@ test('coverageGraph：同 kind 超过 20 个生成 fold 节点，边改指向 fo
   const fold = graph.nodes.find((node) => node.kind === 'fold')
   assert.ok(fold, 'missing fold node')
   assert.equal(fold.id, 'fold:file')
+  // Fold contract: kind marker + original kind + memberCount + label.
+  assert.equal(fold.kind, 'fold')
+  assert.equal(fold.originalKind, 'file')
+  assert.equal(fold.memberCount, 5)
   assert.equal(fold.label, '还有 5 个文件')
   assert.equal(fold.count, 5)
   assert.equal(fold.members.length, 5)
+  assert.equal(fold.memberCount, fold.members.length)
   assert.equal(fold.inScope, false)
   assert.equal(fold.tested, true)
   assert.equal(fold.anchorCount, 1)
@@ -451,6 +522,40 @@ test('coverageGraph：同 kind 超过 20 个生成 fold 节点，边改指向 fo
   assert.equal(toFold[0].from, src.id)
   assert.equal(graph.edges.length, 21)
   assert.ok(graph.edges.every((edge) => edge.from === src.id))
+
+  // No parentId may point at a folded (invisible) entity.
+  assert.ok(!graph.nodes.some((node) => fold.members.includes(node.parentId)))
+})
+
+test('coverageGraph：可见节点的父被折叠时 parentId 重写为 fold id，无悬空父引用', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask()
+  // 21 dirs: d00..d19 stay visible, d20 folds. Its child file stays visible
+  // (only one file), so the child's parentId must be rewritten.
+  const dirs = []
+  for (let index = 0; index < 21; index += 1) {
+    dirs.push(await seedEntity(store, task.id, 'dir', `d${String(index).padStart(2, '0')}`))
+  }
+  const child = await seedEntity(store, task.id, 'file', 'd20/a.js')
+
+  const graph = coverageGraph(store, task, codeAuditProfile)
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]))
+  const fold = byId.get('fold:dir')
+  assert.ok(fold, 'missing dir fold node')
+  assert.equal(fold.originalKind, 'dir')
+  assert.equal(fold.memberCount, 1)
+  assert.ok(fold.members.includes(dirs[20].id))
+
+  // The visible child points at the fold node, never at the hidden dir.
+  assert.equal(byId.get(child.id).parentId, 'fold:dir')
+  // Every parentId resolves to a node in `nodes`.
+  for (const node of graph.nodes) {
+    if (node.parentId === null) continue
+    assert.ok(byId.has(node.parentId), `${node.id} points at missing parent ${node.parentId}`)
+    assert.ok(!fold.members.includes(node.parentId), `${node.id} still points at a folded entity`)
+  }
+  const contains = graph.edges.map((edge) => `${edge.from}>${edge.to}`)
+  assert.deepEqual(contains, ['fold:dir>' + child.id])
 })
 
 test('coverageGraph：恰好 20 个同 kind 不折叠', async () => {
@@ -630,9 +735,34 @@ test('POST /assets：add 登记 scope 并建实体，remove 只移出 scope 保�
     method: 'POST',
     body: { taskId: task.id, action: 'remove', kind: 'file', key: 'src/x.js' },
   })).status, 404)
+
+  // `delete` is the Task 1 scope spelling of the same removal.
   assert.equal((await call(routes, ASSETS, {
     method: 'POST',
-    body: { taskId: task.id, action: 'delete', kind: 'file', key: 'x.js' },
+    body: { taskId: task.id, action: 'add', kind: 'file', key: 'src/x.js' },
+  })).status, 200)
+  const deleted = await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'delete', kind: 'file', key: 'src/x.js' },
+  })
+  assert.equal(deleted.status, 200)
+  assert.equal(deleted.payload.action, 'delete')
+  assert.deepEqual(deleted.payload.scope, [])
+  assert.equal(deleted.payload.entityId, added.payload.entityId)
+  assert.ok(domain.table('entities').get(added.payload.entityId))
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'delete', kind: 'file', key: 'src/x.js' },
+  })).status, 404)
+
+  // Invalid kind in the body is a 400, symmetric with the GET filter.
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', kind: 'bogus', key: 'x.js' },
+  })).status, 400)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'delete', kind: 'bogus', key: 'x.js' },
   })).status, 400)
   assert.equal((await call(routes, ASSETS, {
     method: 'POST',
@@ -661,9 +791,70 @@ test('POST /assets：add 登记 scope 并建实体，remove 只移出 scope 保�
     headers: { origin: 'http://evil.example' },
   })).status, 403)
 
-  const notAllowed = await call(routes, ASSETS, { method: 'DELETE' })
+  const notAllowed = await call(routes, ASSETS, { method: 'PUT' })
   assert.equal(notAllowed.status, 405)
-  assert.equal(notAllowed.headers.allow, 'GET, HEAD, POST')
+  assert.equal(notAllowed.headers.allow, 'GET, HEAD, POST, DELETE')
+})
+
+test('DELETE /assets：按实体 id 移出 scope、保留实体，200/400/404/405', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain, { scope: [
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'b.js' },
+  ] })
+  const a = insertEntity(domain, task.id, 'file', 'a.js')
+  const b = insertEntity(domain, task.id, 'file', 'b.js')
+  const c = insertEntity(domain, task.id, 'file', 'c.js')
+
+  const removed = await call(routes, `${ASSETS}?id=${a.id}`, { method: 'DELETE' })
+  assert.equal(removed.status, 200)
+  assert.equal(removed.payload.ok, true)
+  assert.equal(removed.payload.action, 'delete')
+  assert.equal(removed.payload.entityId, a.id)
+  assert.deepEqual(removed.payload.scope, [{ kind: 'file', key: 'b.js' }])
+  // Only the scope mapping is gone; the entity and its history stay.
+  assert.ok(domain.table('entities').get(a.id))
+  const listed = await call(routes, `${ASSETS}?taskId=${task.id}`)
+  assert.equal(listed.payload.total, 3)
+  const row = listed.payload.assets.find((asset) => asset.id === a.id)
+  assert.equal(row.inScope, false)
+  assert.equal(row.coverage, 'out-of-scope')
+
+  // A second DELETE no longer matches a scope row.
+  assert.equal((await call(routes, `${ASSETS}?id=${a.id}`, { method: 'DELETE' })).status, 404)
+  // Missing id / unknown entity / other task / out-of-scope entity.
+  assert.equal((await call(routes, ASSETS, { method: 'DELETE' })).status, 400)
+  assert.equal((await call(routes, `${ASSETS}?id=asset_missing`, { method: 'DELETE' })).status, 404)
+  const otherTask = insertTask(domain)
+  assert.equal((await call(routes, `${ASSETS}?id=${b.id}&taskId=${otherTask.id}`, { method: 'DELETE' })).status, 404)
+  assert.equal((await call(routes, `${ASSETS}?id=${c.id}`, { method: 'DELETE' })).status, 404)
+  // Cross-site DELETE is still rejected by the origin gate (no JSON body needed).
+  assert.equal((await call(routes, `${ASSETS}?id=${b.id}`, {
+    method: 'DELETE',
+    headers: { 'sec-fetch-site': 'cross-site' },
+  })).status, 403)
+
+  // Supplying the owning taskId is accepted, and the task is derived otherwise.
+  const viaTask = await call(routes, `${ASSETS}?id=${b.id}&taskId=${task.id}`, { method: 'DELETE' })
+  assert.equal(viaTask.status, 200)
+  assert.deepEqual(viaTask.payload.scope, [])
+
+  // DELETE has no JSON body, so a browser's non-JSON content-type still passes
+  // the origin gate (only the cross-site/origin checks apply).
+  await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', kind: 'file', key: 'b.js' },
+  })
+  const plainContentType = await call(routes, `${ASSETS}?id=${b.id}`, {
+    method: 'DELETE',
+    headers: { 'content-type': 'text/plain' },
+  })
+  assert.equal(plainContentType.status, 200)
+  assert.deepEqual(plainContentType.payload.scope, [])
+
+  const notAllowed = await call(routes, ASSETS, { method: 'PATCH' })
+  assert.equal(notAllowed.status, 405)
+  assert.equal(notAllowed.headers.allow, 'GET, HEAD, POST, DELETE')
 })
 
 test('GET /coverage 与 /coverage-graph：200 口径、400 缺参、404 未知任务', async () => {

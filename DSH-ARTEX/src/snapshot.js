@@ -1,6 +1,7 @@
 /** Compact task snapshot shared by the panel route and future report output. */
 import { isObservationFact } from './model.js'
 import { resolveTaskStatus } from './task-status.js'
+import { taskCoverage } from './coverage.js'
 
 /**
  * Graph goal states projected onto the shared status vocabulary. The graph
@@ -27,22 +28,9 @@ export function snapshotOf(store, task, profile, options = {}) {
   const pick = (kind) => nodes.filter((node) => node.kind === kind)
   const entities = store.listEntities(task.id)
   const edges = store.listEdges(task.id)
-  const doneIntents = new Set(
-    pick('intent').filter((node) => node.state === 'done').map((node) => node.id),
-  )
-  const nodeById = new Map(nodes.map((node) => [node.id, node]))
-  const covered = new Set()
-  for (const edge of edges) {
-    if (edge.relation !== 'anchors') continue
-    const source = nodeById.get(edge.from)
-    const counted = doneIntents.has(edge.from)
-      || (source?.ownerIntentId !== undefined && doneIntents.has(source.ownerIntentId))
-    if (!counted) continue
-    covered.add(edge.to)
-  }
-  const unit = profile?.coverageUnit ?? 'file'
-  const units = entities.filter((entity) => entity.kind === unit)
-  const coveredUnits = units.filter((entity) => covered.has(entity.id))
+  // Coverage is the same projection `/api/coverage` serves: one denominator
+  // definition (scope-backed) keeps the panel, the report and the API honest.
+  const coverage = taskCoverage(store, task, profile)
 
   return {
     task: {
@@ -80,10 +68,16 @@ export function snapshotOf(store, task, profile, options = {}) {
       entities: entities.length,
     },
     coverage: {
-      unit,
-      total: units.length,
-      covered: coveredUnits.length,
-      ratio: units.length === 0 ? 0 : Number((coveredUnits.length / units.length).toFixed(3)),
+      // UI contract: `covered`/`total`/`unit`/`ratio` are the fields the panel
+      // already reads; `pct` is the null-aware replacement (N/A when the scope
+      // is empty), and `scopeRows`/`byKind` mirror `/api/coverage` verbatim.
+      covered: coverage.tested,
+      total: coverage.denominator,
+      unit: coverage.unit,
+      pct: coverage.pct,
+      ratio: coverage.pct,
+      scopeRows: coverage.scopeRows,
+      byKind: coverage.byKind,
     },
     intents: pick('intent')
       .slice(-20)

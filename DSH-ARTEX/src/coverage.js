@@ -168,7 +168,10 @@ export function assetCoverageIndex(store, task) {
 /**
  * Compute ARTEX-style asset coverage for one task.
  *
- * `scopeRows` is the raw count of declared scope entries (0 means “范围未锚定”);
+ * `scopeRows` is the number of distinct `kind`+`key` identities declared by
+ * `task.scope` (0 means “范围未锚定”), deduplicated with exactly the same
+ * composite key `assetCoverageIndex` matches entities against, so a duplicated
+ * legacy row can never outnumber the identities the denominator can resolve.
  * `denominator` is the subset that resolved to real entities, so a scope row
  * without an entity never inflates the denominator. `implicit` counts task
  * entities that were discovered but never explicitly registered in scope — they
@@ -223,7 +226,7 @@ export function taskCoverage(store, task, profile) {
   })
 
   return {
-    scopeRows: scopeRowsOf(task).length,
+    scopeRows: scopeIndex(task).size,
     implicit: entities.filter((entity) => !inScope.has(entity.id)).length,
     denominator,
     tested: testedInScope,
@@ -306,7 +309,8 @@ function resolveParentId(entity, profile, byStoreKey, byId) {
  *
  * Folded entities disappear from `nodes` (their ids remain in the fold node's
  * `members`); every edge that touched one of them is rewired to the fold node,
- * so the graph never carries dangling endpoints.
+ * and every `parentId` that named one is rewritten to its fold id, so the graph
+ * never carries dangling endpoints or parent references.
  * @param {object} store - kernel store.
  * @param {object|null|undefined} task - task record.
  * @param {object|null|undefined} profile - active profile.
@@ -357,9 +361,14 @@ export function coverageGraph(store, task, profile) {
       for (const entity of hidden) foldForEntity.set(entity.id, foldId)
       nodes.push({
         id: foldId,
+        // A fold node is a synthetic node: `kind` is the fold marker, while
+        // `originalKind` keeps the kind it stands for. `memberCount` mirrors
+        // `members.length`; `count` is the same number under its Task-7 alias.
         kind: 'fold',
+        originalKind: kind,
         key: null,
         label: `还有 ${hidden.length} 个${kindLabel(profile, kind)}`,
+        memberCount: memberIds.length,
         count: hidden.length,
         members: memberIds,
         inScope: hidden.some((entity) => inScope.has(entity.id)),
@@ -379,6 +388,15 @@ export function coverageGraph(store, task, profile) {
       testedCount: items.filter((entity) => tested.has(entity.id)).length,
       folded: hidden.length,
     })
+  }
+
+  // Folds are only known once every kind has been walked (a node of an earlier
+  // kind can have a parent of a later, folded kind). Rewrite every `parentId`
+  // through the fold map so no node points at an entity that is not in `nodes`;
+  // the fold node itself becomes the parent of the visible children it hides.
+  for (const node of nodes) {
+    const foldId = foldForEntity.get(node.parentId)
+    if (foldId) node.parentId = foldId
   }
 
   const edges = []
