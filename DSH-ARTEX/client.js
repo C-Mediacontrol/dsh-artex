@@ -7727,6 +7727,177 @@ window.__ModuleLoader__.load({
       document.head.appendChild(style)
     }
 
+    /**
+     * First-run form for a session with no exploration task. Replaces the old
+     * "go type /explore start" instruction: target, goals, profile and the
+     * budget are ordinary form fields.
+     * @param {{sessionId: string, onCreated: Function}} props - session and refresh callback.
+     * @returns {object} panel.
+     */
+    function NewTaskPanel(props) {
+      const { sessionId, onCreated } = props
+      const [config, setConfig] = React.useState(null)
+      const [configError, setConfigError] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [form, setForm] = React.useState({
+        target: '',
+        description: '',
+        goals: '',
+        hints: '',
+        profile: 'code-audit',
+        rounds: 20,
+        intents: 50,
+        workers: 3,
+        wallclockHours: 2,
+      })
+      const update = (key, value) => setForm((current) => ({ ...current, [key]: value }))
+      React.useEffect(() => {
+        let alive = true
+        requestJson('/dsh-explore/api/task-config?sessionId=' + encodeURIComponent(sessionId))
+          .then((payload) => {
+            if (!alive) return
+            setConfig(payload)
+            setForm((current) => ({
+              ...current,
+              target: current.target || payload?.cwd || '',
+              profile: payload?.profiles?.[0]?.id ?? current.profile,
+              rounds: payload?.defaults?.rounds ?? current.rounds,
+              intents: payload?.defaults?.intents ?? current.intents,
+              workers: Math.max(2, payload?.defaults?.workers ?? current.workers),
+              wallclockHours: Math.max(1, Math.round((payload?.defaults?.wallclockMs ?? 7200000) / 3600000)),
+            }))
+          })
+          .catch((exc) => { if (alive) setConfigError(String(exc?.message ?? exc)) })
+        return () => { alive = false }
+      }, [sessionId])
+
+      const submit = async () => {
+        if (busy) return
+        if (String(form.target).trim() === '') { setError('目标目录不能为空'); return }
+        setBusy(true)
+        setError('')
+        try {
+          const payload = await postJson('/dsh-explore/api/tasks/new', {
+            sessionId,
+            target: form.target,
+            description: form.description,
+            profile: form.profile,
+            goals: form.goals.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+            hints: form.hints.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+            rounds: Number(form.rounds),
+            intents: Number(form.intents),
+            workers: Number(form.workers),
+            wallclockMs: Math.max(1, Number(form.wallclockHours)) * 3600000,
+          })
+          await onCreated?.(payload)
+        } catch (exc) {
+          setError(exc?.message ?? String(exc))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const fieldStyle = {
+        width: '100%',
+        boxSizing: 'border-box',
+        border: '1px solid ' + line,
+        borderRadius: '7px',
+        background: raised,
+        color: ink,
+        padding: '7px 9px',
+        fontSize: '12px',
+        lineHeight: 1.5,
+      }
+      const labelStyle = { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11px', color: muted }
+      return h('div', {
+        style: {
+          height: '100%',
+          overflow: 'auto',
+          display: 'flex',
+          alignItems: 'flex-start',
+          justifyContent: 'center',
+          padding: '28px 20px 40px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', {
+        style: {
+          width: 'min(760px, 100%)',
+          border: '1px solid ' + line,
+          borderRadius: '12px',
+          background: raised,
+          padding: '18px 20px 20px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '12px',
+          boxShadow: '0 10px 30px rgba(0,0,0,0.06)',
+        },
+      },
+      h('div', null,
+        h('div', { style: { fontWeight: 700, fontSize: '15px', marginBottom: '3px' } }, '新建探索任务'),
+        h('div', { style: { color: muted, fontSize: '11.5px' } },
+          '配置会直接生效；创建后 planner 立即开始，不需要再输入命令。')),
+      configError ? h(InlineNotice, { tone: 'error' }, '读取默认配置失败：' + configError) : null,
+      h('label', { style: labelStyle }, '目标目录',
+        h(TextInput, {
+          value: form.target,
+          placeholder: '例如 F:\\stoneheart\\fix_project',
+          ariaLabel: '目标目录',
+          onChange: (value) => update('target', value),
+          style: fieldStyle,
+        })),
+      h('label', { style: labelStyle }, '任务描述（可选）',
+        h(TextInput, {
+          value: form.description,
+          placeholder: '一句话说明这次探索要交付什么',
+          ariaLabel: '任务描述',
+          onChange: (value) => update('description', value),
+          style: fieldStyle,
+        })),
+      h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' } },
+        h('label', { style: labelStyle }, '目标（每行一条）',
+          h('textarea', {
+            value: form.goals,
+            rows: 6,
+            placeholder: '例如：\n读完交接文档并产出范围规格\n产出 fork 差异表，逐类给证据',
+            'aria-label': '目标列表',
+            onChange: (event) => update('goals', event.target.value),
+            style: { ...fieldStyle, resize: 'vertical', fontFamily: 'inherit' },
+          })),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+          h('label', { style: labelStyle }, 'Profile',
+            h('select', {
+              value: form.profile,
+              'aria-label': 'Profile',
+              onChange: (event) => update('profile', event.target.value),
+              style: fieldStyle,
+            }, (config?.profiles ?? [{ id: 'code-audit', title: '代码审计' }, { id: 'doc-research', title: '文档调研' }])
+              .map((profile) => h('option', { key: profile.id, value: profile.id }, profile.title))),
+          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px' } },
+            h('label', { style: labelStyle }, '轮数',
+              h(TextInput, { value: String(form.rounds), ariaLabel: '轮数', onChange: (value) => update('rounds', value), style: fieldStyle })),
+            h('label', { style: labelStyle }, '意图上限',
+              h(TextInput, { value: String(form.intents), ariaLabel: '意图上限', onChange: (value) => update('intents', value), style: fieldStyle })),
+            h('label', { style: labelStyle }, '并发 Worker',
+              h(TextInput, { value: String(form.workers), ariaLabel: '并发 Worker', onChange: (value) => update('workers', value), style: fieldStyle })),
+            h('label', { style: labelStyle }, '墙钟上限（小时）',
+              h(TextInput, { value: String(form.wallclockHours), ariaLabel: '墙钟上限小时', onChange: (value) => update('wallclockHours', value), style: fieldStyle }))))),
+      h('label', { style: labelStyle }, '提示 / 约束（每行一条，可选）',
+        h('textarea', {
+          value: form.hints,
+          rows: 3,
+          placeholder: '例如：只读原版游戏目录\n新代码只写 cleanroom/',
+          'aria-label': '提示与约束',
+          onChange: (event) => update('hints', event.target.value),
+          style: { ...fieldStyle, resize: 'vertical', fontFamily: 'inherit' },
+        })),
+      error ? h(InlineNotice, { tone: 'error' }, error) : null,
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'flex-end' } },
+        h(ActionButton, { onClick: () => { void submit() }, disabled: busy, tone: 'primary' },
+          busy ? '创建中…' : '创建并开始探索')))))
+    }
+
     function ExploreView(props) {
       const { sessionId } = props
       // The host renders one conversation.view at a time, so mounting this
@@ -7833,11 +8004,10 @@ window.__ModuleLoader__.load({
           : h('div', { style: { padding: '16px', color: muted } }, '读取中…')
       }
       if (!snap.task) {
-        return h('div', { style: { padding: '24px', color: muted, fontSize: '13px' } },
-          h('div', { style: { marginBottom: '8px', color: ink, fontWeight: 600 } }, '探索引擎'),
-          h('div', null, '当前会话没有探索任务。'),
-          h('div', null, '在输入框执行 /explore start <目录> --goal "…" 创建任务。'),
-        )
+        return h(NewTaskPanel, {
+          sessionId,
+          onCreated: async () => { await reloadSnapshot() },
+        })
       }
 
       const task = snap.task

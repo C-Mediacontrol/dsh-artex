@@ -3,9 +3,9 @@ import { openStore } from './store.js'
 import { createEngine } from './engine.js'
 import { registerTools } from './tools.js'
 import { registerCommands, userMessage } from './commands.js'
-import { addGoalNode, reviveTask } from './taskops.js'
+import { addGoalNode, createTask, reviveTask } from './taskops.js'
 import { snapshotOf } from './snapshot.js'
-import { buildEntity, nowIso } from './model.js'
+import { buildEntity, clampInt, nowIso } from './model.js'
 import { isTerminal } from './task-status.js'
 import {
   FINDING_SEVERITIES,
@@ -439,6 +439,43 @@ export function apply(ctx, config) {
 
     scoped.effect(() => scoped.webServer.register({
       kind: 'exact',
+      path: '/dsh-explore/api/task-config',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          const sessionId = (url.searchParams.get('sessionId') ?? '').trim()
+          if (sessionId === '') throw httpError(400, 'sessionId is required')
+          const store = await state.storePromise
+          const agent = state.ctx?.agents?.get?.(sessionId) ?? null
+          let cwd = agent?.session?.cwd ?? null
+          try {
+            cwd = state.ctx?.workingDirectory?.get?.(agent?.session) ?? cwd
+          } catch {
+            // The agent's own session cwd is a sufficient fallback.
+          }
+          return jsonResponse(200, {
+            cwd,
+            hasTask: Boolean(store.taskForSession(sessionId)),
+            defaults: {
+              rounds: clampInt(state.settings?.maxRounds, 20, 1, 1000),
+              intents: clampInt(state.settings?.maxIntents, 50, 1, 10000),
+              workers: clampInt(state.settings?.workers, 1, 1, 16),
+              wallclockMs: clampInt(state.settings?.maxWallclockMs, 7200000, 1000, 86400000),
+            },
+            profiles: Object.entries(PROFILES).map(([id, profile]) => ({
+              id,
+              title: profile.title ?? id,
+              coverageUnit: profile.coverageUnit ?? null,
+            })),
+          })
+        } catch (error) {
+          return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: new task config route')
+
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
       path: '/dsh-explore/api/tasks',
       resource: async (request) => {
         try {
@@ -750,8 +787,7 @@ export function apply(ctx, config) {
       })
     })
 
-    // ── task-detail write routes ─────────────────────────────────────────
-    // The webserver serves `resource` routes for GET/HEAD only, so these
+    // ── task-detail write routes ─────────────────────────────────────────    // The webserver serves `resource` routes for GET/HEAD only, so these
     // mutations use `handler` routes and read the JSON body themselves.
     registerJsonPost(scoped, '/dsh-explore/api/goals', 'goals', async (body) => {
       const store = await state.storePromise
@@ -764,6 +800,10 @@ export function apply(ctx, config) {
     registerJsonPost(scoped, '/dsh-explore/api/scope', 'scope', async (body) => {
       const store = await state.storePromise
       return applyScopeAction(state, store, body)
+    })
+    registerJsonPost(scoped, '/dsh-explore/api/tasks/new', 'new task', async (body) => {
+      const store = await state.storePromise
+      return createTaskFromApi(state, store, body)
     })
   })
 
@@ -1689,6 +1729,80 @@ function notifyTask(ctx, task, text, form) {
  * @param {object} body - `{taskId, action, goalId?, text?}`.
  * @returns {Promise<object>} JSON result.
  */
+/** Trim a JSON array/string into non-empty strings. */
+function stringList(value) {
+  const list = Array.isArray(value) ? value : (typeof value === 'string' ? [value] : [])
+  return list.map((item) => String(item ?? '').trim()).filter(Boolean)
+}
+
+/**
+ * Create and start one exploration task from the interactive new-task form.
+ * The HTTP layer has no Agent, so the task session's live Agent is resolved by
+ * id; when it is not live the task is parked as `queued` instead of pretending
+ * a planner is running.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} body - `{sessionId,target,description,profile,goals,hints,rounds,intents,workers,wallclockMs,cwd}`.
+ * @returns {Promise<object>} `{ok,taskId,started,goals}`.
+ */
+async function createTaskFromApi(state, store, body = {}) {
+  const sessionId = String(body.sessionId ?? '').trim()
+  const target = String(body.target ?? '').trim()
+  if (sessionId === '') throw httpError(400, 'sessionId is required')
+  if (target === '') throw httpError(400, 'target is required')
+  if (store.taskForSession(sessionId)) throw httpError(409, 'this session already has an exploration task')
+  const profileId = String(body.profile ?? 'code-audit').trim() || 'code-audit'
+  const profile = PROFILES[profileId]
+  if (!profile) throw httpError(404, `unknown profile ${profileId}`)
+  const goals = stringList(body.goals)
+  if (goals.length === 0) goals.push(`探索并审计：${target}`)
+  const hints = stringList(body.hints)
+  const agent = state.ctx?.agents?.get?.(sessionId) ?? null
+  let cwd = typeof body.cwd === 'string' && body.cwd.trim() !== '' ? body.cwd.trim() : null
+  if (cwd === null) {
+    cwd = agent?.session?.cwd ?? null
+    try {
+      cwd = state.ctx?.workingDirectory?.get?.(agent?.session) ?? cwd
+    } catch {
+      // Fall back to the agent session's own cwd.
+    }
+  }
+  const budget = {
+    maxRounds: clampInt(body.rounds, clampInt(state.settings?.maxRounds, 20, 1, 1000), 1, 1000),
+    maxIntents: clampInt(body.intents, clampInt(state.settings?.maxIntents, 50, 1, 10000), 1, 10000),
+    maxWallclockMs: clampInt(body.wallclockMs, clampInt(state.settings?.maxWallclockMs, 7200000, 1000, 86400000), 1000, 86400000),
+    workers: clampInt(body.workers, clampInt(state.settings?.workers, 1, 1, 16), 1, 16),
+  }
+  const created = await createTask(store, {
+    sessionId,
+    cwd,
+    target,
+    description: typeof body.description === 'string' ? body.description : undefined,
+    profileId,
+    profile,
+    goals,
+    hints,
+    budget,
+    source: 'user',
+  })
+  let started = false
+  if (agent) {
+    started = await state.engine.start(created.task.id, agent)
+  }
+  if (!started) {
+    await store.mutateTask(created.task.id, (current) => (
+      current.paused || isTerminal(current) ? null : { queued: true, state: 'queued' }
+    )).catch(() => {})
+  }
+  return {
+    ok: true,
+    taskId: created.task.id,
+    started,
+    goals: created.goals.length,
+    budget,
+  }
+}
+
 async function applyGoalAction(state, store, body) {
   assertOnlyFields(body, ['taskId', 'action', 'goalId', 'text'], 'the goals route')
   const task = requireTask(store, body.taskId)
