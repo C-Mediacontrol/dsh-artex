@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Domain-neutral autonomous exploration engine for DeepSeek Harness.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

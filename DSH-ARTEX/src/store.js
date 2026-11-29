@@ -145,3 +145,61 @@ function createStore(domain) {
 
   return store
 }
+
+/**
+ * In-memory store with the same method shape as {@link openStore}, for tests
+ * that must not depend on Cordis or a storage backend. Rows are inserted at
+ * their `id`; reads return the stored objects, so callers should treat them
+ * as plain records. `compareAndSetIntent` mirrors the durable CAS contract
+ * (only an `intent` node in the expected state may advance). The meta row is
+ * keyed by its `id`, defaulting to `'meta'` — the key {@link createStore}
+ * uses — and `domain` is the name/version pair without live tables.
+ * @returns {object} store handle.
+ */
+export function createMemoryStore() {
+  const tables = new Map()
+  const table = (name) => {
+    if (!tables.has(name)) tables.set(name, new Map())
+    return tables.get(name)
+  }
+  const list = (name, filter) => [...table(name).values()].filter(filter ?? (() => true))
+  const api = {
+    domain: Object.freeze({ name: exploreDomain.name, version: exploreDomain.version }),
+    async close() {},
+    putMeta: (row) => (table('meta').set(row.id ?? 'meta', row), row),
+    getMeta: (id = 'meta') => table('meta').get(id),
+    listMeta: () => list('meta'),
+    putTask: (row) => (table('tasks').set(row.id, row), row),
+    getTask: (id) => table('tasks').get(id),
+    listTasks: () => list('tasks'),
+    taskForSession: (sessionId) => (sessionId ? list('tasks', (row) => row.sessionId === sessionId)[0] : undefined),
+    putNode: (row) => (table('nodes').set(row.id, row), row),
+    getNode: (id) => table('nodes').get(id),
+    listNodes: (taskId) => list('nodes', (row) => row.taskId === taskId),
+    putEntity: (row) => (table('entities').set(row.id, row), row),
+    getEntity: (id) => table('entities').get(id),
+    listEntities: (taskId) => list('entities', (row) => row.taskId === taskId),
+    findEntity: (taskId, kind, key) => list('entities', (row) => row.taskId === taskId && row.kind === kind && row.key === key)[0],
+    putEdge: (row) => (table('edges').set(row.id, row), row),
+    listEdges: (taskId) => list('edges', (row) => row.taskId === taskId),
+    putActivity: (row) => (table('activities').set(row.id, row), row),
+    listActivities: (taskId, intentId) =>
+      list('activities', (row) => row.taskId === taskId && (intentId ? row.intentId === intentId : true)),
+    putFindingRow: (row) => (table('findings').set(row.id, row), row),
+    getFindingRow: (id) => table('findings').get(id),
+    listFindingRows: (taskId) => list('findings', (row) => row.taskId === taskId),
+    putRetestRow: (row) => (table('retests').set(row.id, row), row),
+    getRetestRow: (id) => table('retests').get(id),
+    listRetestRows: (findingId) => list('retests', (row) => row.findingId === findingId),
+    putApprovalRow: (row) => (table('approvals').set(row.id, row), row),
+    getApprovalRow: (id) => table('approvals').get(id),
+    listApprovalRows: (taskId) => list('approvals', (row) => row.taskId === taskId),
+    async compareAndSetIntent(id, expected, next, patch = {}) {
+      const node = table('nodes').get(id)
+      if (!node || node.kind !== 'intent' || node.state !== expected) return false
+      table('nodes').set(id, { ...node, ...patch, state: next, payload: { ...node.payload, ...(patch.payload ?? {}) }, updatedAt: new Date().toISOString() })
+      return true
+    },
+  }
+  return api
+}
