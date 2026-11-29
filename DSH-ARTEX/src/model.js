@@ -114,7 +114,11 @@ export function nowIso() {
  * @returns {number} bounded integer.
  */
 export function clampInt(value, fallback, min, max) {
-  const candidate = Number.isFinite(value) ? Math.trunc(Number(value)) : fallback
+  // Command-line flags arrive as strings (`--workers 3`), so a strict
+  // Number.isFinite(value) would silently fall back to the setting default for
+  // every explicit flag. Coerce numeric strings first, then clamp.
+  const numeric = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+  const candidate = Number.isFinite(numeric) ? Math.trunc(numeric) : fallback
   return Math.min(max, Math.max(min, candidate))
 }
 
