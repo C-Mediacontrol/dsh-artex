@@ -1,9 +1,10 @@
 /**
  * Client half: a main-area Conversation view with an ARTEX-style exploration
- * graph (layered DAG of cards, pan / zoom / draggable nodes, minimap), the
- * five detail tabs from Task 10 (总览 / 发现 / 测试资产 / 资产覆盖图 / 报告) and
- * a compact right-Sidebar panel. Hand-written HTML cards + SVG edges because a
- * dynamic client bundle resolves only baseline modules.
+ * graph (layered DAG of cards, pan / zoom / draggable nodes, minimap), the ten
+ * detail tabs (会话 / 总览 / 探索链路 / 播报板 / 发现 / 复测 / 测试资产 /
+ * 资产覆盖图 / 拦截审批 / 报告) and a compact right-Sidebar panel. Hand-written
+ * HTML cards + SVG edges because a dynamic client bundle resolves only baseline
+ * modules.
  */
 window.__ModuleLoader__.load({
   id: '@local/dsh-explore',
@@ -3545,12 +3546,2962 @@ window.__ModuleLoader__.load({
         : null)
     }
 
-    /** The five simple tabs Task 10 owns; everything else stays a placeholder. */
+    // ── Task 11 shared projections (sessions / broadcast / retests / approvals)
+
+    /** Session ledger groups, in display order (spec §2.6). */
+    const SESSION_GROUPS = Object.freeze([
+      { key: 'main', label: '主 Agent' },
+      { key: 'planner', label: '规划 Planner' },
+      { key: 'worker', label: 'Workers' },
+      { key: 'system', label: '系统审计' },
+    ])
+
+    /** Session states the task/intent tables do not carry (legacy/audit rows). */
+    const SESSION_STATE_EXTRA = Object.freeze({
+      unknown: ['状态未知', 'neutral'],
+    })
+
+    /**
+     * Label + tone for one session row state.
+     *
+     * A ledger row mixes three vocabularies: `main` carries a task status,
+     * planner/worker rows carry intent states (plus the task terminal states a
+     * failing round degrades to), and audit rows are `unknown`. The intent
+     * table is checked first because it owns blocked/exhausted/stopped.
+     * @param {string} state - row status.
+     * @returns {{label: string, tone: string}} display metadata.
+     */
+    function sessionStateMeta(state) {
+      const value = String(state ?? '')
+      const intentMeta = CLIENT_STATUS.intent[value]
+      if (intentMeta) return { label: intentMeta[0], tone: intentMeta[1] }
+      const taskMeta = CLIENT_STATUS.task[value]
+      if (taskMeta) return { label: taskMeta[0], tone: taskMeta[1] }
+      const extra = SESSION_STATE_EXTRA[value]
+      if (extra) return { label: extra[0], tone: extra[1] }
+      return { label: value === '' ? EM_DASH : value, tone: 'neutral' }
+    }
+
+    /** Compact session-state badge (tinted dot + label). */
+    function SessionStateBadge(props) {
+      const meta = sessionStateMeta(props.value)
+      const palette = TONES[meta.tone] ?? TONES.neutral
+      return h('span', {
+        title: props.title ?? ('会话状态：' + String(props.value ?? '')),
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '5px',
+          borderRadius: '999px',
+          border: '1px solid ' + palette.border,
+          padding: '0 7px',
+          fontSize: '10.5px',
+          lineHeight: '17px',
+          fontWeight: 600,
+          background: palette.bg,
+          color: palette.text,
+          whiteSpace: 'nowrap',
+          flexShrink: 0,
+        },
+      },
+      h('span', {
+        style: {
+          width: '5px',
+          height: '5px',
+          borderRadius: '999px',
+          background: palette.text,
+          flexShrink: 0,
+        },
+      }),
+      meta.label)
+    }
+
+    /** Which intent states each control action may start from (mirrors src/sessions.js). */
+    const INTENT_CONTROL_FROM = Object.freeze({
+      pause: Object.freeze(['running']),
+      resume: Object.freeze(['paused']),
+      cancel: Object.freeze(['open', 'running', 'paused']),
+      rerun: Object.freeze(['blocked', 'exhausted', 'stopped']),
+    })
+
+    /**
+     * Whether one control action may start from one intent state. The client
+     * only decides whether a button is enabled; the Host re-checks with a CAS.
+     * @param {string} state - intent state.
+     * @param {string} action - pause | resume | cancel | rerun.
+     * @returns {boolean} true when the action is offered.
+     */
+    function canControlIntent(state, action) {
+      if (typeof state !== 'string' || typeof action !== 'string') return false
+      const allowed = INTENT_CONTROL_FROM[action]
+      return Array.isArray(allowed) && allowed.includes(state)
+    }
+
+    /** Chinese group label of one session role. */
+    function sessionGroupLabel(role) {
+      const found = SESSION_GROUPS.find((group) => group.key === role)
+      return found ? found.label : '会话'
+    }
+
+    /** Right-column title of one session row. */
+    function sessionDisplay(row) {
+      if (!row) return ''
+      if (row.role === 'worker') return row.label || 'Worker 执行会话'
+      if (row.role === 'planner') return row.label || '规划 Planner'
+      if (row.role === 'system') return row.label || '系统审计'
+      return row.label || '主 Agent'
+    }
+
+    /** Event-kind labels of the normalized transcript rows (spec §2.6). */
+    const TRANSCRIPT_KIND_META = Object.freeze({
+      text: { label: '回复', tone: 'blue' },
+      result: { label: '结果', tone: 'green' },
+      round: { label: '轮次', tone: 'slate' },
+      user: { label: '人类 / 意图', tone: 'violet' },
+      system: { label: '系统', tone: 'slate' },
+      tool_use: { label: '工具调用', tone: 'amber' },
+      tool_result: { label: '工具输出', tone: 'green' },
+    })
+
+    /** Label + tone of one transcript kind; unknown kinds echo themselves. */
+    function transcriptKindMeta(kind) {
+      return TRANSCRIPT_KIND_META[kind] ?? { label: String(kind || '事件'), tone: 'neutral' }
+    }
+
+    /** Serialize one value as display text; never throws. */
+    function safeStringify(value) {
+      if (typeof value === 'string') return value
+      try {
+        const text = JSON.stringify(value)
+        return text === undefined ? String(value) : text
+      } catch {
+        return String(value)
+      }
+    }
+
+    /** Pretty-print a JSON-looking string; unparseable text is returned as-is. */
+    function prettyJson(value) {
+      if (value === null || value === undefined) return ''
+      const text = safeStringify(value)
+      if (text.trim() === '') return ''
+      try {
+        return JSON.stringify(JSON.parse(text), null, 2)
+      } catch {
+        return text
+      }
+    }
+
+    /** First non-blank line of a body, clipped to `max` characters. */
+    function firstLine(text, max = 140) {
+      const line = String(text ?? '').split(/\r?\n/).find((part) => part.trim() !== '') ?? ''
+      return line.length > max ? line.slice(0, max) + '…' : line
+    }
+
+    /**
+     * Normalize one `/api/sessions/events` payload.
+     * The route answers `{events, total, nextBefore, hasMore, unavailable}`; the
+     * brief's `available` spelling is accepted as the same read state, and both
+     * `unavailable: true` and `available: false` mean "no host session log".
+     * @param {any} payload - response body.
+     * @returns {{rows: object[], unavailable: boolean, nextBefore: number|null, hasMore: boolean, total: number}} page.
+     */
+    function transcriptPage(payload) {
+      const rows = listOf(payload, 'events')
+        .filter((row) => row && typeof row === 'object')
+        .map((row) => ({
+          kind: typeof row.kind === 'string' && row.kind !== '' ? row.kind : 'text',
+          tool: typeof row.tool === 'string' && row.tool !== '' ? row.tool : null,
+          toolUseId: typeof row.toolUseId === 'string' && row.toolUseId !== '' ? row.toolUseId : null,
+          summary: typeof row.summary === 'string' ? row.summary : '',
+          detail: typeof row.detail === 'string' ? row.detail : null,
+          isError: row.isError === true,
+          at: typeof row.at === 'string' && row.at !== '' ? row.at : null,
+        }))
+      return {
+        rows,
+        unavailable: payload?.unavailable === true || payload?.available === false,
+        nextBefore: Number.isFinite(payload?.nextBefore) ? Number(payload.nextBefore) : null,
+        hasMore: payload?.hasMore === true,
+        total: Number.isFinite(payload?.total) ? Number(payload.total) : rows.length,
+      }
+    }
+
+    /** Stable identity of a transcript row (expansion state and tail merge). */
+    function transcriptKey(row) {
+      return [
+        row?.kind ?? '',
+        row?.at ?? '',
+        row?.tool ?? '',
+        row?.toolUseId ?? '',
+        String(row?.summary ?? '').slice(0, 120),
+        String(row?.detail ?? '').length,
+      ].join('\u0001')
+    }
+
+    /**
+     * Append the unseen tail of a freshly fetched newest page.
+     *
+     * The wire page is newest-first; the caller passes it chronological. The
+     * newest known row is located in the incoming page (last match, so duplicate
+     * rows keep their order); everything after it is new. When the log moved
+     * past the loaded window the rows are not comparable, so only strictly newer
+     * timestamps are appended instead of duplicating the whole window.
+     * @param {object[]} known - chronological rows already rendered.
+     * @param {object[]} incoming - chronological rows of the newest page.
+     * @returns {object[]} merged chronological rows.
+     */
+    function mergeTranscriptTail(known, incoming) {
+      if (incoming.length === 0) return known
+      if (known.length === 0) return incoming
+      const lastKey = transcriptKey(known[known.length - 1])
+      let matched = -1
+      for (let index = incoming.length - 1; index >= 0; index -= 1) {
+        if (transcriptKey(incoming[index]) === lastKey) {
+          matched = index
+          break
+        }
+      }
+      if (matched !== -1) return known.concat(incoming.slice(matched + 1))
+      const newestMs = Date.parse(known[known.length - 1]?.at ?? '')
+      return known.concat(incoming.filter((row) => {
+        const stamp = Date.parse(row?.at ?? '')
+        return Number.isFinite(newestMs) && Number.isFinite(stamp) ? stamp > newestMs : true
+      }))
+    }
+
+    /** Readable body of one transcript row; detail wins only when it adds text. */
+    function transcriptBody(row) {
+      const summary = typeof row?.summary === 'string' ? row.summary : ''
+      const detail = typeof row?.detail === 'string' ? row.detail : ''
+      if (detail.trim() === '') return summary
+      if (summary.trim() === '' || summary.trim() === detail.trim()) return detail
+      return summary + '\n\n' + detail
+    }
+
+    /**
+     * Fold each tool result into its tool call.
+     *
+     * The Host normalizes a call and its result into two independent rows. ARTEX
+     * shows one folded execution line per call, so a result with a matching
+     * `toolUseId` is attached as `result` and omitted from the list; an orphan
+     * result (its call scrolled out of the loaded window) stays its own row.
+     * @param {object[]} rows - chronological transcript rows.
+     * @returns {object[]} rows where a tool call may carry `result`.
+     */
+    function pairTranscriptEvents(rows) {
+      const resultByUse = new Map()
+      const useIds = new Set()
+      for (const row of Array.isArray(rows) ? rows : []) {
+        if (row?.kind === 'tool_result' && row.toolUseId) resultByUse.set(row.toolUseId, row)
+        if (row?.kind === 'tool_use' && row.toolUseId) useIds.add(row.toolUseId)
+      }
+      const output = []
+      for (const row of Array.isArray(rows) ? rows : []) {
+        if (row?.kind === 'tool_use') {
+          output.push({ ...row, result: row.toolUseId ? resultByUse.get(row.toolUseId) ?? null : null })
+          continue
+        }
+        if (row?.kind === 'tool_result' && row.toolUseId && useIds.has(row.toolUseId)) {
+          continue
+        }
+        output.push({ ...row, result: null })
+      }
+      return output
+    }
+
+    /** Local `HH:MM:SS` for an instant; '' when it cannot be parsed. */
+    function formatClock(value) {
+      const stamp = Date.parse(value ?? '')
+      if (!Number.isFinite(stamp)) return ''
+      const date = new Date(stamp)
+      const pad = (part) => String(part).padStart(2, '0')
+      return pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+    }
+
+    /** Local calendar-day key (`YYYY-MM-DD`) of one instant. */
+    function dayKeyOf(value) {
+      const stamp = Date.parse(value ?? '')
+      if (!Number.isFinite(stamp)) return 'unknown'
+      const date = new Date(stamp)
+      return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0')
+    }
+
+    /** Chinese day heading: 今天 / 昨天 / M 月 D 日 (year added cross-year). */
+    function dayLabelOf(value) {
+      const stamp = Date.parse(value ?? '')
+      if (!Number.isFinite(stamp)) return '时间未知'
+      const date = new Date(stamp)
+      const now = new Date()
+      const startOfDay = (input) => new Date(input.getFullYear(), input.getMonth(), input.getDate()).getTime()
+      const days = Math.round((startOfDay(now) - startOfDay(date)) / 86400000)
+      if (days === 0) return '今天'
+      if (days === 1) return '昨天'
+      const label = (date.getMonth() + 1) + ' 月 ' + date.getDate() + ' 日'
+      return date.getFullYear() === now.getFullYear() ? label : date.getFullYear() + ' 年 ' + label
+    }
+
+    /** Split ordered rows into consecutive same-day sections. */
+    function groupRowsByDay(rows) {
+      const groups = []
+      for (const row of rows) {
+        const stamp = row?.createdAt ?? row?.at
+        const key = dayKeyOf(stamp)
+        const group = groups[groups.length - 1]
+        if (group && group.key === key) group.rows.push(row)
+        else groups.push({ key, label: dayLabelOf(stamp), rows: [row] })
+      }
+      return groups
+    }
+
+    /** One-line error text for a failed session/intent action. */
+    function actionErrorMessage(exc, verb) {
+      const status = exc?.status
+      const text = String(exc?.message ?? exc ?? '')
+      if (status === 409) return '状态已变化，请刷新后重试：' + text
+      if (status === 404) return '目标不存在：' + text
+      if (status === 503) return '宿主服务不可用：' + text
+      if (status === 400) return '请求被拒绝：' + text
+      return verb + '失败：' + (text || '未知错误')
+    }
+
+    /** Short id for dense cells (`approval_abc…` stays readable). */
+    function shortId(value, max = 12) {
+      const text = String(value ?? '')
+      return text.length > max ? text.slice(0, max) + '…' : text
+    }
+
+    /**
+     * One transcript row: right-aligned bubble for human/intent input, a divider
+     * for a round, a muted pill for system notes, and a folded execution line for
+     * tool calls/output whose input and output open on click.
+     */
+    function TranscriptItem(props) {
+      const { row } = props
+      const expanded = props.expanded === true
+      const meta = transcriptKindMeta(row?.kind)
+      const body = transcriptBody(row)
+      const preStyle = {
+        margin: 0,
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+        fontFamily: MONO_FONT,
+        fontSize: '11px',
+        lineHeight: '1.55',
+        maxHeight: '320px',
+        overflow: 'auto',
+        background: surface,
+        border: '1px solid ' + line,
+        borderRadius: '6px',
+        padding: '7px 8px',
+      }
+      if (row?.kind === 'round') {
+        return h('div', {
+          style: { display: 'flex', alignItems: 'center', gap: '8px', margin: '3px 0', color: muted, fontSize: '10.5px' },
+        },
+        h('span', { style: { flex: 1, height: '1px', background: line } }),
+        h('span', { style: { whiteSpace: 'nowrap' } }, row.summary || '轮次'),
+        h('span', { style: { flex: 1, height: '1px', background: line } }))
+      }
+      if (row?.kind === 'user') {
+        return h('div', {
+          style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '3px' },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+          h(Chip, { tone: 'violet' }, meta.label),
+          row.at ? h(RelativeTime, { value: row.at }) : null),
+        h('div', {
+          style: {
+            maxWidth: '85%',
+            background: accent,
+            color: '#ffffff',
+            borderRadius: '10px',
+            borderTopRightRadius: '2px',
+            padding: '7px 10px',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            lineHeight: '1.6',
+            boxShadow: '0 1px 2px rgba(0,0,0,0.12)',
+          },
+        }, body || '（空消息）'))
+      }
+      if (row?.kind === 'system') {
+        return h('div', {
+          style: {
+            alignSelf: 'center',
+            maxWidth: '92%',
+            border: '1px dashed ' + line,
+            borderRadius: '999px',
+            padding: '2px 10px',
+            color: muted,
+            fontSize: '10.5px',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            textAlign: 'center',
+          },
+        }, body || '（系统事件）')
+      }
+      if (row?.kind === 'tool_use' || row?.kind === 'tool_result') {
+        const isUse = row.kind === 'tool_use'
+        // A tool call owns its matching result (pairTranscriptEvents); an orphan
+        // result renders on its own.
+        const result = isUse && row.result && typeof row.result === 'object' ? row.result : null
+        const isError = row.isError === true || result?.isError === true
+        const outputText = result ? transcriptBody(result) : (isUse ? '' : transcriptBody(row))
+        const inputText = isUse ? row.summary : ''
+        const outputInDetail = !isUse && typeof row.detail === 'string' && row.detail.trim() !== ''
+          && row.detail.trim() !== String(row.summary ?? '').trim()
+        const statusIcon = result || !isUse ? (isError ? '✕ 失败' : '✓') : '…'
+        return h('div', {
+          style: { border: '1px solid ' + line, borderRadius: '7px', background: raised, overflow: 'hidden' },
+        },
+        h('button', {
+          type: 'button',
+          'aria-expanded': expanded,
+          onClick: props.onToggle,
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '7px',
+            width: '100%',
+            padding: '5px 8px',
+            background: 'transparent',
+            border: 'none',
+            color: ink,
+            cursor: 'pointer',
+            textAlign: 'left',
+            fontSize: '11.5px',
+            minWidth: 0,
+          },
+        },
+        h('span', { style: { color: muted, width: '10px', flexShrink: 0 } }, expanded ? '▾' : '▸'),
+        h(Chip, { tone: isUse ? 'amber' : 'green' }, isUse ? '调用' : '输出'),
+        h('span', {
+          style: {
+            fontFamily: MONO_FONT,
+            color: isError ? '#dc2626' : accent,
+            flexShrink: 0,
+            fontWeight: 600,
+          },
+        }, row.tool || (isUse ? '工具' : '输出')),
+        h('span', {
+          style: {
+            flex: 1,
+            minWidth: 0,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            color: muted,
+            fontFamily: MONO_FONT,
+          },
+        }, firstLine(isUse ? (inputText || outputText) : outputText, 160) || '（无参数）'),
+        h('span', {
+          title: statusIcon === '…' ? '结果尚未出现在已加载的 transcript 中' : (isError ? '失败' : '完成'),
+          style: {
+            flexShrink: 0,
+            color: isError ? '#dc2626' : statusIcon === '…' ? muted : '#16a34a',
+            fontWeight: 600,
+          },
+        }, statusIcon),
+        row.at ? h(RelativeTime, { value: row.at }) : null),
+        expanded
+          ? h('div', {
+            style: {
+              borderTop: '1px solid ' + line,
+              padding: '7px 9px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+            },
+          },
+          isUse
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+              h('div', { style: { color: muted, fontSize: '10.5px' } }, '输入 / 参数'),
+              h('pre', { style: preStyle }, prettyJson(inputText) || '（无参数）'))
+            : null,
+          isUse
+            ? (result || outputInDetail
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                h('div', { style: { color: muted, fontSize: '10.5px' } }, '输出'),
+                h('pre', { style: preStyle }, prettyJson(outputText || row.detail || '') || '（无内容）'))
+              : h('div', { style: { color: muted, fontSize: '10.5px' } }, '输出尚未出现在已加载的 transcript 中'))
+            : h('pre', { style: preStyle }, prettyJson(outputText) || '（无内容）'),
+          row.toolUseId
+            ? h('div', {
+              style: { color: muted, fontSize: '10px', fontFamily: MONO_FONT, wordBreak: 'break-all' },
+            }, 'id ' + row.toolUseId)
+            : null)
+          : null)
+      }
+      return h('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        h(Chip, { tone: meta.tone }, meta.label),
+        row.tool ? h('span', { style: { fontFamily: MONO_FONT, color: accent, fontSize: '11px' } }, row.tool) : null,
+        row.at ? h(RelativeTime, { value: row.at }) : null),
+      h('div', {
+        style: {
+          maxWidth: '92%',
+          background: raised,
+          border: '1px solid ' + line,
+          borderRadius: '10px',
+          borderTopLeftRadius: '2px',
+          padding: '7px 10px',
+          whiteSpace: 'pre-wrap',
+          wordBreak: 'break-word',
+          lineHeight: '1.6',
+        },
+      }, body || '（空消息）'))
+    }
+
+    /**
+     * Single-field prompt on the shared modal shell. `ConfirmDialog` cannot
+     * carry free text, and both the worker delete (reason required) and the
+     * retest start (optional notes) need one.
+     */
+    function ReasonDialog(props) {
+      if (!props.open) return null
+      const busy = props.busy === true
+      const value = props.value ?? ''
+      return h('div', {
+        style: {
+          position: 'fixed',
+          inset: 0,
+          zIndex: 1300,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: 'rgba(0,0,0,0.36)',
+        },
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget && !busy) props.onCancel?.()
+        },
+      },
+      h('div', {
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': props.title,
+        style: {
+          width: 'min(460px, 92vw)',
+          background: surface,
+          border: '1px solid ' + line,
+          borderRadius: '10px',
+          boxShadow: '0 16px 40px rgba(0,0,0,0.28)',
+          padding: '14px 16px',
+        },
+      },
+      h('div', { style: { fontWeight: 600, fontSize: '13px', marginBottom: '6px' } }, props.title),
+      props.description
+        ? h('div', {
+          style: { color: muted, fontSize: '11.5px', marginBottom: '8px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+        }, props.description)
+        : null,
+      h('textarea', {
+        value,
+        placeholder: props.placeholder,
+        maxLength: props.maxLength ?? 4000,
+        rows: props.rows ?? 3,
+        autoFocus: true,
+        'aria-label': props.title,
+        onChange: (event) => props.onChange?.(event.target.value),
+        onKeyDown: (event) => {
+          if (event.key === 'Escape' && !busy) props.onCancel?.()
+          if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !busy) props.onConfirm?.()
+        },
+        style: {
+          width: '100%',
+          boxSizing: 'border-box',
+          borderRadius: '6px',
+          border: '1px solid ' + line,
+          background: raised,
+          color: ink,
+          fontSize: '12px',
+          lineHeight: '1.6',
+          padding: '8px 10px',
+          resize: 'vertical',
+          minHeight: '64px',
+          fontFamily: 'inherit',
+        },
+      }),
+      props.hint
+        ? h('div', { style: { color: muted, fontSize: '11px', marginTop: '4px' } }, props.hint)
+        : null,
+      props.error ? h('div', { style: { marginTop: '6px' } }, h(InlineNotice, { tone: 'error' }, props.error)) : null,
+      h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' } },
+        h(ActionButton, { onClick: props.onCancel, disabled: busy }, '取消'),
+        h(ActionButton, {
+          tone: props.tone ?? 'primary',
+          onClick: props.onConfirm,
+          disabled: busy,
+        }, busy ? (props.busyLabel ?? '处理中…') : (props.confirmLabel ?? '确认'))) ))
+    }
+
+    // ── 会话 tab ─────────────────────────────────────────────────────────────
+
+    /**
+     * 会话: the task console. Four ledger groups on the left, the selected
+     * session's normalized transcript on the right, steer/interrupt above it and
+     * the intent controls (pause/resume/delete/rerun) for a worker row.
+     *
+     * The transcript pages backwards with the route's `before` cursor: loading
+     * an older page prepends rows, while the 10s tail poll only appends unseen
+     * events, so scrolling history is never thrown away by a refresh. A ref from
+     * another tab that is not in the ledger (a retest verifier session) is still
+     * readable, but only in view-only mode.
+     */
+    function SessionsTab(props) {
+      const { active, task, focus } = props
+      const taskId = task.id
+      const [ledger, setLedger] = React.useState(null)
+      const [loaded, setLoaded] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [selectedId, setSelectedId] = React.useState('')
+      const [manualRef, setManualRef] = React.useState('')
+      const [events, setEvents] = React.useState([])
+      const [nextBefore, setNextBefore] = React.useState(null)
+      const [hasMore, setHasMore] = React.useState(false)
+      const [eventsLoaded, setEventsLoaded] = React.useState(false)
+      const [eventsError, setEventsError] = React.useState('')
+      const [eventsUnavailable, setEventsUnavailable] = React.useState(false)
+      const [loadingOlder, setLoadingOlder] = React.useState(false)
+      const [message, setMessage] = React.useState('')
+      const [notice, setNotice] = React.useState(null)
+      const [busy, setBusy] = React.useState('')
+      const [expanded, setExpanded] = React.useState(() => new Set())
+      const [transcriptVersion, setTranscriptVersion] = React.useState(0)
+      const [deleteTarget, setDeleteTarget] = React.useState(null)
+      const appliedFocus = React.useRef(null)
+      const streamRef = React.useRef('')
+      const scrollRef = React.useRef(null)
+
+      const loadSessions = React.useCallback(async () => {
+        try {
+          const payload = await requestJson(API + '/sessions?taskId=' + encodeURIComponent(taskId))
+          setLedger(payload ?? null)
+          setError('')
+        } catch (exc) {
+          setError('会话台账读取失败：' + (exc?.message || exc))
+        } finally {
+          setLoaded(true)
+        }
+      }, [taskId])
+
+      useActivePoll(active, 5000, loadSessions, taskId)
+
+      const groups = React.useMemo(() => {
+        const rawGroups = ledger?.groups
+        const flat = Array.isArray(ledger?.sessions) ? ledger.sessions : []
+        const result = {}
+        for (const group of SESSION_GROUPS) {
+          const rows = Array.isArray(rawGroups?.[group.key])
+            ? rawGroups[group.key]
+            : flat.filter((row) => row?.role === group.key)
+          result[group.key] = rows.filter((row) => row && typeof row === 'object')
+        }
+        return result
+      }, [ledger])
+
+      const allRows = React.useMemo(() => SESSION_GROUPS.flatMap((group) => groups[group.key]), [groups])
+      const counts = ledger?.counts ?? null
+      const selected = manualRef === ''
+        ? (allRows.find((row) => row.id === selectedId) ?? allRows[0] ?? null)
+        : null
+      const viewing = manualRef !== ''
+        ? {
+          id: 'external:' + manualRef,
+          role: 'system',
+          ref: manualRef,
+          refKnown: true,
+          status: 'unknown',
+          label: '外部会话',
+          startedAt: null,
+          endedAt: null,
+          durationMs: null,
+          lastActivityAt: null,
+          lastActivity: null,
+          activityCount: 0,
+          intentId: null,
+          error: null,
+        }
+        : selected
+      const ref = manualRef !== ''
+        ? manualRef
+        : (viewing && viewing.refKnown !== false && typeof viewing.ref === 'string' && viewing.ref !== 'unknown'
+          ? viewing.ref
+          : '')
+      const worker = manualRef === '' && viewing?.role === 'worker' ? viewing : null
+      const workerState = worker?.status ?? ''
+      const workerIntentId = worker?.intentId ?? ''
+
+      // A transcript focus requested by the retests tab: select the matching
+      // ledger row, or fall back to a view-only ad-hoc ref. The nonce guard keeps
+      // a 5s ledger refresh from stealing a manually selected session.
+      React.useEffect(() => {
+        if (!focus?.ref) return
+        if (appliedFocus.current === focus.nonce) return
+        const requested = String(focus.ref)
+        // A failed ledger read still lets the requested transcript open: the
+        // events route takes any ref and does not depend on the ledger.
+        if (!ledger) {
+          if (!loaded) return
+          appliedFocus.current = focus.nonce
+          setSelectedId('')
+          setManualRef(requested)
+          return
+        }
+        const match = allRows.find((row) => row.refKnown !== false && row.ref === requested)
+          ?? allRows.find((row) => row.ref === requested)
+        if (match) {
+          setSelectedId(match.id)
+          setManualRef('')
+        } else {
+          setSelectedId('')
+          setManualRef(requested)
+        }
+        appliedFocus.current = focus.nonce
+      }, [focus, ledger, allRows, loaded])
+
+      const fetchNewest = React.useCallback(async () => {
+        const payload = await requestJson(
+          API + '/sessions/events?ref=' + encodeURIComponent(ref) + '&before=0&limit=50',
+        )
+        return transcriptPage(payload)
+      }, [ref])
+
+      // Reset + first page whenever the ref changes, the tab becomes active again
+      // or an action asks for a fresh read (`transcriptVersion`).
+      React.useEffect(() => {
+        streamRef.current = ref
+        setEvents([])
+        setNextBefore(null)
+        setHasMore(false)
+        setEventsError('')
+        setEventsUnavailable(false)
+        setEventsLoaded(false)
+        setExpanded(new Set())
+        if (!ref) {
+          setEventsLoaded(true)
+          return undefined
+        }
+        let cancelled = false
+        const run = async () => {
+          try {
+            const page = await fetchNewest()
+            if (cancelled) return
+            setEventsUnavailable(page.unavailable)
+            setNextBefore(page.nextBefore)
+            setHasMore(page.hasMore && !page.unavailable)
+            setEvents(page.unavailable ? [] : page.rows.slice().reverse())
+          } catch (exc) {
+            if (cancelled) return
+            setEventsError('transcript 读取失败：' + (exc?.message || exc))
+          } finally {
+            if (!cancelled) setEventsLoaded(true)
+          }
+        }
+        void run()
+        return () => { cancelled = true }
+      }, [ref, active, transcriptVersion, fetchNewest])
+
+      // Tail poll: the newest page is merged into the loaded window, never
+      // replacing older pages the user already paged in.
+      React.useEffect(() => {
+        if (!active || !ref) return undefined
+        const timer = setInterval(() => {
+          if (streamRef.current !== ref) return
+          void fetchNewest().then((page) => {
+            if (streamRef.current !== ref) return
+            if (page.unavailable) {
+              setEventsUnavailable(true)
+              return
+            }
+            setEvents((current) => mergeTranscriptTail(current, page.rows.slice().reverse()))
+          }).catch(() => {})
+        }, 10000)
+        return () => clearInterval(timer)
+      }, [active, ref, fetchNewest])
+
+      // Keep the newest row in view when a session is opened, but never yank the
+      // scroll position on a background poll.
+      React.useEffect(() => {
+        const node = scrollRef.current
+        if (!node) return
+        node.scrollTop = node.scrollHeight
+      }, [ref, eventsLoaded])
+
+      const loadOlder = async () => {
+        if (!ref || loadingOlder || !hasMore || nextBefore === null) return
+        setLoadingOlder(true)
+        try {
+          const payload = await requestJson(
+            API + '/sessions/events?ref=' + encodeURIComponent(ref)
+            + '&before=' + encodeURIComponent(String(nextBefore)) + '&limit=50',
+          )
+          const page = transcriptPage(payload)
+          if (page.unavailable) {
+            setEventsUnavailable(true)
+            setHasMore(false)
+            return
+          }
+          const older = page.rows.slice().reverse()
+          setEvents((current) => older.concat(current))
+          setNextBefore(page.nextBefore)
+          setHasMore(page.hasMore)
+          setEventsError('')
+        } catch (exc) {
+          setEventsError('更早记录读取失败：' + (exc?.message || exc))
+        } finally {
+          setLoadingOlder(false)
+        }
+      }
+
+      const toggleExpanded = (key) => {
+        setExpanded((current) => {
+          const next = new Set(current)
+          if (next.has(key)) next.delete(key)
+          else next.add(key)
+          return next
+        })
+      }
+
+      const noticeFor = (tone, text) => setNotice({ tone, text })
+
+      const canSteer = manualRef === '' && Boolean(viewing) && viewing.refKnown !== false
+        && ref !== '' && viewing.role !== 'main'
+        && (viewing.status === 'running' || viewing.status === 'paused')
+
+      const steerReason = manualRef !== ''
+        ? '该 ref 不在任务的会话台账中（复测 verifier 等），仅可查看 transcript。'
+        : !viewing
+          ? '选择左侧一个会话查看 transcript。'
+          : viewing.refKnown === false
+            ? '该会话没有可用的宿主 session id（旧记录），无法发送消息。'
+            : viewing.role === 'main'
+              ? '主 Agent 会话不能通过该面板 steer 或中断。'
+              : (viewing.status !== 'running' && viewing.status !== 'paused')
+                  ? '仅运行中 / 暂停中的子会话可 steer 或中断（当前：' + sessionStateMeta(viewing.status).label + '）。'
+                  : 'Enter 发送；中断会把输入框内容作为原因（留空则记 user）。'
+
+      const sendMessage = async () => {
+        if (!canSteer) return
+        const text = message.trim()
+        if (text === '') {
+          noticeFor('error', '请输入要发送的消息')
+          return
+        }
+        if (text.length > 4000) {
+          noticeFor('error', '消息不能超过 4000 个字符')
+          return
+        }
+        setBusy('message')
+        setNotice(null)
+        try {
+          await postJson(API + '/sessions/message', { ref, message: text })
+          setMessage('')
+          noticeFor('ok', '消息已发送给 ' + sessionDisplay(viewing))
+          setTranscriptVersion((value) => value + 1)
+          void loadSessions()
+        } catch (exc) {
+          noticeFor('error', actionErrorMessage(exc, '发送消息'))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const interrupt = async () => {
+        if (!canSteer) return
+        setBusy('interrupt')
+        setNotice(null)
+        try {
+          const reason = message.trim()
+          await postJson(API + '/sessions/interrupt', reason !== '' ? { ref, reason } : { ref })
+          noticeFor('ok', '已发送中断请求')
+          setTranscriptVersion((value) => value + 1)
+          void loadSessions()
+        } catch (exc) {
+          noticeFor('error', actionErrorMessage(exc, '中断'))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      // POST /api/intents/control accepts only intentId/action/mode/reason; the
+      // Host rejects any other field, so `taskId` is deliberately not sent.
+      const runControl = async (action) => {
+        if (!workerIntentId) return
+        setBusy(action)
+        setNotice(null)
+        try {
+          const body = { intentId: workerIntentId, action }
+          if (action === 'cancel') body.mode = 'soft'
+          // pause/resume/rerun need no reason; only the delete dialog records one.
+          await postJson(API + '/intents/control', body)
+          const notices = {
+            pause: 'Worker 已暂停',
+            resume: '已恢复，等待重新领取',
+            cancel: '已删除（原因已记录，规划者将据此重新规划）',
+            rerun: '已重跑，等待重新领取',
+          }
+          if (action === 'resume' || action === 'cancel') setMessage('')
+          noticeFor('ok', notices[action] ?? '已提交')
+          setTranscriptVersion((value) => value + 1)
+          void loadSessions()
+        } catch (exc) {
+          noticeFor('error', actionErrorMessage(exc, '意图控制'))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const confirmDelete = async () => {
+        if (!deleteTarget) return
+        const reason = String(deleteTarget.value ?? '').trim()
+        if (reason === '') {
+          setDeleteTarget((current) => (current ? { ...current, error: '请填写删除原因' } : current))
+          return
+        }
+        setDeleteTarget((current) => (current ? { ...current, busy: true, error: '' } : current))
+        try {
+          await postJson(API + '/intents/control', {
+            intentId: deleteTarget.intentId,
+            action: 'cancel',
+            mode: 'soft',
+            reason,
+          })
+          setDeleteTarget(null)
+          noticeFor('ok', '已删除（原因已记录，规划者将据此重新规划）')
+          setTranscriptVersion((value) => value + 1)
+          void loadSessions()
+        } catch (exc) {
+          setDeleteTarget((current) => (current
+            ? { ...current, busy: false, error: actionErrorMessage(exc, '删除') }
+            : current))
+        }
+      }
+
+      const renderSessionItem = (row) => {
+        const meta = sessionStateMeta(row.status)
+        const palette = TONES[meta.tone] ?? TONES.neutral
+        const isSelected = manualRef === '' && viewing?.id === row.id
+        return h('button', {
+          key: row.id,
+          type: 'button',
+          role: 'option',
+          'aria-selected': isSelected,
+          title: row.lastActivity || row.label || row.ref,
+          onClick: () => {
+            setManualRef('')
+            setSelectedId(row.id)
+          },
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '2px',
+            width: '100%',
+            textAlign: 'left',
+            padding: '6px 8px',
+            borderRadius: '6px',
+            cursor: 'pointer',
+            border: '1px solid ' + (isSelected ? accent : 'transparent'),
+            borderLeft: '3px solid ' + (isSelected ? accent : palette.text),
+            background: isSelected ? raised : 'transparent',
+            color: ink,
+            fontSize: '11.5px',
+            minWidth: 0,
+            boxSizing: 'border-box',
+          },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
+          h('span', {
+            style: { width: '7px', height: '7px', borderRadius: '999px', background: palette.text, flexShrink: 0 },
+          }),
+          h('span', {
+            style: {
+              flex: 1,
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              fontWeight: isSelected ? 600 : 500,
+            },
+          }, row.label || row.ref || '未命名会话'),
+          row.refKnown === false
+            ? h(Chip, { tone: 'slate', title: '宿主未记录该子会话 id（旧记录）' }, '无 ref')
+            : null),
+        h('div', {
+          style: { display: 'flex', alignItems: 'center', gap: '6px', color: muted, fontSize: '10.5px', minWidth: 0 },
+        },
+        h('span', { style: { color: palette.text, fontWeight: 600, flexShrink: 0 } }, meta.label),
+        row.intentId
+          ? h('span', { title: row.intentId, style: { fontFamily: MONO_FONT, flexShrink: 0 } },
+            '#' + String(row.intentId).slice(-8))
+          : null,
+        row.activityCount > 0 ? h('span', { style: { flexShrink: 0 } }, row.activityCount + ' 步') : null,
+        h('span', { style: { marginLeft: 'auto', flexShrink: 0 } },
+          h(RelativeTime, { value: row.lastActivityAt }))))
+      }
+
+      const groupSections = SESSION_GROUPS.map((group) => {
+        const rows = groups[group.key] ?? []
+        return h('div', { key: group.key, style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+          h('div', {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              padding: '6px 2px 2px',
+              color: muted,
+              fontSize: '10.5px',
+              fontWeight: 600,
+            },
+          },
+          h('span', null, group.label),
+          h('span', { style: { marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' } }, String(rows.length))),
+          rows.length === 0
+            ? h('div', { style: { color: muted, fontSize: '10.5px', padding: '2px 8px 4px' } },
+              group.key === 'worker' ? '暂无运行中的 Worker 会话' : '暂无记录')
+            : rows.map(renderSessionItem))
+      })
+
+      // One folded execution row per tool call (its result folded in), so the
+      // transcript reads as steps instead of paired host events.
+      const transcriptRows = pairTranscriptEvents(events)
+
+      const workerControls = worker && workerIntentId
+        ? h('div', {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            flexWrap: 'wrap',
+            padding: '6px 10px',
+            borderTop: '1px solid ' + line,
+            background: raised,
+          },
+        },
+        h('span', { style: { color: muted, fontSize: '10.5px' } }, '意图控制'),
+        h(SessionStateBadge, { value: workerState }),
+        h(ActionButton, {
+          disabled: !canControlIntent(workerState, 'pause') || busy !== '',
+          title: '暂停运行中的意图（会中止当前执行）',
+          onClick: () => { void runControl('pause') },
+        }, busy === 'pause' ? '暂停中…' : '暂停'),
+        h(ActionButton, {
+          disabled: !canControlIntent(workerState, 'resume') || busy !== '',
+          title: '恢复已暂停的意图（回到待领）',
+          onClick: () => { void runControl('resume') },
+        }, busy === 'resume' ? '恢复中…' : '恢复'),
+        h(ActionButton, {
+          tone: 'danger',
+          disabled: !canControlIntent(workerState, 'cancel') || busy !== '',
+          title: '软删除：保留意图与产出，需要填写原因',
+          onClick: () => setDeleteTarget({
+            intentId: workerIntentId,
+            label: worker.label || workerIntentId,
+            value: '',
+            error: '',
+            busy: false,
+          }),
+        }, '删除'),
+        h(ActionButton, {
+          disabled: !canControlIntent(workerState, 'rerun') || busy !== '',
+          title: '重跑已结束的意图（阻塞 / 耗尽 / 已停止）',
+          onClick: () => { void runControl('rerun') },
+        }, busy === 'rerun' ? '重跑中…' : '重跑'),
+        h('span', { style: { marginLeft: 'auto', color: muted, fontSize: '10px' } }, '按意图状态启用'))
+        : null
+
+      const totals = counts && Number.isFinite(counts.total)
+        ? '主 ' + counts.main + ' · Planner ' + counts.planner + ' · Worker ' + counts.worker + ' · 系统 ' + counts.system
+        : '共 ' + allRows.length + ' 个会话'
+
+      const rightHeader = viewing
+        ? h('div', {
+          style: {
+            flexShrink: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '2px',
+            padding: '8px 10px',
+            borderBottom: '1px solid ' + line,
+          },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+          h('span', {
+            style: {
+              fontWeight: 600,
+              fontSize: '12.5px',
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            },
+          }, sessionDisplay(viewing)),
+          manualRef !== ''
+            ? h(Chip, { tone: 'slate' }, '外部会话')
+            : h(Chip, { tone: 'slate' }, sessionGroupLabel(viewing.role)),
+          h(SessionStateBadge, { value: viewing.status }),
+          viewing.error ? h(Chip, { tone: 'red', title: viewing.error }, '异常返回') : null),
+        h('div', {
+          style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', color: muted, fontSize: '10.5px' },
+        },
+        h('span', {
+          title: viewing.ref || '',
+          style: {
+            fontFamily: MONO_FONT,
+            maxWidth: '240px',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          },
+        }, viewing.ref || '无 session ref'),
+        h('span', { title: '运行时长（首步 → 末步）' }, '时长 ' + (formatDuration(viewing.durationMs) ?? EM_DASH)),
+        h('span', null, '步骤 ' + (viewing.activityCount ?? 0)),
+        h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+          '最近 ',
+          h(RelativeTime, { value: viewing.lastActivityAt })),
+        viewing.error ? h('span', { style: { color: '#dc2626' } }, viewing.error) : null))
+        : null
+
+      const steerBar = h('div', {
+        style: {
+          flexShrink: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+          padding: '6px 10px',
+          borderBottom: '1px solid ' + line,
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        h(TextInput, {
+          value: message,
+          placeholder: canSteer
+            ? '给 ' + sessionDisplay(viewing) + ' 发消息，或填写中断原因…'
+            : '当前会话不可 steer',
+          disabled: !canSteer || busy !== '',
+          ariaLabel: 'steer 消息或中断原因',
+          onChange: setMessage,
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' && !event.shiftKey) void sendMessage()
+          },
+          style: { flex: 1, minWidth: '160px' },
+        }),
+        h(ActionButton, {
+          tone: 'primary',
+          disabled: !canSteer || busy !== '',
+          onClick: () => { void sendMessage() },
+        }, busy === 'message' ? '发送中…' : '发送'),
+        h(ActionButton, {
+          tone: 'danger',
+          disabled: !canSteer || busy !== '',
+          title: '中断该子会话；输入框内容会作为中断原因',
+          onClick: () => { void interrupt() },
+        }, busy === 'interrupt' ? '中断中…' : '中断')),
+      h('div', { style: { color: muted, fontSize: '10px' } }, steerReason))
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 14px',
+          gap: '8px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flexShrink: 0 } },
+        h('span', { style: { fontWeight: 600, fontSize: '12.5px' } }, '会话'),
+        h('span', { style: { color: muted, fontSize: '11px' } }, totals),
+        h(ActionButton, { onClick: () => { void loadSessions() }, title: '台账每 5s 轮询' }, '刷新'),
+        h('span', { style: { marginLeft: 'auto', color: muted, fontSize: '10.5px' } },
+          'transcript 反向分页 · 自动尾随 10s')),
+      notice ? h(InlineNotice, { tone: notice.tone }, notice.text) : null,
+      error ? h(InlineNotice, { tone: 'error' }, error) : null,
+      !loaded && !error
+        ? h('div', { style: { color: muted, padding: '8px 2px' } }, '读取会话台账…')
+        : null,
+      h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          gap: '10px',
+          alignItems: 'stretch',
+          minWidth: 0,
+        },
+      },
+      // Left: the four ledger groups.
+      h('div', {
+        style: {
+          flex: '0 0 clamp(13rem, 22%, 18rem)',
+          minWidth: 0,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+          overflow: 'hidden',
+        },
+      },
+      h('div', {
+        style: {
+          flexShrink: 0,
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px',
+          padding: '6px 10px',
+          borderBottom: '1px solid ' + line,
+          background: raised,
+          fontSize: '11px',
+          fontWeight: 600,
+        },
+      },
+      h('span', null, '会话列表'),
+      h('span', { style: { marginLeft: 'auto', color: muted, fontWeight: 400 } }, String(allRows.length))),
+      h('div', {
+        role: 'listbox',
+        'aria-label': '会话列表',
+        style: {
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          padding: '4px 6px 8px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '2px',
+        },
+      }, groupSections)),
+      // Right: session header, steer, intent controls, transcript.
+      h('div', {
+        style: {
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+          overflow: 'hidden',
+        },
+      },
+      rightHeader,
+      steerBar,
+      workerControls,
+      h('div', {
+        ref: scrollRef,
+        style: {
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          padding: '10px 12px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+        },
+      },
+      !ref
+        ? h(EmptyState, {
+          title: '选择左侧一个会话',
+          hint: '主 Agent / Planner / Workers / 系统审计都可查看；没有 session ref 的旧记录无法读取宿主日志。',
+        })
+        : eventsUnavailable
+          ? h(EmptyState, {
+            title: 'transcript 不可用',
+            hint: '宿主没有提供 sessionQuery（或读取失败），该会话无法显示真实步骤。',
+            action: h(ActionButton, {
+              onClick: () => setTranscriptVersion((value) => value + 1),
+            }, '重试'),
+          })
+          : h(React.Fragment, null,
+            hasMore
+              ? h('div', { style: { display: 'flex', justifyContent: 'center' } },
+                h(ActionButton, {
+                  onClick: () => { void loadOlder() },
+                  disabled: loadingOlder,
+                }, loadingOlder ? '加载更早历史…' : '↑ 加载更早历史'))
+              : null,
+            eventsError ? h(InlineNotice, { tone: 'error' }, eventsError) : null,
+            !eventsLoaded && eventsError === ''
+              ? h('div', { style: { color: muted } }, '读取 transcript…')
+              : null,
+            eventsLoaded && events.length === 0 && eventsError === '' && !eventsUnavailable
+              ? h(EmptyState, { title: '暂无活动记录', hint: '该会话还没有可读的 transcript 事件。' })
+              : null,
+            transcriptRows.map((row, index) => h(TranscriptItem, {
+              key: transcriptKey(row) + ':' + index,
+              row,
+              expanded: expanded.has(transcriptKey(row)),
+              onToggle: () => toggleExpanded(transcriptKey(row)),
+            })))))),
+      h(ReasonDialog, {
+        open: Boolean(deleteTarget),
+        title: deleteTarget ? '删除 Worker 意图？' : '',
+        description: deleteTarget
+          ? '软删除会保留意图、血缘与产出，只把它置为已删除；规划者会据此重新规划。'
+          : '',
+        placeholder: '删除原因（必填）',
+        value: deleteTarget?.value ?? '',
+        error: deleteTarget?.error ?? '',
+        busy: deleteTarget?.busy === true,
+        confirmLabel: '确认删除',
+        tone: 'danger',
+        hint: '原因会写入意图记录（delete_reason）。',
+        onChange: (value) => setDeleteTarget((current) => (current ? { ...current, value } : current)),
+        onCancel: () => setDeleteTarget(null),
+        onConfirm: () => { void confirmDelete() },
+      }))
+    }
+
+    // ── 播报板 tab ───────────────────────────────────────────────────────────
+
+    /** Broadcast node types: the six kinds plus the `origin` fact subtype. */
+    const BROADCAST_TYPES = Object.freeze({
+      origin: { label: '起点', tone: 'slate', color: '#64748b' },
+      task: { label: '根任务', tone: 'slate', color: '#475569' },
+      goal: { label: '目标', tone: 'blue', color: '#3b82f6' },
+      intent: { label: '意图', tone: 'violet', color: '#8b5cf6' },
+      fact: { label: '事实', tone: 'green', color: '#22c55e' },
+      finding: { label: '漏洞', tone: 'rose', color: '#f43f5e' },
+      hint: { label: '提示', tone: 'violet', color: '#a855f7' },
+      digest: { label: '压缩', tone: 'slate', color: '#14b8a6' },
+    })
+
+    /** Type metadata of one broadcast node (`origin` is a fact state, not a kind). */
+    function broadcastTypeMeta(node) {
+      const type = node?.kind === 'fact' && node?.state === 'origin' ? 'origin' : String(node?.kind ?? '')
+      return BROADCAST_TYPES[type] ?? { label: type || '节点', tone: 'neutral', color: '#64748b' }
+    }
+
+    /** Filter chips (spec §2.8): 起点 rides along with 事实. */
+    const BROADCAST_KIND_FILTERS = Object.freeze([
+      { value: 'goal', label: '目标' },
+      { value: 'intent', label: '意图' },
+      { value: 'fact', label: '事实' },
+      { value: 'finding', label: '漏洞' },
+      { value: 'hint', label: '提示' },
+      { value: 'digest', label: '压缩' },
+    ])
+
+    /** Short Chinese relation labels used by the expanded row. */
+    const BROADCAST_RELATION_LABELS = Object.freeze({
+      spawns: '派生',
+      derived_from: '意图链',
+      yields: '产出',
+      proves: '证明',
+      covers: '压缩',
+      anchors: '锚定',
+    })
+
+    /** Relation label; unknown relations echo themselves. */
+    function broadcastRelationLabel(relation) {
+      return BROADCAST_RELATION_LABELS[relation] ?? String(relation ?? '')
+    }
+
+    /** Node states that are not task/intent states (broadcast board §1.3). */
+    const BROADCAST_STATE_META = Object.freeze({
+      finding: { confirmed: ['已确认', 'red'], dismissed: ['已排除', 'slate'] },
+      fact: { confirmed: ['已确认', 'green'], dismissed: ['已否定', 'slate'], origin: ['起点', 'slate'] },
+      hint: { active: ['待采纳', 'violet'], consumed: ['已采纳', 'slate'] },
+      digest: { active: ['生效中', 'green'], superseded: ['已替代', 'slate'] },
+    })
+
+    /** Label + tone of one node state; falls back to the shared domain tables. */
+    function broadcastStateMeta(node) {
+      const kind = String(node?.kind ?? '')
+      const state = String(node?.state ?? '')
+      const table = BROADCAST_STATE_META[kind]
+      if (table && table[state]) return { label: table[state][0], tone: table[state][1] }
+      const shared = CLIENT_STATUS[kind]?.[state]
+      if (shared) return { label: shared[0], tone: shared[1] }
+      return { label: state === '' ? EM_DASH : state, tone: 'neutral' }
+    }
+
+    /** Display title of one broadcast node (the route's `label` wins). */
+    function broadcastTitle(node) {
+      const payload = node?.payload && typeof node.payload === 'object' ? node.payload : {}
+      return String(node?.label || payload.text || payload.summary || payload.title || payload.name || node?.id || '')
+    }
+
+    /** Pretty payload body of one node; an empty payload is stated, not hidden. */
+    function broadcastPayloadText(node) {
+      const payload = node?.payload && typeof node.payload === 'object' ? node.payload : {}
+      if (Object.keys(payload).length === 0) return '（无 payload）'
+      try {
+        return JSON.stringify(payload, null, 2)
+      } catch {
+        return '（payload 无法序列化）'
+      }
+    }
+
+    /**
+     * Upstream / downstream neighbours of one page node.
+     * Edges are undirected in storage, so `to === id` is an upstream link and
+     * `from === id` a downstream one; anchor edges belong to the asset list and
+     * are skipped here.
+     * @param {string} nodeId - the page node.
+     * @param {object[]} edges - page edges.
+     * @param {object} refs - id → node summary map.
+     * @returns {{upstream: object[], downstream: object[]}} neighbours.
+     */
+    function broadcastLinksOf(nodeId, edges, refs) {
+      const upstream = []
+      const downstream = []
+      for (const edge of Array.isArray(edges) ? edges : []) {
+        if (!edge || edge.relation === 'anchors') continue
+        const collect = (otherId, bucket) => {
+          if (!otherId || otherId === nodeId) return
+          const ref = refs?.[otherId] ?? {}
+          bucket.push({
+            id: otherId,
+            relation: edge.relation,
+            label: ref.label || otherId,
+            kind: ref.kind ?? '',
+            state: ref.state ?? '',
+          })
+        }
+        if (edge.to === nodeId) collect(edge.from, upstream)
+        else if (edge.from === nodeId) collect(edge.to, downstream)
+      }
+      return { upstream, downstream }
+    }
+
+    /** One broadcast timeline row: clock + dot + collapsible content. */
+    function BroadcastRow(props) {
+      const { node } = props
+      const type = broadcastTypeMeta(node)
+      const state = broadcastStateMeta(node)
+      const payload = node?.payload && typeof node.payload === 'object' ? node.payload : {}
+      const priority = Number(payload.priority)
+      const title = broadcastTitle(node)
+      const nodeAssets = Array.isArray(props.assets)
+        ? props.assets.filter((asset) => asset && asset.nodeId === node.id)
+        : []
+      const links = broadcastLinksOf(node.id, props.edges, props.refs)
+      const deleteReason = payload.delete_reason || payload.deleteReason || ''
+      const expanded = props.expanded === true
+      const linkLine = (entry, bucket) => h('div', {
+        key: bucket + ':' + entry.id + ':' + entry.relation,
+        style: { display: 'flex', alignItems: 'center', gap: '6px', padding: '2px 0', minWidth: 0 },
+      },
+      h(Chip, { tone: 'slate', title: entry.relation }, broadcastRelationLabel(entry.relation)),
+      h('span', {
+        style: {
+          fontFamily: MONO_FONT,
+          fontSize: '10px',
+          color: muted,
+          flexShrink: 0,
+        },
+      }, '#' + shortId(entry.id, 10)),
+      h('span', {
+        style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      }, entry.label || entry.id),
+      entry.kind
+        ? h('span', { style: { color: muted, fontSize: '10px', flexShrink: 0 } }, broadcastTypeMeta(entry).label)
+        : null)
+      return h('div', {
+        style: {
+          display: 'grid',
+          gridTemplateColumns: '78px 26px minmax(0, 1fr)',
+          alignItems: 'stretch',
+          columnGap: '2px',
+        },
+      },
+      // Clock column: HH:MM:SS + relative time.
+      h('div', {
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'flex-end',
+          gap: '1px',
+          paddingTop: '7px',
+          color: muted,
+          fontSize: '10px',
+        },
+      },
+      h('span', {
+        style: { fontFamily: MONO_FONT, fontVariantNumeric: 'tabular-nums', color: ink, fontSize: '10.5px' },
+      }, formatClock(node.createdAt) || EM_DASH),
+      h(RelativeTime, { value: node.createdAt })),
+      // Timeline column: continuous line + one solid type dot.
+      h('div', {
+        style: { position: 'relative', display: 'flex', justifyContent: 'center', paddingTop: '9px' },
+      },
+      h('div', {
+        style: { position: 'absolute', top: 0, bottom: 0, left: '50%', width: '1px', background: line },
+      }),
+      h('div', {
+        title: type.label,
+        style: {
+          position: 'relative',
+          width: '11px',
+          height: '11px',
+          borderRadius: '999px',
+          background: type.color,
+          boxShadow: '0 0 0 4px ' + surface,
+          flexShrink: 0,
+        },
+      })),
+      // Content column.
+      h('div', {
+        style: {
+          borderBottom: '1px solid ' + line,
+          padding: '4px 0 8px',
+          minWidth: 0,
+          background: props.fresh ? 'rgba(77,141,255,0.07)' : 'transparent',
+        },
+      },
+      h('button', {
+        type: 'button',
+        'aria-expanded': expanded,
+        onClick: props.onToggle,
+        title: '展开 / 收起上下游与 payload',
+        style: {
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '6px',
+          width: '100%',
+          padding: '2px 0',
+          background: 'transparent',
+          border: 'none',
+          color: ink,
+          cursor: 'pointer',
+          textAlign: 'left',
+          fontSize: '12px',
+          minWidth: 0,
+        },
+      },
+      h('span', { style: { color: muted, width: '10px', flexShrink: 0, lineHeight: '18px' } }, expanded ? '▾' : '▸'),
+      h(Chip, { tone: type.tone, title: '节点类型' }, type.label),
+      h('span', {
+        title: node.id,
+        style: {
+          fontFamily: MONO_FONT,
+          fontSize: '10.5px',
+          color: muted,
+          flexShrink: 0,
+          maxWidth: '130px',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        },
+      }, '#' + shortId(node.id, 12)),
+      h(Chip, { tone: state.tone, title: '节点状态' }, state.label),
+      node.kind === 'goal' || node.kind === 'intent'
+        ? (Number.isFinite(priority) && priority > 0 ? h(Chip, { tone: 'amber', title: '优先级' }, 'P' + priority) : null)
+        : null,
+      props.fresh ? h(Chip, { tone: 'blue', title: '本次轮询新增' }, '新') : null,
+      h('span', {
+        style: {
+          flex: 1,
+          minWidth: 0,
+          lineHeight: '1.5',
+          ...(expanded
+            ? { whiteSpace: 'pre-wrap', wordBreak: 'break-word' }
+            : {
+              display: '-webkit-box',
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: 'vertical',
+              overflow: 'hidden',
+              wordBreak: 'break-word',
+            }),
+        },
+      }, title || '（无摘要）')),
+      expanded
+        ? h('div', {
+          style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '6px', paddingLeft: '16px' },
+        },
+        kvRow('节点', h('span', { style: { fontFamily: MONO_FONT, fontSize: '10.5px', wordBreak: 'break-all' } }, node.id)),
+        kvRow('类型', type.label),
+        kvRow('来源', String(payload.origin ?? payload.source ?? 'system')),
+        kvRow('时间', formatTime(node.createdAt)),
+        deleteReason
+          ? h('div', {
+            style: {
+              border: '1px solid rgba(239,68,68,0.4)',
+              background: 'rgba(239,68,68,0.08)',
+              borderRadius: '6px',
+              padding: '5px 8px',
+              color: '#dc2626',
+              fontSize: '11px',
+              wordBreak: 'break-word',
+            },
+          }, '删除原因：' + String(deleteReason))
+          : null,
+        nodeAssets.length > 0
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+            h('div', { style: { color: muted, fontSize: '10.5px' } }, '涉及资产 · ' + nodeAssets.length),
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px' } },
+              nodeAssets.map((asset) => h(Chip, {
+                key: asset.id,
+                tone: 'blue',
+                title: asset.kind,
+              }, String(asset.label || asset.key || asset.id)))))
+          : null,
+        h('div', {
+          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' },
+        },
+        h('div', null,
+          h('div', { style: { color: muted, fontSize: '10.5px', marginBottom: '2px' } },
+            '上游 · 由此而来（' + links.upstream.length + '）'),
+          links.upstream.length === 0
+            ? h('div', { style: { color: muted, fontSize: '11px' } }, '无上游')
+            : links.upstream.map((entry) => linkLine(entry, 'up'))),
+        h('div', null,
+          h('div', { style: { color: muted, fontSize: '10.5px', marginBottom: '2px' } },
+            '下游 · 由此产生（' + links.downstream.length + '）'),
+          links.downstream.length === 0
+            ? h('div', { style: { color: muted, fontSize: '11px' } }, '无下游')
+            : links.downstream.map((entry) => linkLine(entry, 'down')))),
+        h('div', null,
+          h('div', { style: { color: muted, fontSize: '10.5px', marginBottom: '2px' } }, 'payload'),
+          h('pre', {
+            style: {
+              margin: 0,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              fontFamily: MONO_FONT,
+              fontSize: '10.5px',
+              lineHeight: '1.5',
+              maxHeight: '220px',
+              overflow: 'auto',
+              background: raised,
+              border: '1px solid ' + line,
+              borderRadius: '6px',
+              padding: '6px 8px',
+            },
+          }, broadcastPayloadText(node))))
+        : null))
+    }
+
+    /**
+     * 播报板: the exploration nodes read as a day-grouped timeline instead of a
+     * topology. Search / kind chips / order feed the server page; the 8s poll
+     * only refreshes the first page while it is the live position (newest first)
+     * and otherwise only accumulates the unread count, so reading history is
+     * never interrupted by a list replacement.
+     */
+    function BroadcastTab(props) {
+      const { active, task } = props
+      const taskId = task.id
+      const [rows, setRows] = React.useState([])
+      const [total, setTotal] = React.useState(0)
+      const [edges, setEdges] = React.useState([])
+      const [refs, setRefs] = React.useState({})
+      const [assets, setAssets] = React.useState([])
+      const [page, setPage] = React.useState(1)
+      const [size, setSize] = React.useState(20)
+      const [order, setOrder] = React.useState('desc')
+      const [kind, setKind] = React.useState('')
+      const [search, setSearch] = React.useState('')
+      const [q, setQ] = React.useState('')
+      const [auto, setAuto] = React.useState(true)
+      const [expanded, setExpanded] = React.useState(() => new Set())
+      const [freshIds, setFreshIds] = React.useState(() => new Set())
+      const [pending, setPending] = React.useState(0)
+      const [loaded, setLoaded] = React.useState(false)
+      const [loading, setLoading] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const seen = React.useRef(new Set())
+      const requestSeq = React.useRef(0)
+      const streamKey = kind + '|' + q + '|' + order + '|' + size
+
+      const resetStream = React.useCallback(() => {
+        seen.current = new Set()
+        setFreshIds(new Set())
+        setPending(0)
+        setExpanded(new Set())
+      }, [])
+
+      // A different task is a different stream.
+      React.useEffect(() => {
+        resetStream()
+        setPage(1)
+        setKind('')
+        setSearch('')
+        setQ('')
+        setOrder('desc')
+      }, [taskId, resetStream])
+
+      // Search is debounced so typing does not page-hit on every keystroke.
+      React.useEffect(() => {
+        const timer = setTimeout(() => setQ(search.trim()), 300)
+        return () => clearTimeout(timer)
+      }, [search])
+
+      const fetchPage = React.useCallback(async (pageNumber, pageSize, orderValue, kindValue, query) => {
+        const params = new URLSearchParams({
+          taskId,
+          page: String(pageNumber),
+          size: String(pageSize),
+          order: orderValue,
+        })
+        if (kindValue) params.set('kind', kindValue)
+        if (query) params.set('q', query)
+        const payload = await requestJson(API + '/nodes?' + params.toString())
+        return {
+          rows: listOf(payload, 'items').filter((row) => row && typeof row === 'object'),
+          total: Number.isFinite(payload?.total) ? Number(payload.total) : 0,
+          edges: Array.isArray(payload?.edges) ? payload.edges : [],
+          refs: payload?.refs && typeof payload.refs === 'object' ? payload.refs : {},
+          assets: Array.isArray(payload?.assets) ? payload.assets : [],
+        }
+      }, [taskId])
+
+      const load = React.useCallback(async () => {
+        const seq = requestSeq.current + 1
+        requestSeq.current = seq
+        setLoading(true)
+        try {
+          const data = await fetchPage(page, size, order, kind, q)
+          if (requestSeq.current !== seq) return
+          setRows(data.rows)
+          setTotal(data.total)
+          setEdges(data.edges)
+          setRefs(data.refs)
+          setAssets(data.assets)
+          setError('')
+          const live = order === 'desc' && page === 1
+          if (live) {
+            const known = seen.current
+            const ids = data.rows.map((row) => String(row.id))
+            const fresh = known.size === 0 ? [] : ids.filter((id) => !known.has(id))
+            ids.forEach((id) => known.add(id))
+            setFreshIds(new Set(fresh))
+            setPending(0)
+          } else if (seen.current.size === 0) {
+            // Prime the unread baseline from page 1 so leaving the live position
+            // never reports the rows already on screen as unread.
+            const probePage = await fetchPage(1, size, 'desc', kind, q)
+            if (requestSeq.current !== seq) return
+            probePage.rows.forEach((row) => seen.current.add(String(row.id)))
+          }
+        } catch (exc) {
+          if (requestSeq.current === seq) setError('播报读取失败：' + (exc?.message || exc))
+        } finally {
+          if (requestSeq.current === seq) {
+            setLoading(false)
+            setLoaded(true)
+          }
+        }
+      }, [fetchPage, page, size, order, kind, q])
+
+      useActivePoll(active, 0, load, streamKey + '|' + page)
+
+      const probe = React.useCallback(async () => {
+        try {
+          const data = await fetchPage(1, size, 'desc', kind, q)
+          const known = seen.current
+          const ids = data.rows.map((row) => String(row.id))
+          if (known.size === 0) {
+            ids.forEach((id) => known.add(id))
+            setPending(0)
+            return
+          }
+          const unseen = ids.filter((id) => !known.has(id))
+          setPending(unseen.length)
+        } catch {
+          // A failed poll keeps the last values (spec §4.3).
+        }
+      }, [fetchPage, size, kind, q])
+
+      React.useEffect(() => {
+        if (!active || !auto) return undefined
+        const live = order === 'desc' && page === 1
+        const timer = setInterval(() => { void (live ? load() : probe()) }, 8000)
+        return () => clearInterval(timer)
+      }, [active, auto, order, page, load, probe])
+
+      const pageCount = Math.max(1, Math.ceil(total / size))
+      React.useEffect(() => {
+        if (page > pageCount) setPage(pageCount)
+      }, [page, pageCount])
+
+      const toggleExpanded = (id) => {
+        setExpanded((current) => {
+          const next = new Set(current)
+          if (next.has(id)) next.delete(id)
+          else next.add(id)
+          return next
+        })
+      }
+
+      const changeKind = (value) => {
+        resetStream()
+        setKind(value)
+        setPage(1)
+      }
+
+      const changeOrder = (value) => {
+        resetStream()
+        setOrder(value)
+        setPage(1)
+      }
+
+      const changeSize = (value) => {
+        resetStream()
+        setSize(value)
+        setPage(1)
+      }
+
+      const backToLive = () => {
+        setOrder('desc')
+        setPage(1)
+        setAuto(true)
+        setPending(0)
+      }
+
+      const groups = groupRowsByDay(rows)
+      const filtered = kind !== '' || q !== ''
+      const kindChipStyle = (value) => {
+        const activeKind = kind === value
+        const meta = BROADCAST_TYPES[value] ?? BROADCAST_TYPES.fact
+        const palette = TONES[meta.tone] ?? TONES.neutral
+        return {
+          height: '24px',
+          padding: '0 9px',
+          borderRadius: '999px',
+          border: '1px solid ' + (activeKind ? palette.border : line),
+          background: activeKind ? palette.bg : 'transparent',
+          color: activeKind ? palette.text : muted,
+          fontSize: '11px',
+          fontWeight: activeKind ? 600 : 400,
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+          flexShrink: 0,
+        }
+      }
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 14px',
+          gap: '8px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', flexShrink: 0 } },
+        h(TextInput, {
+          value: search,
+          placeholder: '搜索内容 / 来源 / 节点 id',
+          ariaLabel: '搜索播报内容',
+          onChange: setSearch,
+          style: { width: 'min(260px, 40vw)' },
+        }),
+        BROADCAST_KIND_FILTERS.map((item) => h('button', {
+          key: item.value,
+          type: 'button',
+          'aria-pressed': kind === item.value,
+          title: '只看「' + item.label + '」节点',
+          onClick: () => changeKind(kind === item.value ? '' : item.value),
+          style: kindChipStyle(item.value),
+        }, item.label)),
+        filtered
+          ? h(ActionButton, {
+            title: '清除类型与搜索筛选',
+            onClick: () => {
+              resetStream()
+              setKind('')
+              setSearch('')
+              setQ('')
+              setPage(1)
+            },
+          }, '清除')
+          : null,
+        h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+          h(ActionButton, {
+            title: order === 'desc' ? '切换到最早在前' : '切换到最新在前',
+            onClick: () => changeOrder(order === 'desc' ? 'asc' : 'desc'),
+          }, order === 'desc' ? '最新在前' : '最早在前'),
+          h(ActionButton, {
+            title: auto ? '暂停自动刷新' : '恢复自动刷新（仅第一页最新）',
+            onClick: () => {
+              const next = !auto
+              setAuto(next)
+              // Resuming the live position should not wait one 8s tick.
+              if (next) void load()
+            },
+          }, auto ? '自动刷新' : '已暂停'),
+          h(ActionButton, { onClick: () => { void load() }, disabled: loading }, loading ? '读取中…' : '刷新'))),
+      pending > 0
+        ? h('button', {
+          type: 'button',
+          onClick: backToLive,
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '6px',
+            width: '100%',
+            padding: '5px 10px',
+            borderRadius: '7px',
+            border: '1px solid ' + accent,
+            background: 'rgba(77,141,255,0.1)',
+            color: accent,
+            fontSize: '11.5px',
+            fontWeight: 600,
+            cursor: 'pointer',
+            flexShrink: 0,
+          },
+        }, '↑ ' + pending + ' 条新播报 · 回到最新')
+        : null,
+      h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+          padding: '8px 12px 10px',
+          boxSizing: 'border-box',
+        },
+      },
+      error ? h('div', { style: { marginBottom: '6px' } }, h(InlineNotice, { tone: 'error' }, error)) : null,
+      !loaded && loading
+        ? h('div', { style: { color: muted, padding: '10px 2px' } }, '读取播报…')
+        : null,
+      loaded && rows.length === 0 && !error
+        ? h(EmptyState, {
+          title: filtered ? '没有符合条件的播报' : '这个任务还没有产生探索节点',
+          hint: filtered
+            ? '调整搜索或类型筛选，或点「清除」查看全部节点。'
+            : 'planner / worker 写入节点后，这里会按日期产生时间轴。',
+        })
+        : null,
+      groups.map((group) => h('div', { key: group.key },
+        h('div', {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '8px 0 3px 104px',
+            color: muted,
+            fontSize: '10.5px',
+            fontWeight: 600,
+          },
+        },
+        h('span', null, group.label),
+        h('span', {
+          style: { flex: 1, height: '1px', background: line },
+        })),
+        group.rows.map((node) => h(BroadcastRow, {
+          key: node.id,
+          node,
+          edges,
+          refs,
+          assets,
+          fresh: freshIds.has(String(node.id)),
+          expanded: expanded.has(node.id),
+          onToggle: () => toggleExpanded(node.id),
+        }))))),
+      h('div', { style: { flexShrink: 0, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+        h(Pager, {
+          page,
+          pageSize: size,
+          total,
+          disabled: loading,
+          onPage: setPage,
+          onPageSize: changeSize,
+        }),
+        h('span', { style: { color: muted, fontSize: '10.5px' } },
+          '8s 轮询仅第一页最新；离开后累计未读')))
+    }
+
+    // ── 复测 tab ─────────────────────────────────────────────────────────────
+
+    /** Page size of the retest master list (spec §2.5 hard-codes 20). */
+    const RETEST_PAGE_SIZE = 20
+
+    /**
+     * 复测: master-detail. The left card picks a finding (client paging over the
+     * task's findings), the right card shows that finding's retest history and
+     * starts a new independent verifier run.
+     *
+     * At most one active retest per finding is a Host invariant: the button is
+     * disabled while one is `pending`/`running`, and a 200 response (the reused
+     * row) is reported as such instead of pretending a second run started.
+     */
+    function RetestsTab(props) {
+      const { active, task, onOpenSession, onOpenTab } = props
+      const taskId = task.id
+      const [findings, setFindings] = React.useState([])
+      const [findingsError, setFindingsError] = React.useState('')
+      const [findingsLoaded, setFindingsLoaded] = React.useState(false)
+      const [selectedId, setSelectedId] = React.useState('')
+      const [page, setPage] = React.useState(1)
+      const [retests, setRetests] = React.useState([])
+      const [activeRetests, setActiveRetests] = React.useState([])
+      const [retestsError, setRetestsError] = React.useState('')
+      const [retestsLoaded, setRetestsLoaded] = React.useState(false)
+      const [dialog, setDialog] = React.useState(null)
+      const [notice, setNotice] = React.useState(null)
+
+      const loadFindings = React.useCallback(async () => {
+        try {
+          const payload = await requestJson(API + '/findings?taskId=' + encodeURIComponent(taskId))
+          setFindings(sortNewest(listOf(payload, 'findings'), 'createdAt'))
+          setFindingsError('')
+        } catch (exc) {
+          setFindingsError('漏洞列表读取失败：' + (exc?.message || exc))
+        } finally {
+          setFindingsLoaded(true)
+        }
+      }, [taskId])
+
+      const reloadFindings = useActivePoll(active, 5000, loadFindings, taskId)
+
+      const pageCount = Math.max(1, Math.ceil(findings.length / RETEST_PAGE_SIZE))
+      const currentPage = Math.min(page, pageCount)
+      React.useEffect(() => {
+        if (page > pageCount) setPage(pageCount)
+      }, [page, pageCount])
+      React.useEffect(() => {
+        setPage(1)
+      }, [taskId])
+
+      const pageFindings = findings.slice((currentPage - 1) * RETEST_PAGE_SIZE, currentPage * RETEST_PAGE_SIZE)
+      const selected = findings.find((item) => item.id === selectedId) ?? findings[0] ?? null
+      const selectedFindingId = selected?.id ?? ''
+
+      React.useEffect(() => {
+        if (findings.length === 0) {
+          setSelectedId('')
+          return
+        }
+        if (!findings.some((item) => item.id === selectedId)) setSelectedId(findings[0].id)
+      }, [findings, selectedId])
+
+      const loadRetests = React.useCallback(async () => {
+        if (!selectedFindingId) {
+          setRetests([])
+          setActiveRetests([])
+          setRetestsLoaded(true)
+          return
+        }
+        // The history and the task's active rows are independent reads: one
+        // failed route degrades only its own section.
+        const results = await Promise.allSettled([
+          requestJson(API + '/retests?findingId=' + encodeURIComponent(selectedFindingId)),
+          requestJson(API + '/retests/active?taskId=' + encodeURIComponent(taskId)),
+        ])
+        if (results[0].status === 'fulfilled') {
+          setRetests(sortNewest(listOf(results[0].value, 'retests'), 'createdAt'))
+          setRetestsError('')
+        } else {
+          setRetestsError('复测记录读取失败：' + (results[0].reason?.message || results[0].reason))
+        }
+        setActiveRetests(results[1].status === 'fulfilled' ? listOf(results[1].value, 'retests') : [])
+        setRetestsLoaded(true)
+      }, [selectedFindingId, taskId])
+
+      const reloadRetests = useActivePoll(active, 3000, loadRetests, selectedFindingId)
+
+      const activeRetest = activeRetests.find((row) => row.findingId === selectedFindingId)
+        ?? retests.find((row) => row.status === 'pending' || row.status === 'running')
+        ?? null
+
+      const openDialog = () => {
+        if (!selected) return
+        if (activeRetest) {
+          setNotice({
+            tone: 'error',
+            text: '该漏洞已有进行中的复测' + (activeRetest.sessionRef ? '，可点击「复测中」查看会话' : ''),
+          })
+          return
+        }
+        setDialog({ value: '', error: '', busy: false })
+      }
+
+      const startRetest = async () => {
+        if (!selected || !dialog) return
+        setDialog((current) => (current ? { ...current, busy: true, error: '' } : current))
+        try {
+          // The route accepts only findingId and notes; taskId is derived from
+          // the finding, so it is deliberately not sent.
+          const payload = await postJson(API + '/retests', {
+            findingId: selected.id,
+            notes: String(dialog.value ?? '').trim(),
+          })
+          const created = payload?.created !== false
+          const retest = payload?.retest ?? null
+          setDialog(null)
+          setNotice({
+            tone: 'ok',
+            text: created
+              ? '复测已启动' + (retest?.sessionRef ? '，可点击「复测中」查看会话' : '')
+              : '该漏洞已有进行中的复测，已复用现有记录'
+                + (payload?.notesApplied === false ? '（备注未覆盖）' : ''),
+          })
+          if (retest) {
+            setRetests((current) => [retest, ...current.filter((row) => row.id !== retest.id)])
+          }
+          void reloadRetests()
+          void reloadFindings()
+        } catch (exc) {
+          if (exc?.status === 409) {
+            setDialog(null)
+            setNotice({ tone: 'error', text: '该漏洞已有进行中的复测，已刷新列表' })
+            void reloadRetests()
+            return
+          }
+          setDialog((current) => (current
+            ? { ...current, busy: false, error: '发起复测失败：' + (exc?.message || exc) }
+            : current))
+        }
+      }
+
+      const findingName = (item) => item?.name || item?.summary || item?.id || '未命名漏洞'
+      const verdictBadge = (row) => {
+        const status = String(row?.status ?? '')
+        const verdict = String(row?.verdict ?? '')
+        if (status === 'completed' && verdict !== '') {
+          const tone = verdict === 'reproduced' ? 'red' : verdict === 'fixed' ? 'green' : 'amber'
+          return h(Chip, { tone, title: '复测结论' }, statusLabel('verdict', verdict))
+        }
+        return h(StatusBadge, { domain: 'retest', value: status || 'pending' })
+      }
+
+      const renderRetest = (row) => {
+        const evidenceText = String(row.evidence ?? '').trim()
+        const summaryText = String(row.summary ?? '').trim()
+        const notesText = String(row.notes ?? '').trim()
+        const errorText = String(row.error ?? '').trim()
+        return h('div', {
+          key: row.id,
+          style: {
+            border: '1px solid ' + line,
+            borderRadius: '8px',
+            padding: '8px 10px',
+            background: raised,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '4px',
+            minWidth: 0,
+          },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 } },
+          verdictBadge(row),
+          row.verdict && row.status !== 'completed'
+            ? h(Chip, { tone: 'slate', title: '过程状态' }, statusLabel('retest', row.status))
+            : null,
+          h('span', {
+            title: row.id,
+            style: {
+              fontFamily: MONO_FONT,
+              fontSize: '10.5px',
+              color: muted,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            },
+          }, '#' + shortId(row.id, 14)),
+          h(RelativeTime, { value: row.createdAt }),
+          h('span', { style: { marginLeft: 'auto' } },
+            row.sessionRef
+              ? h(ActionButton, {
+                title: '在会话 tab 打开该复测的 verifier 会话',
+                onClick: () => onOpenSession?.(row.sessionRef),
+              }, '查看会话')
+              : h('span', { style: { color: muted, fontSize: '10.5px' } }, '会话未关联'))),
+        summaryText ? h('div', { style: { wordBreak: 'break-word', lineHeight: '1.6' } }, summaryText) : null,
+        errorText
+          ? h('div', {
+            style: {
+              border: '1px solid rgba(239,68,68,0.4)',
+              background: 'rgba(239,68,68,0.08)',
+              borderRadius: '6px',
+              padding: '5px 8px',
+              color: '#dc2626',
+              fontSize: '11px',
+              wordBreak: 'break-word',
+            },
+          }, errorText)
+          : null,
+        notesText
+          ? h('div', { style: { color: muted, fontSize: '11px', wordBreak: 'break-word' } }, '补充说明：' + notesText)
+          : null,
+        evidenceText
+          ? h('details', { style: { marginTop: '2px' } },
+            h('summary', {
+              style: { cursor: 'pointer', color: accent, fontSize: '11px', userSelect: 'none' },
+            }, '复测证据'),
+            h('pre', {
+              style: {
+                margin: '4px 0 0',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                fontFamily: MONO_FONT,
+                fontSize: '11px',
+                lineHeight: '1.55',
+                maxHeight: '260px',
+                overflow: 'auto',
+                background: surface,
+                border: '1px solid ' + line,
+                borderRadius: '6px',
+                padding: '7px 8px',
+              },
+            }, evidenceText))
+          : null,
+        h('div', { style: { color: muted, fontSize: '10px', display: 'flex', gap: '10px', flexWrap: 'wrap' } },
+          h('span', null, '创建 ' + formatTime(row.createdAt)),
+          row.startedAt ? h('span', null, '开始 ' + formatTime(row.startedAt)) : null,
+          row.finishedAt ? h('span', null, '完成 ' + formatTime(row.finishedAt)) : null))
+      }
+
+      const carrier = selected
+        ? h('div', {
+          style: {
+            border: '1px solid ' + line,
+            borderRadius: '8px',
+            padding: '9px 11px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '4px',
+            minWidth: 0,
+          },
+        },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+          h('span', {
+            style: {
+              fontWeight: 600,
+              fontSize: '13px',
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            },
+          }, findingName(selected)),
+          h(StatusBadge, { domain: 'severity', value: selected.severity ?? 'info' }),
+          h(StatusBadge, { domain: 'finding', value: selected.status ?? 'pending' }),
+          h('span', { style: { marginLeft: 'auto' } },
+            h(ActionButton, {
+              title: '切到「发现」tab 查看该记录',
+              onClick: () => onOpenTab?.('findings'),
+            }, '漏洞详情 ↗'))),
+        h('div', {
+          title: selected.summary || '',
+          style: {
+            color: muted,
+            fontSize: '11px',
+            lineHeight: '1.5',
+            display: '-webkit-box',
+            WebkitLineClamp: 3,
+            WebkitBoxOrient: 'vertical',
+            overflow: 'hidden',
+            wordBreak: 'break-word',
+          },
+        }, selected.summary || '（无摘要）'),
+        h('div', { style: { color: muted, fontSize: '10px', fontFamily: MONO_FONT, wordBreak: 'break-all' } },
+          selected.id))
+        : null
+
+      const historyPanel = selected
+        ? h('div', {
+          style: {
+            flex: 1,
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            border: '1px solid ' + line,
+            borderRadius: '8px',
+            overflow: 'hidden',
+          },
+        },
+        h('div', {
+          style: {
+            flexShrink: 0,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            flexWrap: 'wrap',
+            padding: '7px 10px',
+            borderBottom: '1px solid ' + line,
+            background: raised,
+          },
+        },
+        h('span', { style: { fontWeight: 600, fontSize: '12px' } }, '漏洞复测'),
+        h('span', { style: { color: muted, fontSize: '10.5px' } },
+          '在独立会话中验证当前状态，保留每次复测的结论与证据。'),
+        h('span', { style: { marginLeft: 'auto', display: 'inline-flex', gap: '6px' } },
+          activeRetest
+            ? h(ActionButton, {
+              tone: 'primary',
+              title: '查看正在进行的复测会话',
+              onClick: () => {
+                if (activeRetest.sessionRef) onOpenSession?.(activeRetest.sessionRef)
+                else setNotice({ tone: 'error', text: '该复测还没有关联会话' })
+              },
+            }, '复测中')
+            : h(ActionButton, {
+              tone: 'primary',
+              onClick: openDialog,
+              title: '为当前漏洞发起一次独立复测',
+            }, '发起复测'),
+          h(ActionButton, {
+            onClick: () => { void reloadRetests() },
+            disabled: retestsLoaded === false,
+          }, '刷新'))),
+        h('div', {
+          style: {
+            flex: 1,
+            minHeight: 0,
+            overflow: 'auto',
+            padding: '8px 10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+          },
+        },
+        notice ? h(InlineNotice, { tone: notice.tone }, notice.text) : null,
+        retestsError ? h(InlineNotice, { tone: 'error' }, retestsError) : null,
+        !retestsLoaded && !retestsError
+          ? h('div', { style: { color: muted, padding: '6px 0' } }, '读取复测记录…')
+          : null,
+        retestsLoaded && retests.length === 0 && !retestsError
+          ? h(EmptyState, {
+            title: '暂无复测记录',
+            hint: '修复部署完成后，可发起复测并比较新旧证据。',
+            action: activeRetest
+              ? null
+              : h(ActionButton, { onClick: openDialog }, '发起复测'),
+          })
+          : null,
+        retests.map(renderRetest)))
+        : h(EmptyState, {
+          title: '选择左侧一个漏洞',
+          hint: '本任务发现漏洞后，可在这里查看复测记录或发起新的复测。',
+        })
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 14px',
+          gap: '8px',
+          boxSizing: 'border-box',
+        },
+      },
+      findingsError ? h(InlineNotice, { tone: 'error' }, findingsError) : null,
+      h('div', {
+        style: { flex: 1, minHeight: 0, display: 'flex', gap: '10px', alignItems: 'stretch', minWidth: 0 },
+      },
+      // Left: finding picker, paged client-side.
+      h('div', {
+        style: {
+          flex: '0 0 clamp(15rem, 26%, 22rem)',
+          minWidth: 0,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+          overflow: 'hidden',
+        },
+      },
+      h('div', {
+        style: {
+          flexShrink: 0,
+          padding: '7px 10px',
+          borderBottom: '1px solid ' + line,
+          background: raised,
+        },
+      },
+      h('div', { style: { fontWeight: 600, fontSize: '12px' } }, '选择漏洞 · ' + findings.length),
+      h('div', { style: { color: muted, fontSize: '10.5px' } },
+        '查看本任务漏洞的复测记录，或发起新的复测。')),
+      h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          padding: '6px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+        },
+      },
+      !findingsLoaded && !findingsError
+        ? h('div', { style: { color: muted, padding: '6px 6px' } }, '读取漏洞列表…')
+        : null,
+      findingsLoaded && findings.length === 0 && !findingsError
+        ? h(EmptyState, {
+          title: '暂无可复测漏洞',
+          hint: '本任务发现漏洞后，可在这里手动发起复测。',
+        })
+        : null,
+      pageFindings.map((item) => {
+        const isSelected = selected?.id === item.id
+        const name = findingName(item)
+        return h('button', {
+          key: item.id,
+          type: 'button',
+          'aria-pressed': isSelected,
+          'aria-label': '选择漏洞：' + name,
+          title: name,
+          onClick: () => {
+            setSelectedId(item.id)
+            setNotice(null)
+          },
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'flex-start',
+            gap: '4px',
+            width: '100%',
+            padding: '7px 8px',
+            borderRadius: '7px',
+            cursor: 'pointer',
+            textAlign: 'left',
+            border: '1px solid ' + (isSelected ? accent : 'transparent'),
+            background: isSelected ? raised : 'transparent',
+            color: ink,
+            fontSize: '11.5px',
+            boxSizing: 'border-box',
+            minWidth: 0,
+          },
+        },
+        h('span', {
+          style: {
+            lineHeight: '1.45',
+            display: '-webkit-box',
+            WebkitLineClamp: 2,
+            WebkitBoxOrient: 'vertical',
+            overflow: 'hidden',
+            wordBreak: 'break-word',
+            fontWeight: isSelected ? 600 : 400,
+          },
+        }, name),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' } },
+          h(StatusBadge, { domain: 'severity', value: item.severity ?? 'info' }),
+          h(StatusBadge, { domain: 'finding', value: item.status ?? 'pending' })))
+      })),
+      h('div', {
+        style: {
+          flexShrink: 0,
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          padding: '6px 10px',
+          borderTop: '1px solid ' + line,
+          background: raised,
+          color: muted,
+          fontSize: '10.5px',
+        },
+      },
+      h('span', { style: { fontVariantNumeric: 'tabular-nums' } },
+        '第 ' + currentPage + ' / ' + pageCount + ' 页'),
+      h('span', { style: { marginLeft: 'auto', display: 'inline-flex', gap: '4px' } },
+        h(ActionButton, {
+          disabled: currentPage <= 1,
+          title: '上一页漏洞',
+          onClick: () => setPage(Math.max(1, currentPage - 1)),
+        }, '‹'),
+        h(ActionButton, {
+          disabled: currentPage >= pageCount,
+          title: '下一页漏洞',
+          onClick: () => setPage(Math.min(pageCount, currentPage + 1)),
+        }, '›')))),
+      // Right: finding header + retest history.
+      h('div', {
+        style: {
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+        },
+      },
+      carrier,
+      historyPanel)),
+      h(ReasonDialog, {
+        open: Boolean(dialog),
+        title: selected ? '复测漏洞：' + findingName(selected) : '',
+        description: '该漏洞会在一个独立 verifier 子会话中被重新验证，结论写回本次复测记录。',
+        placeholder: '例如：使用原测试账号验证原接口；修复版本为 v2。',
+        hint: '可补充修复版本、测试条件或本次限制（可选，最多 4000 字）。',
+        maxLength: 4000,
+        value: dialog?.value ?? '',
+        error: dialog?.error ?? '',
+        busy: dialog?.busy === true,
+        confirmLabel: '开始复测',
+        busyLabel: '正在创建…',
+        onChange: (value) => setDialog((current) => (current ? { ...current, value } : current)),
+        onCancel: () => setDialog(null),
+        onConfirm: () => { void startRetest() },
+      }))
+    }
+
+    // ── 拦截审批 tab ─────────────────────────────────────────────────────────
+
+    /** Approval-status filter order from the shared vocabulary. */
+    const APPROVAL_STATUS_OPTIONS = Object.freeze(Object.keys(CLIENT_STATUS.approval))
+
+    /** Chinese label of one approval decision source. */
+    function decisionSourceLabel(value) {
+      if (value === 'human') return '人工'
+      if (value === 'rule') return '规则'
+      if (value === 'model') return '模型'
+      return '来源未知'
+    }
+
+    /**
+     * 拦截审批: the task's approval records as an expandable table.
+     *
+     * Rows are decided in place (允许 / 拒绝 + optional note); the expanded row
+     * joins the guarded finding's evidence lazily, so opening one record costs
+     * one read. The tab reports the pending count to the parent so the tab-bar
+     * badge stays in sync after every load and decision.
+     */
+    function ApprovalsTab(props) {
+      const { active, task, onPendingChange } = props
+      const taskId = task.id
+      const [rows, setRows] = React.useState([])
+      const [pendingCount, setPendingCount] = React.useState(null)
+      const [status, setStatus] = React.useState('')
+      const [page, setPage] = React.useState(1)
+      const [pageSize, setPageSize] = React.useState(20)
+      const [loaded, setLoaded] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [expandedId, setExpandedId] = React.useState('')
+      const [notes, setNotes] = React.useState({})
+      const [busyId, setBusyId] = React.useState('')
+      const [notice, setNotice] = React.useState(null)
+      const [findings, setFindings] = React.useState({})
+
+      const load = React.useCallback(async () => {
+        const params = new URLSearchParams({ taskId })
+        if (status) params.set('status', status)
+        try {
+          const payload = await requestJson(API + '/approvals?' + params.toString())
+          const nextRows = sortNewest(listOf(payload, 'approvals'), 'createdAt')
+          setRows(nextRows)
+          let count
+          if (status === '' || status === 'pending') {
+            count = nextRows.filter((row) => row.status === 'pending').length
+          } else {
+            // The badge is task-wide, so a filtered view needs its own pending
+            // read instead of reporting the filtered subset.
+            const pendingPayload = await requestJson(
+              API + '/approvals?taskId=' + encodeURIComponent(taskId) + '&status=pending',
+            )
+            count = listOf(pendingPayload, 'approvals').filter((row) => row.status === 'pending').length
+          }
+          setPendingCount(count)
+          onPendingChange?.(count)
+          setError('')
+        } catch (exc) {
+          setError('审批记录读取失败：' + (exc?.message || exc))
+        } finally {
+          setLoaded(true)
+        }
+      }, [taskId, status, onPendingChange])
+
+      const reload = useActivePoll(active, 5000, load, taskId + '|' + status)
+
+      React.useEffect(() => {
+        setPage(1)
+        setExpandedId('')
+      }, [status, taskId])
+
+      const pageCount = Math.max(1, Math.ceil(rows.length / pageSize))
+      const currentPage = Math.min(page, pageCount)
+      React.useEffect(() => {
+        if (page > pageCount) setPage(pageCount)
+      }, [page, pageCount])
+      const pageRows = rows.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+
+      const loadFinding = React.useCallback(async (findingId) => {
+        if (!findingId) return
+        setFindings((current) => ({ ...current, [findingId]: { loading: true } }))
+        try {
+          const payload = await requestJson(API + '/findings?id=' + encodeURIComponent(findingId))
+          setFindings((current) => ({
+            ...current,
+            [findingId]: { loading: false, finding: payload?.finding ?? null },
+          }))
+        } catch (exc) {
+          setFindings((current) => ({
+            ...current,
+            [findingId]: { loading: false, error: exc?.message || String(exc) },
+          }))
+        }
+      }, [])
+
+      const toggleRow = (row) => {
+        const next = expandedId === row.id ? '' : row.id
+        setExpandedId(next)
+        const cached = findings[row.findingId]
+        if (next && (!cached || cached.error)) void loadFinding(row.findingId)
+      }
+
+      const decide = async (row, decision) => {
+        if (busyId !== '') return
+        setBusyId(row.id)
+        setNotice(null)
+        try {
+          const note = String(notes[row.id] ?? '').trim()
+          // The route accepts only id/decision/note; anything else is a 400.
+          await postJson(API + '/approvals/decide', note !== ''
+            ? { id: row.id, decision, note }
+            : { id: row.id, decision })
+          setNotice({
+            tone: 'ok',
+            text: decision === 'allowed'
+              ? '已允许：finding 将置为「已确认」'
+              : '已拒绝：finding 将置为「误报」',
+          })
+          setFindings((current) => {
+            const next = { ...current }
+            delete next[row.findingId]
+            return next
+          })
+          // The decided record is still expanded: re-read its finding so the
+          // evidence panel shows the status the decision just wrote back.
+          if (expandedId === row.id) void loadFinding(row.findingId)
+          await load()
+        } catch (exc) {
+          setNotice({
+            tone: 'error',
+            text: exc?.status === 409
+              ? '该审批已被处理：' + (exc?.message || exc)
+              : '审批失败：' + (exc?.message || exc),
+          })
+          if (exc?.status === 409) await load()
+        } finally {
+          setBusyId('')
+        }
+      }
+
+      const findingEvidence = (row) => {
+        const entry = findings[row.findingId]
+        if (!entry) return h('div', { style: { color: muted, fontSize: '11px' } }, '展开时读取 finding 证据…')
+        if (entry.loading) return h('div', { style: { color: muted, fontSize: '11px' } }, '读取 finding 证据…')
+        if (entry.error) {
+          return h('div', { style: { color: '#dc2626', fontSize: '11px', wordBreak: 'break-word' } },
+            '证据读取失败：' + entry.error)
+        }
+        const finding = entry.finding
+        if (!finding) return h('div', { style: { color: muted, fontSize: '11px' } }, '该 finding 已不在当前任务中。')
+        return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', minWidth: 0 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+            h(StatusBadge, { domain: 'severity', value: finding.severity ?? 'info' }),
+            h(StatusBadge, { domain: 'finding', value: finding.status ?? 'pending' }),
+            h('span', { style: { fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              finding.name || finding.id)),
+          h('div', { style: { color: muted, fontSize: '10.5px' } }, '摘要'),
+          h('div', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '11.5px', lineHeight: '1.55' } },
+            finding.summary || '（无摘要）'),
+          h('div', { style: { color: muted, fontSize: '10.5px' } }, '证据 / PoC'),
+          h('pre', {
+            style: {
+              margin: 0,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              fontFamily: MONO_FONT,
+              fontSize: '11px',
+              lineHeight: '1.55',
+              maxHeight: '240px',
+              overflow: 'auto',
+              background: surface,
+              border: '1px solid ' + line,
+              borderRadius: '6px',
+              padding: '7px 8px',
+            },
+          }, String(finding.evidence ?? '').trim() || '（未记录证据）'))
+      }
+
+      const columns = [
+        { key: 'expand', label: '', width: '26px' },
+        { key: 'status', label: '状态', width: '92px' },
+        { key: 'finding', label: 'finding', width: 'auto' },
+        { key: 'severity', label: '严重度', width: '78px' },
+        { key: 'source', label: '来源', width: '128px' },
+        { key: 'reason', label: '理由', width: '18%' },
+        { key: 'decisionSource', label: '决策来源', width: '82px' },
+        { key: 'executionStatus', label: '执行状态', width: '104px' },
+        { key: 'createdAt', label: '时间', width: '104px' },
+      ]
+
+      const cell = (row, column, index) => {
+        if (column.key === 'expand') {
+          return h('span', { style: { color: muted, fontSize: '11px' } }, expandedId === row.id ? '▾' : '▸')
+        }
+        if (column.key === 'status') return h(StatusBadge, { domain: 'approval', value: row.status })
+        if (column.key === 'finding') {
+          return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 } },
+            h('span', {
+              title: row.findingName || row.findingId,
+              style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, row.findingName || row.findingId || EM_DASH),
+            h('span', {
+              style: {
+                fontFamily: MONO_FONT,
+                fontSize: '10px',
+                color: muted,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              },
+            }, String(row.findingId ?? '')))
+        }
+        if (column.key === 'severity') {
+          return h(StatusBadge, {
+            domain: 'severity',
+            value: row.findingSeverity || row.severity || 'info',
+          })
+        }
+        if (column.key === 'source') {
+          return row.taskId
+            ? h('span', {
+              title: row.taskId,
+              style: {
+                fontFamily: MONO_FONT,
+                fontSize: '10.5px',
+                color: muted,
+                display: 'block',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              },
+            }, '任务 ' + shortId(row.taskId, 10))
+            : h('span', { style: { color: muted } }, EM_DASH)
+        }
+        if (column.key === 'reason') {
+          return h('span', {
+            title: row.reason || '未记录理由',
+            style: {
+              display: 'block',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              color: row.reason ? ink : muted,
+            },
+          }, row.reason || '未记录理由')
+        }
+        if (column.key === 'decisionSource') {
+          return h(Chip, {
+            tone: row.decisionSource === 'human' ? 'blue' : row.decisionSource ? 'violet' : 'slate',
+            title: String(row.decisionSource ?? ''),
+          }, decisionSourceLabel(row.decisionSource))
+        }
+        if (column.key === 'executionStatus') {
+          return h(StatusBadge, { domain: 'execution', value: row.executionStatus || 'not_started' })
+        }
+        if (column.key === 'createdAt') return h(RelativeTime, { value: row.createdAt })
+        return h('span', { title: row[column.key] }, formatCell(row[column.key]))
+      }
+
+      const detail = (row) => h('tr', { key: row.id + ':detail' },
+        h('td', {
+          colSpan: columns.length,
+          style: { padding: '0 10px 10px', background: raised, borderTop: '1px dashed ' + line },
+        },
+        h('div', {
+          style: {
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+            gap: '12px',
+            padding: '10px 2px 2px',
+          },
+        },
+        // Left: the approval record itself.
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 } },
+          h('div', { style: { fontWeight: 600, fontSize: '11.5px' } }, '审批记录'),
+          kvRow('审批 ID', h('span', { style: { fontFamily: MONO_FONT, fontSize: '10.5px', wordBreak: 'break-all' } }, row.id)),
+          kvRow('状态', h(StatusBadge, { domain: 'approval', value: row.status })),
+          kvRow('决策来源', h(Chip, { tone: row.decisionSource === 'human' ? 'blue' : 'violet' },
+            decisionSourceLabel(row.decisionSource))),
+          kvRow('执行状态', h(StatusBadge, { domain: 'execution', value: row.executionStatus || 'not_started' })),
+          kvRow('来源', row.taskId ? '任务 ' + row.taskId : EM_DASH),
+          kvRow('申请时间', formatTime(row.createdAt)),
+          kvRow('决定时间', row.decidedAt ? formatTime(row.decidedAt) : EM_DASH),
+          h('div', { style: { color: muted, fontSize: '10.5px', marginTop: '4px' } }, '审批理由 / 备注'),
+          h('div', {
+            style: {
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              fontSize: '11.5px',
+              background: surface,
+              border: '1px solid ' + line,
+              borderRadius: '6px',
+              padding: '6px 8px',
+            },
+          }, row.reason || '未记录审批理由'),
+          h('div', { style: { color: muted, fontSize: '10px', marginTop: '2px' } },
+            '允许会把 finding 置为「已确认」，拒绝置为「误报」；执行状态由 Host 在写入后回填。')),
+        // Right: the guarded finding's evidence.
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 } },
+          h('div', { style: { fontWeight: 600, fontSize: '11.5px' } }, 'finding 证据'),
+          findingEvidence(row))),
+        // Actions: only a pending record may be decided.
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '10px' } },
+          row.status === 'pending'
+            ? h(React.Fragment, null,
+              h(TextInput, {
+                value: notes[row.id] ?? '',
+                placeholder: '备注（可选，写入审批理由）',
+                ariaLabel: '审批备注',
+                onChange: (value) => setNotes((current) => ({ ...current, [row.id]: value })),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') void decide(row, 'allowed')
+                },
+                style: { flex: 1, minWidth: '180px' },
+              }),
+              h(ActionButton, {
+                tone: 'primary',
+                disabled: busyId !== '',
+                onClick: () => { void decide(row, 'allowed') },
+              }, busyId === row.id ? '处理中…' : '允许'),
+              h(ActionButton, {
+                tone: 'danger',
+                disabled: busyId !== '',
+                onClick: () => { void decide(row, 'denied') },
+              }, '拒绝'))
+            : h('span', { style: { color: muted, fontSize: '10.5px' } },
+              '该审批已结束（' + statusLabel('approval', row.status) + '），不可再次决定。'))))
+
+      return h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          padding: '12px 16px 14px',
+          gap: '8px',
+          boxSizing: 'border-box',
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flexShrink: 0 } },
+        h('span', { style: { fontWeight: 600, fontSize: '13px' } }, '拦截审批'),
+        pendingCount === null
+          ? null
+          : h(Chip, {
+            tone: pendingCount > 0 ? 'amber' : 'slate',
+            title: '任务级待审批数量（每 5s 轮询）',
+          }, (pendingCount > 99 ? '99+' : String(pendingCount)) + ' 待审批'),
+        h(SelectInput, {
+          value: status,
+          ariaLabel: '按审批状态筛选',
+          options: [
+            { value: '', label: '全部状态' },
+            ...APPROVAL_STATUS_OPTIONS.map((value) => ({ value, label: statusLabel('approval', value) })),
+          ],
+          onChange: setStatus,
+          style: { width: '130px' },
+        }),
+        status !== ''
+          ? h(ActionButton, {
+            title: '清除状态筛选',
+            onClick: () => setStatus(''),
+          }, '清除筛选')
+          : null,
+        h(ActionButton, { onClick: () => { void reload() }, disabled: loaded === false }, '刷新'),
+        h('span', { style: { marginLeft: 'auto', color: muted, fontSize: '10.5px' } },
+          '展开记录查看工具请求、裁决与 finding 证据')),
+      h('div', { style: { color: muted, fontSize: '10.5px' } },
+        '高危 / 严重 finding 从「待处理」进入「已确认」前会生成一条审批；这里允许或拒绝会影响 finding 状态。'),
+      notice ? h(InlineNotice, { tone: notice.tone }, notice.text) : null,
+      error ? h(InlineNotice, { tone: 'error' }, error) : null,
+      !loaded && !error
+        ? h('div', { style: { color: muted, padding: '8px 2px' } }, '读取审批记录…')
+        : null,
+      h('div', {
+        style: {
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          border: '1px solid ' + line,
+          borderRadius: '8px',
+        },
+      },
+      h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: '12px', tableLayout: 'fixed' } },
+        h('thead', null,
+          h('tr', null, columns.map((column) => h('th', {
+            key: column.key,
+            style: {
+              position: 'sticky',
+              top: 0,
+              zIndex: 1,
+              textAlign: 'left',
+              fontWeight: 600,
+              fontSize: '11px',
+              color: muted,
+              padding: '7px 10px',
+              borderBottom: '1px solid ' + line,
+              background: surface,
+              whiteSpace: 'nowrap',
+              width: column.width,
+            },
+          }, column.label)))),
+        h('tbody', null,
+          pageRows.length === 0
+            ? h('tr', null, h('td', { colSpan: columns.length, style: { padding: '16px 14px' } },
+              h(EmptyState, {
+                title: status !== '' ? '没有符合筛选条件的审批记录' : '暂无审批记录',
+                hint: status !== ''
+                  ? '调整审批状态筛选，或点「清除筛选」查看全部记录。'
+                  : '高危 finding 进入确认态前会在这里生成审批记录。',
+              })))
+            : pageRows.map((row) => h(React.Fragment, { key: row.id },
+              h('tr', {
+                tabIndex: 0,
+                'aria-expanded': expandedId === row.id,
+                title: '展开 / 收起详情',
+                onClick: () => toggleRow(row),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') toggleRow(row)
+                },
+                style: {
+                  borderTop: '1px solid ' + line,
+                  cursor: 'pointer',
+                  background: expandedId === row.id ? raised : 'transparent',
+                },
+              }, columns.map((column, index) => h('td', {
+                key: column.key,
+                style: {
+                  padding: '7px 10px',
+                  verticalAlign: 'middle',
+                  color: ink,
+                  overflow: column.key === 'finding' || column.key === 'reason' ? 'hidden' : undefined,
+                  whiteSpace: column.key === 'finding' || column.key === 'reason' ? 'normal' : 'nowrap',
+                },
+              }, cell(row, column, index))),
+              expandedId === row.id ? detail(row) : null)))))),
+
+
+      h('div', {
+        style: { flexShrink: 0, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+      },
+      h(Pager, {
+        page: currentPage,
+        pageSize,
+        total: rows.length,
+        disabled: loaded === false,
+        onPage: setPage,
+        onPageSize: (value) => {
+          setPageSize(value)
+          setPage(1)
+        },
+      })))
+    }
+
+    /** All ten detail tabs; an id absent here still renders the placeholder. */
     const TAB_VIEWS = {
+      sessions: SessionsTab,
       overview: OverviewTab,
+      broadcast: BroadcastTab,
       findings: FindingsTab,
+      retests: RetestsTab,
       assets: AssetsTab,
       coverage: CoverageTab,
+      approvals: ApprovalsTab,
       report: ReportTab,
     }
 
@@ -3590,6 +6541,46 @@ window.__ModuleLoader__.load({
         setActiveTab(id)
         setVisitedTabs((current) => (current.has(id) ? current : new Set([...current, id])))
       }
+      // The approvals tab reports the task-wide pending count so the tab-bar
+      // badge stays truthful after every decision (the snapshot carries none).
+      const [pendingApprovalOverride, setPendingApprovalOverride] = React.useState(null)
+      // A session ref requested by another tab (a retest's verifier session).
+      const [sessionFocus, setSessionFocus] = React.useState(null)
+      const focusSeq = React.useRef(0)
+      const openSession = React.useCallback((ref) => {
+        if (typeof ref !== 'string' || ref.trim() === '') return
+        focusSeq.current += 1
+        setSessionFocus({ ref: ref.trim(), nonce: focusSeq.current })
+        setActiveTab('sessions')
+        setVisitedTabs((current) => (current.has('sessions') ? current : new Set([...current, 'sessions'])))
+      }, [])
+      // The snapshot carries no approval count, so the tab-bar badge is fed by
+      // this small poll (and refreshed by the approvals tab after a decision).
+      React.useEffect(() => {
+        const activeTaskId = snap?.task?.id ?? ''
+        if (!activeTaskId) return undefined
+        let cancelled = false
+        const loadPending = async () => {
+          try {
+            const payload = await requestJson(
+              API + '/approvals?taskId=' + encodeURIComponent(activeTaskId) + '&status=pending',
+            )
+            if (cancelled) return
+            setPendingApprovalOverride(
+              listOf(payload, 'approvals').filter((row) => row?.status === 'pending').length,
+            )
+          } catch {
+            // An unmounted/erroring route is not a fabricated zero: keep the
+            // last observed count.
+          }
+        }
+        void loadPending()
+        const timer = setInterval(() => { void loadPending() }, 15000)
+        return () => {
+          cancelled = true
+          clearInterval(timer)
+        }
+      }, [snap?.task?.id])
       const loadHistory = async () => {
         try {
           const response = await fetch('/dsh-explore/api/tasks?limit=20', { cache: 'no-store' })
@@ -3614,7 +6605,7 @@ window.__ModuleLoader__.load({
       const task = snap.task
       const goals = Array.isArray(snap.goals) ? snap.goals : []
       const metGoals = goals.filter((goal) => goal.state === 'met' || goal.state === 'proven').length
-      const pendingApprovals = pendingApprovalsOf(snap)
+      const pendingApprovals = pendingApprovalOverride ?? pendingApprovalsOf(snap)
       const activeTabMeta = TABS.find((tab) => tab.id === activeTab) ?? TABS[0]
       return h('div', { style: { height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', color: ink, fontSize: '12px', boxSizing: 'border-box' } },
         // ── Full-bleed sticky detail header: identity, progress, tabs ──────
@@ -3761,6 +6752,9 @@ window.__ModuleLoader__.load({
               reloadTaskMeta,
               reloadSnapshot,
               onOpenTab: openTab,
+              onOpenSession: openSession,
+              focus: sessionFocus,
+              onPendingChange: setPendingApprovalOverride,
             }))
             : null)),
           TAB_VIEWS[activeTab] === undefined && activeTab !== 'graph'
