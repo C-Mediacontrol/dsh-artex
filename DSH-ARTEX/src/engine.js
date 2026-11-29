@@ -36,13 +36,19 @@ export function createEngine(state) {
    * @returns {Promise<boolean>} true when a run was started.
    */
   async function start(taskId, agent) {
-    if (runs.has(taskId)) return false
     if (!agent) return false
+    // A pause aborts the run first and its loop may not have settled yet (a
+    // subagent can ignore the signal). Such a run is a zombie: replace it so
+    // resume can actually run instead of being rejected by a stale entry.
+    const existing = runs.get(taskId)
+    if (existing && !existing.controller.signal.aborted) return false
     try {
       const store = await state.storePromise
       const task = store.getTask(taskId)
       if (!task || isTerminal(task) || task.paused) return false
-      if (runs.has(taskId)) return false
+      const pending = runs.get(taskId)
+      if (pending && !pending.controller.signal.aborted) return false
+      if (pending) runs.delete(taskId)
       const controller = new AbortController()
       const run = { taskId, agent, controller, workers: new Set() }
       runs.set(taskId, run)
@@ -60,7 +66,11 @@ export function createEngine(state) {
       }
       loop(state, run)
         .catch((error) => fail(state, run, error))
-        .finally(() => runs.delete(taskId))
+        // Only remove this exact run: a zombie's late settle must not delete
+        // the replacement registered by resume.
+        .finally(() => {
+          if (runs.get(taskId) === run) runs.delete(taskId)
+        })
       return true
     } catch {
       // A failed read/write must not leave a half-reserved run behind.
@@ -132,8 +142,13 @@ async function loop(state, run) {
   const store = await state.storePromise
   const initial = store.getTask(run.taskId)
   if (!initial) return
-  const deadline = initial.budget.maxWallclockMs > 0
-    ? Date.parse(initial.createdAt) + initial.budget.maxWallclockMs
+  // Wallclock budget runs from the current run window. Revival resets
+  // startedAt, so a task revived after a timeout gets a fresh deadline; legacy
+  // rows without startedAt fall back to createdAt.
+  const anchor = Date.parse(initial.startedAt ?? initial.createdAt)
+  const maxWallclockMs = Number(initial.budget?.maxWallclockMs)
+  const deadline = maxWallclockMs > 0 && Number.isFinite(anchor)
+    ? anchor + maxWallclockMs
     : Number.POSITIVE_INFINITY
   const noProgressLimit = Number.isFinite(state.settings?.noProgressRounds)
     ? state.settings.noProgressRounds
@@ -432,6 +447,7 @@ async function finish(state, store, task, nextState, reason, agent, { force = fa
     paused: false,
     queued: false,
     stoppedReason: reason,
+    finishedAt: nowIso(),
     updatedAt: nowIso(),
   }
   let reportPath = null

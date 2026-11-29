@@ -1,6 +1,40 @@
 /** Prompt builders shared by the engine and the planner-facing worker tool. */
 
 /**
+ * Render the task's allow/deny constraints as prompt lines.
+ * @param {object} task - task record.
+ * @returns {string[]} deterministic prompt lines.
+ */
+export function constraintLines(task) {
+  const constraints = Array.isArray(task?.constraints) ? task.constraints : []
+  const usable = constraints.filter((item) => item && typeof item.text === 'string' && item.text.trim() !== '')
+  if (usable.length === 0) return ['操作约束：无（按 profile 默认规则执行）。']
+  const lines = ['操作约束（必须遵守）：']
+  for (const kind of ['allow', 'deny']) {
+    for (const item of usable) {
+      if (item.kind !== kind) continue
+      lines.push(`- ${kind}：${item.text.trim()}`)
+    }
+  }
+  return lines
+}
+
+/**
+ * Render the task's scope entries as prompt lines.
+ * @param {object} task - task record.
+ * @returns {string[]} deterministic prompt lines.
+ */
+export function scopeLines(task) {
+  const scope = Array.isArray(task?.scope) ? task.scope : []
+  const usable = scope.filter((item) => item && typeof item.key === 'string' && item.key.trim() !== '')
+  if (usable.length === 0) return ['测试范围：未显式登记（以目标目录为准）。']
+  return [
+    '测试范围（scope）：',
+    ...usable.map((item) => `- ${item.kind ?? 'unknown'}：${item.key.trim()}`),
+  ]
+}
+
+/**
  * Planner prompt for one round. The planner both produces intents and runs
  * workers as its own children, so their reports return inside the same turn.
  * @param {object} profile - active profile.
@@ -20,6 +54,9 @@ export function plannerPrompt(profile, task, overview) {
     '```',
     '',
     profile.prompts?.planner ?? '',
+    '',
+    ...constraintLines(task),
+    ...scopeLines(task),
     '',
     '本轮流程（只规划，不执行）：',
     `1. 调用 explore_create_intents 派 0..N 条意图，taskId 必须原样传 "${task.id}"；`,
@@ -61,6 +98,9 @@ export function workerPrompt(profile, task, intent) {
     '```',
     '',
     profile.prompts?.worker ?? '',
+    '',
+    ...constraintLines(task),
+    ...scopeLines(task),
     '',
     '硬性要求：',
     '- 调查只用 read/grep/glob/pwsh 等工具，不要修改目标仓库。',

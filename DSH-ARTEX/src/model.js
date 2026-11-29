@@ -64,6 +64,10 @@ export function buildTask(input) {
     rounds: 0,
     todo: [],
     createdAt,
+    // Wallclock budget runs from `startedAt`; revival resets it while
+    // `createdAt` keeps the original creation time for history/ordering.
+    startedAt: createdAt,
+    finishedAt: null,
     updatedAt: createdAt,
     stoppedReason: null,
     reportPath: null,

@@ -66,6 +66,12 @@ export function normalizeTask(task) {
     description: typeof task.description === 'string' ? task.description : '',
     constraints: Array.isArray(task.constraints) ? task.constraints : [],
     scope: Array.isArray(task.scope) ? task.scope : [],
+    // Rows written before the wallclock fix have no startedAt; the engine
+    // falls back to createdAt, and this keeps the read shape uniform.
+    startedAt: typeof task.startedAt === 'string'
+      ? task.startedAt
+      : (typeof task.createdAt === 'string' ? task.createdAt : null),
+    finishedAt: typeof task.finishedAt === 'string' ? task.finishedAt : null,
   }
 }
 

@@ -1,8 +1,9 @@
 /** Human `/explore` command: task lifecycle, goals and hints against the durable store. */
 import { buildNode, clampInt, nowIso } from './model.js'
+import { constraintLines, scopeLines } from './prompts.js'
 import { statusLabel } from './status.js'
 import { isTerminal, resolveTaskStatus } from './task-status.js'
-import { createTask } from './taskops.js'
+import { createTask, reviveTask } from './taskops.js'
 
 /**
  * Register the `/explore` command.
@@ -184,31 +185,20 @@ function status(store, task, engine) {
 
 /**
  * Resurrect one terminal task so a new goal or an explicit resume can run it.
- * Non-terminal tasks are returned unchanged.
+ * Kept as a command-layer alias for callers of the original name; the shared
+ * implementation (budget extension and fresh run window) lives in taskops.
  * @param {object} store - kernel store.
  * @param {object} task - task record.
  * @returns {Promise<object>} current or revived task.
  */
 export async function reviveTerminalTask(store, task) {
-  const current = store.getTask(task.id) ?? task
-  if (!isTerminal(current)) return current
-  const revived = {
-    ...current,
-    status: 'created',
-    paused: false,
-    queued: false,
-    stoppedReason: null,
-    state: 'created',
-    updatedAt: nowIso(),
-  }
-  await store.putTask(revived)
-  return revived
+  return reviveTask(store, task)
 }
 
 async function wake({ store, engine, task, agent }) {
   const current = store.getTask(task.id)
   if (!current) return
-  if (isTerminal(current)) await reviveTerminalTask(store, current)
+  if (isTerminal(current)) await reviveTask(store, current)
   // A paused task only receives the notification; /explore resume starts it.
   else if (current.paused) return
   await engine.start(task.id, agent)
@@ -234,20 +224,30 @@ async function pauseTask({ store, task, engine, agent }) {
 
 async function resumeTask({ store, task, engine, agent }) {
   const current = store.getTask(task.id) ?? task
-  const was = resolveTaskStatus(current, engine.running(task.id))
+  const running = engine.running(task.id)
+  const was = resolveTaskStatus(current, running)
   if (was === 'running') return { kind: 'success', text: '任务已在运行；引擎已重新挂载' }
 
   const revived = isTerminal(current)
-  const base = {
-    ...current,
-    status: revived ? 'created' : (current.status ?? 'created'),
-    paused: false,
-    queued: false,
-    stoppedReason: revived ? null : current.stoppedReason,
-    state: revived ? 'created' : current.state,
-    updatedAt: nowIso(),
+  let base
+  if (revived) {
+    // Revival resets the run window (rounds/startedAt) and extends an
+    // exhausted budget, otherwise the restarted loop would settle at once.
+    base = await reviveTask(store, current)
+  } else {
+    base = {
+      ...current,
+      status: current.status ?? 'created',
+      paused: false,
+      queued: false,
+      // A paused task whose zombie run is still registered must not be written
+      // back as `state:'paused'` with `paused:false`; mirror the run instead
+      // until engine.start rewrites it.
+      state: current.paused ? (running ? 'running' : 'created') : current.state,
+      updatedAt: nowIso(),
+    }
+    await store.putTask(base)
   }
-  await store.putTask(base)
   await engine.start(task.id, agent)
 
   // No engine run means the task waits in the queue until a session is free.
@@ -380,7 +380,16 @@ function inform(agent, text, form) {
   }
 }
 
-function taskContext(task, goals, hints) {
+/**
+ * Build the model-facing task context pushed into the task session.
+ * @param {object} task - task record.
+ * @param {Array<{id: string, text: string}>} goals - task goals.
+ * @param {string[]} hints - user hints.
+ * @returns {string} context text.
+ */
+export function taskContext(task, goals, hints) {
+  const constraints = constraintLines(task)
+  const scope = scopeLines(task)
   return [
     '（探索引擎 · 任务上下文）',
     `任务 id：${task.id}`,
@@ -389,6 +398,9 @@ function taskContext(task, goals, hints) {
     '目标：',
     ...goals.map((goal, index) => `  ${index + 1}. ${goal.text}（id ${goal.id}）`),
     hints.length ? `用户提示：${hints.join(' / ')}` : '',
+    '约束与范围（planner/worker 会读到同样内容）：',
+    ...constraints.map((line) => `  ${line}`),
+    ...scope.map((line) => `  ${line}`),
     `预算：${task.budget.maxRounds} 轮 / ${task.budget.maxIntents} 意图 / ${task.budget.workers} worker`,
     '当前状态：引擎运行中；planner 子代理负责规划，worker 是 planner 的子代理。',
     '你可以用 explore_overview / explore_list_nodes / explore_coverage 查询进度；不要自行读取目标仓库，也不要调用 explore_run_worker（planner 专用）。',

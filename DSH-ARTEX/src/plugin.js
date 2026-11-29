@@ -2,7 +2,8 @@
 import { openStore } from './store.js'
 import { createEngine } from './engine.js'
 import { registerTools } from './tools.js'
-import { registerCommands, reviveTerminalTask, userMessage } from './commands.js'
+import { registerCommands, userMessage } from './commands.js'
+import { reviveTask } from './taskops.js'
 import { snapshotOf } from './snapshot.js'
 import { buildEntity, buildNode, nowIso } from './model.js'
 import { isTerminal } from './task-status.js'
@@ -367,6 +368,43 @@ function readJsonBody(request) {
 }
 
 /**
+ * Enforce the write-route origin gate.
+ *
+ * This is cross-site/CSRF mitigation, not identity authentication: there is no
+ * principal on a loopback route, so it only rejects requests a browser marks
+ * as cross-site, sends with a foreign Origin, or fails to type as JSON.
+ * @param {import('node:http').IncomingMessage} request - request.
+ * @returns {void}
+ */
+function assertWriteOrigin(request) {
+  const header = (name) => {
+    const value = request.headers?.[name]
+    return Array.isArray(value) ? value[0] : value
+  }
+  const site = header('sec-fetch-site')
+  if (typeof site === 'string' && site.toLowerCase() === 'cross-site') {
+    throw httpError(403, 'cross-site write rejected')
+  }
+  const origin = header('origin')
+  if (origin != null && origin !== '') {
+    let parsed
+    try {
+      parsed = new URL(origin)
+    } catch {
+      throw httpError(403, 'invalid Origin header')
+    }
+    const host = header('host')
+    if (typeof host !== 'string' || host === '' || parsed.host.toLowerCase() !== host.toLowerCase()) {
+      throw httpError(403, 'cross-origin write rejected')
+    }
+  }
+  const contentType = String(header('content-type') ?? '').split(';')[0].trim().toLowerCase()
+  if (contentType !== 'application/json') {
+    throw httpError(403, 'content-type must be application/json')
+  }
+}
+
+/**
  * Register one POST-only JSON route.
  * @param {object} scoped - webserver-scoped context.
  * @param {string} path - exact route path.
@@ -383,6 +421,12 @@ function registerJsonPost(scoped, path, label, handle) {
         if (request.method !== 'POST') {
           response.setHeader('allow', 'POST')
           sendJson(response, 405, { error: 'method not allowed' })
+          return
+        }
+        try {
+          assertWriteOrigin(request)
+        } catch (error) {
+          sendJson(response, Number(error?.status) || 403, { error: String(error?.message ?? error) })
           return
         }
         let body
@@ -488,6 +532,11 @@ async function applyGoalAction(state, store, body) {
     if (!goal || goal.kind !== 'goal' || goal.taskId !== task.id) {
       throw httpError(404, `unknown goal ${goalId}`)
     }
+    // Abandoned is the only goal state that may not be edited or deleted again;
+    // a repeated delete is a conflict, not a success.
+    if (goal.state === 'abandoned') {
+      throw httpError(409, `goal ${goalId} is abandoned`)
+    }
   }
 
   if (action === 'delete') {
@@ -526,11 +575,14 @@ async function applyGoalAction(state, store, body) {
   }
 
   const revived = isTerminal(task)
-  const current = await reviveTerminalTask(store, task)
+  const current = await reviveTask(store, task)
   const agent = taskAgent(state.ctx, current)
   const started = agent ? await state.engine.start(current.id, agent) : false
-  if (!agent && !current.paused) {
-    await store.putTask({ ...current, queued: true, state: 'queued', updatedAt: nowIso() })
+  if (!started) {
+    const latest = store.getTask(current.id)
+    if (latest && !isTerminal(latest) && !latest.paused) {
+      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
+    }
   }
   notifyTask(
     state.ctx,

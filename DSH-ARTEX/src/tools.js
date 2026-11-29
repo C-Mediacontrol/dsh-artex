@@ -2,6 +2,7 @@
 import { buildEntity, buildNode, clampInt, newId, nowIso } from './model.js'
 import { workerPrompt } from './prompts.js'
 import { createTask } from './taskops.js'
+import { isTerminal } from './task-status.js'
 
 /** In-process claim guard: one worker activation per (task, intent). */
 const claimedIntents = new Set()
@@ -388,15 +389,22 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           budget,
           source: 'model',
         })
-        await engine.start(created.task.id, exec.agent)
+        const started = await engine.start(created.task.id, exec.agent)
+        if (!started) {
+          const latest = store.getTask(created.task.id)
+          if (latest && !isTerminal(latest) && !latest.paused) {
+            await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
+          }
+        }
 
         return dump({
-          started: true,
+          started,
           taskId: created.task.id,
           target: args.target,
           profile: profileId,
           goals: created.goals,
           budget,
+          ...(started ? {} : { reason: 'engine did not start; task queued for /explore resume' }),
         })
       },
     },
