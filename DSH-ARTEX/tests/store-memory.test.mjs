@@ -22,7 +22,7 @@ test('taskForSession 未命中或空 sessionId 返回 undefined', () => {
   assert.equal(createMemoryStore().taskForSession('s1'), undefined)
 })
 
-test('meta 可写、可读、可列举', () => {
+test('meta 为固定单键：忽略 row.id，可写、可读、可列举', () => {
   const store = createMemoryStore()
   assert.equal(store.getMeta(), undefined)
   assert.deepEqual(store.listMeta(), [])
@@ -30,15 +30,36 @@ test('meta 可写、可读、可列举', () => {
   const row = { id: 'meta', schemaVersion: 1, plugin: '@local/dsh-explore' }
   assert.deepEqual(store.putMeta(row), row)
   assert.deepEqual(store.getMeta(), row)
-  assert.deepEqual(store.getMeta('meta'), row)
+  assert.deepEqual(store.listMeta(), [row])
 
-  // 缺 id 的行落到域 store 使用的固定键 'meta'。
+  // 缺 id 的行同样落到固定键 'meta'。
   assert.deepEqual(store.putMeta({ schemaVersion: 2 }), { schemaVersion: 2 })
   assert.deepEqual(store.getMeta(), { schemaVersion: 2 })
 
-  store.putMeta({ id: 'other', schemaVersion: 3 })
-  assert.equal(store.listMeta().length, 2)
-  assert.deepEqual(store.getMeta('other'), { id: 'other', schemaVersion: 3 })
+  // 与持久 store 对齐：putMeta 忽略 row.id，getMeta() 无参且只读 'meta'。
+  const other = { id: 'other', schemaVersion: 3 }
+  store.putMeta(other)
+  assert.deepEqual(store.getMeta(), other)
+  assert.deepEqual(store.listMeta(), [other])
+  // 参数被忽略，仍然读固定键（旧的多键实现这里会读不到）。
+  assert.deepEqual(store.getMeta('meta'), other)
+})
+
+test('exploreDomain 声明 findings/retests/approvals 表', () => {
+  assert.deepEqual(Object.keys(exploreDomain.tables).sort(), [
+    'activities',
+    'approvals',
+    'edges',
+    'entities',
+    'findings',
+    'meta',
+    'nodes',
+    'retests',
+    'tasks',
+  ])
+  for (const name of ['findings', 'retests', 'approvals']) {
+    assert.equal(exploreDomain.tables[name].valueSchema, exploreDomain.tables.meta.valueSchema)
+  }
 })
 
 test('listActivities 支持按 intentId 过滤', () => {

@@ -55,7 +55,10 @@ export const STATUS = Object.freeze({
     pending: ['待执行', 'slate'], running: ['执行中', 'blue'], completed: ['已完成', 'green'],
     failed: ['失败', 'red'], stopped: ['已停止', 'slate'],
   },
+  // 复测结论。空字符串 '' 是合法状态（尚未给出结论），显示为“未保存”；
+  // 它与未知值的回退不同，是词表里显式登记的一项（spec §2.4）。
   verdict: {
+    '': ['未保存', 'neutral'],
     reproduced: ['仍可复现', 'red'], fixed: ['已修复', 'green'], inconclusive: ['无法确认', 'amber'],
   },
   // ── 播报板节点状态（STATE_META，仅 fact/hint/digest）─────────────────

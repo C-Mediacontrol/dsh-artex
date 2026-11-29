@@ -24,7 +24,9 @@ test('复测、结论与播报板节点状态域', () => {
   assert.equal(statusLabel('retest', 'stopped'), '已停止')
   assert.equal(statusTone('retest', 'stopped'), 'slate')
 
-  // 复测结论
+  // 复测结论（'' 是合法状态：尚未保存结论）
+  assert.equal(statusLabel('verdict', ''), '未保存')
+  assert.equal(statusTone('verdict', ''), 'neutral')
   assert.equal(statusLabel('verdict', 'reproduced'), '仍可复现')
   assert.equal(statusTone('verdict', 'reproduced'), 'red')
   assert.equal(statusLabel('verdict', 'fixed'), '已修复')
@@ -53,7 +55,7 @@ test('复测、结论与播报板节点状态域', () => {
 
 test('新增状态域的值集合完整', () => {
   assert.deepEqual(Object.keys(STATUS.retest).sort(), ['completed', 'failed', 'pending', 'running', 'stopped'])
-  assert.deepEqual(Object.keys(STATUS.verdict).sort(), ['fixed', 'inconclusive', 'reproduced'])
+  assert.deepEqual(Object.keys(STATUS.verdict).sort(), ['', 'fixed', 'inconclusive', 'reproduced'])
   assert.deepEqual(Object.keys(STATUS.fact).sort(), ['confirmed', 'dismissed', 'origin'])
   assert.deepEqual(Object.keys(STATUS.hint).sort(), ['active', 'consumed'])
   assert.deepEqual(Object.keys(STATUS.digest).sort(), ['active', 'superseded'])

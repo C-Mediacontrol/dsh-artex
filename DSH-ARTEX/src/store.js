@@ -16,7 +16,10 @@ const looseJson = {
   },
 }
 
-/** Declared domain: five graph tables plus one mount/version marker. */
+/**
+ * Declared domain: the mount/version marker plus the task, node, entity, edge,
+ * activity, finding, retest and approval tables.
+ */
 export const exploreDomain = {
   // Domain names double as backend unit names: UNIT_NAME_RE is /^[a-z][a-z0-9_]*$/,
   // so no hyphen is allowed here.
@@ -29,6 +32,9 @@ export const exploreDomain = {
     entities: { valueSchema: looseJson },
     edges: { valueSchema: looseJson },
     activities: { valueSchema: looseJson },
+    findings: { valueSchema: looseJson },
+    retests: { valueSchema: looseJson },
+    approvals: { valueSchema: looseJson },
   },
 }
 
@@ -75,6 +81,10 @@ function createStore(domain) {
     },
     getMeta() {
       return meta.get('meta')
+    },
+    listMeta() {
+      const row = meta.get('meta')
+      return row == null ? [] : [row]
     },
 
     // ── tasks ────────────────────────────────────────────────────────────
@@ -147,13 +157,14 @@ function createStore(domain) {
 }
 
 /**
- * In-memory store with the same method shape as {@link openStore}, for tests
- * that must not depend on Cordis or a storage backend. Rows are inserted at
- * their `id`; reads return the stored objects, so callers should treat them
- * as plain records. `compareAndSetIntent` mirrors the durable CAS contract
- * (only an `intent` node in the expected state may advance). The meta row is
- * keyed by its `id`, defaulting to `'meta'` — the key {@link createStore}
- * uses — and `domain` is the name/version pair without live tables.
+ * In-memory store for tests. This is a deliberately minimal contract, not a
+ * full look-alike of {@link createStore}: it covers only the domain
+ * name/version pair, single-key meta storage (`putMeta` ignores `row.id` and
+ * always writes the fixed key `'meta'`, `listMeta` returns `[meta]` or `[]`),
+ * event filtering, and the `compareAndSetIntent` CAS rule (only an `intent`
+ * node in the expected state may advance). Rows are stored at their `id` and
+ * reads return the stored objects, so callers should treat them as plain
+ * records; `domain` is the name/version pair without live tables.
  * @returns {object} store handle.
  */
 export function createMemoryStore() {
@@ -166,9 +177,12 @@ export function createMemoryStore() {
   const api = {
     domain: Object.freeze({ name: exploreDomain.name, version: exploreDomain.version }),
     async close() {},
-    putMeta: (row) => (table('meta').set(row.id ?? 'meta', row), row),
-    getMeta: (id = 'meta') => table('meta').get(id),
-    listMeta: () => list('meta'),
+    putMeta: (row) => (table('meta').set('meta', row), row),
+    getMeta: () => table('meta').get('meta'),
+    listMeta: () => {
+      const row = table('meta').get('meta')
+      return row == null ? [] : [row]
+    },
     putTask: (row) => (table('tasks').set(row.id, row), row),
     getTask: (id) => table('tasks').get(id),
     listTasks: () => list('tasks'),
