@@ -161,20 +161,24 @@ async function registerScopeEntities(store, task, scope) {
  */
 function seedScopeInBackground(store, task, scope) {
   const BATCH = 10
-  void (async () => {
-    const known = new Set(
-      store.listEntities(task.id).map((entity) => `${entity.kind}${SCOPE_SEPARATOR}${entity.key}`),
-    )
-    for (let index = 0; index < scope.length; index += BATCH) {
-      for (const row of scope.slice(index, index + BATCH)) {
-        const identity = `${row.kind}${SCOPE_SEPARATOR}${row.key}`
-        if (known.has(identity)) continue
-        known.add(identity)
-        await store.putEntity(buildEntity({ taskId: task.id, kind: row.kind, key: row.key }))
+  // Start only after the caller has had a chance to answer: the first durable
+  // write must not sit between task creation and the HTTP/command response.
+  setTimeout(() => {
+    void (async () => {
+      const known = new Set(
+        store.listEntities(task.id).map((entity) => `${entity.kind}${SCOPE_SEPARATOR}${entity.key}`),
+      )
+      for (let index = 0; index < scope.length; index += BATCH) {
+        for (const row of scope.slice(index, index + BATCH)) {
+          const identity = `${row.kind}${SCOPE_SEPARATOR}${row.key}`
+          if (known.has(identity)) continue
+          known.add(identity)
+          await store.putEntity(buildEntity({ taskId: task.id, kind: row.kind, key: row.key }))
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0))
       }
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    }
-  })().catch(() => {})
+    })().catch(() => {})
+  }, 100)
 }
 
 /**
