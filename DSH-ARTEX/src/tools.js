@@ -374,6 +374,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         rounds: num('Planner round budget; default 20.'),
         intents: num('Intent budget; default 50.'),
         workers: num('Maximum concurrent workers; default 1.'),
+        wallclockMs: num('Wall-clock budget in milliseconds; default 2h, capped at 24h.'),
       }, ['target']),
       output: textOutput(),
       async execute(args, exec) {
@@ -404,7 +405,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         const budget = {
           maxRounds: clampInt(args.rounds, settings.maxRounds, 1, 1000),
           maxIntents: clampInt(args.intents, settings.maxIntents, 1, 10000),
-          maxWallclockMs: settings.maxWallclockMs,
+          maxWallclockMs: clampInt(args.wallclockMs, settings.maxWallclockMs, 1000, 86400000),
           workers: clampInt(args.workers, settings.workers, 1, 16),
         }
 
