@@ -223,19 +223,24 @@ export function createEngine(state) {
  *
  * 1. the live agent of the task session (`agents.get`), which keeps a running
  *    task's verifier parented to the session the user is watching;
- * 2. the host's persisted-identity resume (`agents.resume(ownerCtx,
- *    { resumeSessionId })`, per the shipped `ResumeAgentOptions` contract) when
- *    the session is closed — this is what makes a `done` task retestable;
+ * 2. the host's persisted-identity resume (`agents.resume({ resumeSessionId })`,
+ *    per the shipped `ResumeAgentOptions` contract) when the session is closed —
+ *    this is what makes a `done` task retestable;
  * 3. a temporary verifier agent (`agents.createAgent`) when the host cannot
  *    resume the session, so the review can still run under its own root;
- * 4. an explicit error telling the user to open the task session.
+ * 4. any other live agent the host lists (`agents.list()`), borrowed as the
+ *    verifier's parent. A `done` task whose session cannot be resumed/created is
+ *    still retestable while the host has at least one live agent — the user does
+ *    not have to reopen the task session. A root (non-subagent) wins over a
+ *    subagent so the review is not nested under another task's worker;
+ * 5. an explicit error ("没有可用 Agent") only when no agent is available.
  *
  * A resumed/created handle is owned by this plugin context and released after
  * the round settles (the documented `AgentHandle.dispose()` unloads the live
  * agent and closes its write handle; the persisted session log is untouched).
  * @param {object} state - plugin state.
  * @param {object} task - task record.
- * @returns {Promise<{agent: object, dispose: Function|null, source: 'live'|'resumed'|'temporary'}>} resolved owner.
+ * @returns {Promise<{agent: object, dispose: Function|null, source: 'live'|'resumed'|'temporary'|'borrowed'}>} resolved owner.
  */
 async function resolveVerifierOwner(state, task) {
   const agents = state.ctx?.agents
@@ -254,7 +259,8 @@ async function resolveVerifierOwner(state, task) {
 
   if (typeof agents?.resume === 'function') {
     try {
-      const handle = await agents.resume(state.ctx, { resumeSessionId: sessionId })
+      // Shipped service contract: `resume(options)`, owned by the caller's context.
+      const handle = await agents.resume({ resumeSessionId: sessionId })
       const agent = handle?.agent ?? handle ?? null
       if (agent) {
         return {
@@ -286,7 +292,62 @@ async function resolveVerifierOwner(state, task) {
     }
   }
 
-  throw new Error(failures.length > 0 ? failures.join('; ') : 'the host exposes no agent service')
+  // Last resort: borrow any live agent the host knows about. This is what keeps
+  // a `done` task retestable when its own session cannot be resumed or created
+  // (the host reported "cannot get property resumeSessionId without inject").
+  // The borrowed agent is not ours: it is neither released nor disposed.
+  if (typeof agents?.list === 'function') {
+    let listed
+    try {
+      listed = agents.list() ?? []
+    } catch (error) {
+      listed = []
+      failures.push(`list: ${error?.message ?? error}`)
+    }
+    const borrowed = pickBorrowedAgent(state, listed)
+    if (borrowed) return { agent: borrowed, dispose: null, source: 'borrowed' }
+    failures.push('agents.list() returned no live agent')
+  }
+
+  throw new Error(
+    failures.length > 0
+      ? `没有可用 Agent（${failures.join('; ')}）`
+      : 'the host exposes no agent service and 没有可用 Agent',
+  )
+}
+
+/**
+ * Choose one live agent to parent a verifier when the task session is gone.
+ *
+ * Roots win over subagents: a borrowed worker would nest the review under some
+ * other task's agent tree. `subagents.rootOf(agent)` is the exact live-root
+ * probe (it returns the agent itself for a root); the session origin header is
+ * the fallback when the host does not mount that service or the agent is not a
+ * managed local child. A list with only subagents still yields the first one,
+ * because a retest must not fail for lack of a task session.
+ * @param {object} state - plugin state.
+ * @param {unknown} listed - value returned by `agents.list()`.
+ * @returns {object|null} selected live agent.
+ */
+function pickBorrowedAgent(state, listed) {
+  const candidates = (Array.isArray(listed) ? listed : []).filter(
+    (agent) => agent && typeof agent === 'object',
+  )
+  if (candidates.length === 0) return null
+  const subagents = state.ctx?.subagents
+  const isRoot = (agent) => {
+    if (typeof subagents?.rootOf === 'function') {
+      try {
+        // Authoritative for managed local agents: it returns the agent itself
+        // only for a live tree root.
+        return subagents.rootOf(agent) === agent
+      } catch {
+        // Not a managed local agent: fall through to the persisted origin.
+      }
+    }
+    return agent?.session?.header?.origin !== 'subagent'
+  }
+  return candidates.find(isRoot) ?? candidates[0]
 }
 
 /**
@@ -339,8 +400,9 @@ async function runVerifier(state, lifecycleSignal, taskId, retestId) {
   // lock and only one wins `pending → running`.
   if (retest.status !== 'pending') return { started: false, retest }
   // The task session may have been closed since the task settled: a done task is
-  // still retestable because the host can resume its persisted session (or, for
-  // a host without resume, because a temporary verifier agent can own the child).
+  // still retestable because the host can resume its persisted session, create a
+  // temporary verifier agent, or lend any other live agent (see
+  // `resolveVerifierOwner`). Only a host with no usable agent fails closed.
   let owner
   try {
     owner = await resolveVerifierOwner(state, task)

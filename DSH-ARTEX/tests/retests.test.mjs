@@ -412,9 +412,10 @@ test('verifier 会话写工具一律被拒：create_intents 不变图，worker �
 
 /**
  * Build an engine over a memory store with a fake subagents service.
- * @param {{withAgent?: boolean, resume?: Function, createAgent?: Function}} [options]
+ * @param {{withAgent?: boolean, get?: Function, resume?: Function, createAgent?: Function, list?: Function}} [options]
  *   whether the task session has a live agent, plus optional host agent-service
- *   fakes (`resume` / `createAgent`) for the closed-session dispatch path.
+ *   fakes (`get` / `resume` / `createAgent` / `list`) for the closed-session
+ *   dispatch paths.
  * @returns {object} harness with store, calls, engine and tool definitions.
  */
 function engineHarness(options = {}) {
@@ -422,8 +423,9 @@ function engineHarness(options = {}) {
   const calls = []
   const definitions = []
   let handler = () => Promise.resolve({ stopReason: 'completed', output: [] })
-  const taskAgent = { id: 's1', session: { cwd: null }, inject() {} }
+  const taskAgent = { id: 's1', session: { cwd: null, header: {} }, inject() {} }
   const subagents = {
+    ...(options.rootOf ? { rootOf: options.rootOf } : {}),
     startActivation(spec) {
       calls.push(spec)
       // A shutdown can race the dispatch; never start a verifier whose signal is
@@ -435,9 +437,10 @@ function engineHarness(options = {}) {
     },
   }
   const agents = {
-    get: (id) => (options.withAgent === false || id !== 's1' ? null : taskAgent),
+    get: options.get ?? ((id) => (options.withAgent === false || id !== 's1' ? null : taskAgent)),
     ...(options.resume ? { resume: options.resume } : {}),
     ...(options.createAgent ? { createAgent: options.createAgent } : {}),
+    ...(options.list ? { list: options.list } : {}),
   }
   const state = {
     ctx: {
@@ -581,8 +584,8 @@ test('任务已 done 后仍可复测：无 live agent 时用 agents.resume 恢�
   let harness
   harness = engineHarness({
     withAgent: false,
-    resume: async (ownerCtx, resumeOptions) => {
-      resumed.push({ ownerCtx, resumeOptions })
+    resume: async (resumeOptions) => {
+      resumed.push({ resumeOptions })
       return {
         agent: harness.taskAgent,
         dispose: async () => { disposed.push(resumeOptions.resumeSessionId) },
@@ -626,6 +629,139 @@ test('任务已 done 后仍可复测：无 live agent 时用 agents.resume 恢�
   // The transient owner is released once the round settled.
   await waitFor(() => disposed.length === 1, 'resumed owner released')
   assert.equal(disposed[0], task.sessionId)
+})
+
+test('任务会话不可恢复时借用 agents.list 的 live root 作为 verifier 父级', async () => {
+  const attempts = []
+  const root = { id: 'root-live', session: { cwd: null, header: { origin: 'root' } }, inject() {} }
+  const child = {
+    id: 'child-live',
+    session: { cwd: null, header: { origin: 'subagent' } },
+    root,
+    inject() {},
+  }
+  const harness = engineHarness({
+    get: (id) => {
+      attempts.push(`get:${id}`)
+      return undefined
+    },
+    resume: async (resumeOptions) => {
+      attempts.push(`resume:${resumeOptions.resumeSessionId}`)
+      throw new Error('cannot get property "resumeSessionId" without inject')
+    },
+    createAgent: async (_ctx, createOptions) => {
+      attempts.push(`createAgent:${typeof createOptions?.sessionId}`)
+      throw new Error('createAgent unavailable')
+    },
+    list: () => {
+      attempts.push('list')
+      // A subagent is listed first: the live root must still win.
+      return [child, root]
+    },
+    rootOf: (agent) => agent.root ?? agent,
+  })
+  const { store, calls, definitions, engine } = harness
+  harness.setHandler((spec) => (async () => {
+    await callTool(definitions, 'explore_record_retest_result', {
+      verdict: 'fixed',
+      summary: '补丁后不再复现',
+      evidence: 'npm test',
+    }, spec.childId)
+    return { stopReason: 'completed', output: [] }
+  })())
+
+  const task = await makeTask(store)
+  // The task settled and its session cannot be resumed or recreated.
+  await store.putTask({
+    ...store.getTask(task.id),
+    status: 'done',
+    state: 'done',
+    finishedAt: nowIso(),
+  })
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+
+  const run = await engine.startRetest(task.id, retest.id)
+  assert.equal(run.started, true)
+  assert.equal(run.retest.status, 'running')
+  // Every documented resolution step was attempted, in order, before borrowing.
+  assert.deepEqual(attempts, [
+    `get:${task.sessionId}`,
+    `resume:${task.sessionId}`,
+    'createAgent:string',
+    'list',
+  ])
+  assert.equal(calls.length, 1)
+  // The borrowed owner is the live root, not the listed subagent.
+  assert.equal(calls[0].parent, root)
+  assert.equal(run.retest.sessionRef, calls[0].childId)
+
+  await waitFor(
+    () => store.getRetestRow(retest.id)?.status === 'completed',
+    'borrowed verifier completed',
+  )
+  assert.equal(store.getRetestRow(retest.id).verdict, 'fixed')
+  assert.equal(getFinding(store, 'f1').status, 'fixed')
+})
+
+test('agents.list 为空时复测 failed（没有可用 Agent）且可重试', async () => {
+  const harness = engineHarness({
+    get: () => undefined,
+    resume: async () => { throw new Error('cannot get property "resumeSessionId" without inject') },
+    createAgent: async () => { throw new Error('createAgent unavailable') },
+    list: () => [],
+  })
+  const { store, calls, engine } = harness
+  const task = await makeTask(store)
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+
+  const dispatch = await engine.startRetest(task.id, retest.id)
+  assert.equal(dispatch.started, false)
+  assert.equal(dispatch.retest.id, retest.id)
+  assert.equal(calls.length, 0)
+  const failed = store.getRetestRow(retest.id)
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.error, /没有可用 Agent/)
+  assert.match(failed.error, /open the task session first/)
+  assert.match(failed.error, /cannot get property "resumeSessionId" without inject/)
+
+  // A failed row is terminal, so the unique-active slot is free for a retry.
+  const retry = await createRetestRecord(store, { findingId: 'f1' })
+  assert.equal(retry.created, true)
+  assert.notEqual(retry.retest.id, retest.id)
+  assert.equal(retry.retest.status, 'pending')
+})
+
+test('agents.list 只有子代理时借用第一个 live agent', async () => {
+  const first = {
+    id: 'child-1',
+    session: { cwd: null, header: { origin: 'subagent' } },
+    inject() {},
+  }
+  const second = {
+    id: 'child-2',
+    session: { cwd: null, header: { origin: 'subagent' } },
+    inject() {},
+  }
+  const harness = engineHarness({
+    get: () => undefined,
+    list: () => [first, second],
+  })
+  const { store, calls, engine } = harness
+  const task = await makeTask(store)
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+
+  const run = await engine.startRetest(task.id, retest.id)
+  assert.equal(run.started, true)
+  assert.equal(calls.length, 1)
+  // No root is on offer: a retest still runs, parented to the first live agent.
+  assert.equal(calls[0].parent, first)
+  await waitFor(
+    () => store.getRetestRow(retest.id)?.status === 'failed',
+    'subagent-borrowed verifier settled',
+  )
 })
 
 test('无法恢复任务会话时错误明确要求先打开会话，且失败后可重试', async () => {
