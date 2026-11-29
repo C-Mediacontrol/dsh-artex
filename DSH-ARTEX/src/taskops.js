@@ -178,7 +178,7 @@ function seedScopeInBackground(store, task, scope) {
         await new Promise((resolve) => setTimeout(resolve, 0))
       }
     })().catch(() => {})
-  }, 100)
+  }, 5000)
 }
 
 /**
