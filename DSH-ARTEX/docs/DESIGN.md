@@ -567,7 +567,7 @@ DSH-ARTEX/
 - 任务列表：`GET /dsh-explore/api/tasks?limit=` 返回摘要；主区「探索」视图新增「历史」按钮与列表浮层。
 - 图补强：边箭头（按关系着色）、running 意图脉冲点、截断提示、实体按 `updatedAt` 倒序取最新。
 - 待办与活动：新增 `explore_set_todo`（planner-only，写入 `task.todo` 并在 overview 回显）；引擎在 planner/worker 开始与结束时写 `activities`（上限 400 条），`/explore status` 显示最近 5 条与待办。
-- 版本：0.5.0。
+- 版本：0.6.0。
 
 ### 17.13 批二：引擎调度与预算（已实现）
 
@@ -618,7 +618,5 @@ DSH-ARTEX/
 - **会话**：main/planner/worker/verifier/system 台账；sessionQuery 真实 transcript；steer/kill；意图 pause/resume/cancel(soft/hard)/rerun。
 - **产物**：scope 口径覆盖与覆盖图、播报节点分页、findings-only 报告、md-single/md-zip/csv/json 导出。
 - **UI**：full-bleed 三行头、状态徽标、10 个二级 tab、表格/Sheet/分页/相对时间；默认会话 tab。
-- **测试**：
-pm test 213 例；client.js 以 
-ode --check + headless 渲染自查。
+- **测试**：`npm test` 241 例；`client.js` 以 `node --check` + headless 渲染自查。
 - **保留差异**：流量证据、任务继承、6 类渗透资产、LLM 故障转移链、principal 鉴权未实现；写路由为 JSON/Origin 跨站缓解。
