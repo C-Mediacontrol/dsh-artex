@@ -4369,6 +4369,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [copied, setCopied] = React.useState('')
       const [rendered, setRendered] = React.useState(true)
+      const reportRef = React.useRef(null)
+      useIndependentWheel(reportRef)
 
       const load = React.useCallback(async () => {
         setBusy(true)
@@ -4496,6 +4498,7 @@ window.__ModuleLoader__.load({
           h('span', { style: { color: muted, fontSize: '10.5px' } },
             rendered ? '标题、列表、表格、代码块已渲染；无 HTML 注入。' : '原始 Markdown；复制与下载使用该文本。')),
         h('div', {
+          ref: reportRef,
           style: {
             flex: 1,
             minHeight: 0,
@@ -4504,7 +4507,6 @@ window.__ModuleLoader__.load({
             padding: rendered ? '12px 16px 18px' : '12px 14px',
             boxSizing: 'border-box',
           },
-          onWheel: (event) => event.stopPropagation(),
         }, rendered
           ? h(MarkdownView, { text })
           : h('pre', {
@@ -5148,12 +5150,38 @@ window.__ModuleLoader__.load({
      */
     /**
      * A scroll pane that consumes wheel events at its own boundary, so the
-     * pane under the pointer scrolls and the rest of the page does not. Native
-     * default scrolling still applies inside the pane; only propagation stops.
+     * pane under the pointer scrolls and the rest of the page does not. The
+     * listener is native and non-passive: it scrolls the nearest scrollable
+     * descendant (or the pane itself) and always cancels the page scroll, so
+     * hovering decides the target with no click.
+     * @param {{current: HTMLElement|null}} ref - pane element ref.
      */
+    function useIndependentWheel(ref) {
+      React.useEffect(() => {
+        const element = ref.current
+        if (!element) return undefined
+        const scrollable = (node) => (
+          node instanceof HTMLElement
+          && (node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1)
+        )
+        const onWheel = (event) => {
+          let target = event.target
+          while (target && target !== element && !scrollable(target)) target = target.parentElement
+          const pane = target && target !== element && scrollable(target) ? target : element
+          if (pane !== element || scrollable(element)) {
+            pane.scrollTop += event.deltaY
+            pane.scrollLeft += event.deltaX
+          }
+          if (event.cancelable) event.preventDefault()
+          event.stopPropagation()
+        }
+        element.addEventListener('wheel', onWheel, { passive: false })
+        return () => element.removeEventListener('wheel', onWheel)
+      }, [ref])
+    }
+
     const SCROLL_PANE_PROPS = Object.freeze({
       overscrollBehavior: 'contain',
-      onWheel: (event) => event.stopPropagation(),
     })
 
     function SessionsTab(props) {
@@ -5184,6 +5212,9 @@ window.__ModuleLoader__.load({
       const appliedFocus = React.useRef(null)
       const streamRef = React.useRef('')
       const scrollRef = React.useRef(null)
+      const listRef = React.useRef(null)
+      useIndependentWheel(listRef)
+      useIndependentWheel(scrollRef)
 
       const loadSessions = React.useCallback(async () => {
         try {
@@ -5813,6 +5844,7 @@ window.__ModuleLoader__.load({
       h('span', null, '会话列表'),
       h('span', { style: { marginLeft: 'auto', color: muted, fontWeight: 400 } }, String(allRows.length))),
       h('div', {
+        ref: listRef,
         role: 'listbox',
         'aria-label': '会话列表',
         ...SCROLL_PANE_PROPS,
@@ -6657,6 +6689,10 @@ window.__ModuleLoader__.load({
       // Switching the selected finding must never show the previous finding's
       // rows: clear the panel first, then let the keyed poll load the new id.
       const requestedRetestId = React.useRef('')
+      const findingsPaneRef = React.useRef(null)
+      const historyPaneRef = React.useRef(null)
+      useIndependentWheel(findingsPaneRef)
+      useIndependentWheel(historyPaneRef)
       React.useEffect(() => {
         requestedRetestId.current = selectedFindingId
         setRetests([])
@@ -6956,6 +6992,7 @@ window.__ModuleLoader__.load({
             disabled: retestsLoaded === false,
           }, '刷新'))),
         h('div', {
+          ref: historyPaneRef,
           ...SCROLL_PANE_PROPS,
           style: {
             flex: 1,
@@ -7030,6 +7067,7 @@ window.__ModuleLoader__.load({
       h('div', { style: { color: muted, fontSize: '10.5px' } },
         '查看本任务漏洞的复测记录，或发起新的复测。')),
       h('div', {
+        ref: findingsPaneRef,
         ...SCROLL_PANE_PROPS,
         style: {
           flex: 1,
