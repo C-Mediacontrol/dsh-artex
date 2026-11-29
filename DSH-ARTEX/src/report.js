@@ -4,21 +4,30 @@
  * Two products share this module so the on-screen report, the on-disk report
  * written by the engine and the four export formats cannot drift:
  *
- * - the **task report** is a Markdown snapshot: only `finding` nodes enter the
- *   `## 发现` section, sorted by severity (critical first); a finding node is
- *   included when its graph state is `confirmed` (or its legacy `done` alias),
- *   and `includeAll` opens the section to every finding node;
+ * - the **task report** is a Markdown snapshot: only findings enter the
+ *   `## 发现` section, sorted by severity (critical first); a finding is
+ *   included when its business status is a confirmed-class status
+ *   (`confirmed`/`fixed`/`triaged`), and `includeAll` opens the section to
+ *   every finding. Facts are never rendered, not even as a count;
  * - the **findings export** renders the business layer (`listFindings`) so a
  *   row carries its nine-state handling status and full `report` body.
  *
  * Everything here is a pure projection: no writes, no network, no dependency.
  */
-import { isObservationFact, normalizeObservationState } from './model.js'
+import { normalizeObservationState } from './model.js'
 import { listFindings } from './findings.js'
 import { statusLabel } from './status.js'
 
 /** Canonical severity order: `critical` is 0, `info` is 4. */
 export const SEVERITY_RANK = Object.freeze({ critical: 0, high: 1, medium: 2, low: 3, info: 4 })
+
+/**
+ * Business statuses a default report treats as a confirmed finding. The other
+ * six statuses (`pending`/`in_progress`/`false_positive`/`ignored`/`duplicate`/
+ * `risk_accepted`) describe handling state, not a conclusion, so they enter the
+ * report only with `includeAll`.
+ */
+export const CONFIRMED_STATUSES = Object.freeze(['confirmed', 'fixed', 'triaged'])
 
 /** Rank used for an unrecognized severity so it sorts after `info`. */
 const UNKNOWN_SEVERITY_RANK = 5
@@ -47,6 +56,15 @@ export const CSV_COLUMNS = Object.freeze([
  */
 export function severityRank(severity) {
   return Object.hasOwn(SEVERITY_RANK, severity) ? SEVERITY_RANK[severity] : UNKNOWN_SEVERITY_RANK
+}
+
+/**
+ * Whether one business status counts as confirmed for a default report.
+ * @param {unknown} status - finding business status.
+ * @returns {boolean} true for `confirmed`/`fixed`/`triaged`.
+ */
+export function isConfirmedStatus(status) {
+  return typeof status === 'string' && CONFIRMED_STATUSES.includes(status)
 }
 
 /**
@@ -162,21 +180,24 @@ export function findingViews(store, taskId) {
       .map((entity) => [entity.id, entity]),
   )
   const rows = listFindings(store, taskId)
-  return sortFindingViews(rows.map((row) => toFindingView(row, nodeById.get(row.id) ?? null, entities, taskId)))
+  // A business row's `nodeId` is authoritative; standalone rows written before
+  // the node id split still fall back to their own id.
+  return sortFindingViews(rows.map((row) => (
+    toFindingView(row, nodeById.get(row.nodeId ?? row.id) ?? null, entities, taskId)
+  )))
 }
 
 /**
- * Findings that belong in the task report: confirmed graph nodes only, unless
- * `includeAll` opens it to every finding node.
+ * Findings that belong in the task report: business-confirmed statuses only,
+ * unless `includeAll` opens it to every finding.
  * @param {object[]} views - finding views from {@link findingViews}.
- * @param {boolean} includeAll - whether unconfirmed nodes are included.
+ * @param {boolean} includeAll - whether handling-only statuses are included.
  * @returns {object[]} filtered views.
  */
 export function reportFindingViews(views, includeAll = false) {
-  if (includeAll) return Array.isArray(views) ? views.slice() : []
-  return (Array.isArray(views) ? views : []).filter((view) => (
-    normalizeObservationState(view.nodeState) === 'confirmed'
-  ))
+  const list = Array.isArray(views) ? views.slice() : []
+  if (includeAll) return list
+  return list.filter((view) => isConfirmedStatus(view?.status))
 }
 
 /**
@@ -236,6 +257,47 @@ function assetLabels(view) {
 }
 
 /**
+ * Make text safe to place directly after a Markdown heading marker. A newline
+ * in a title would otherwise split the heading and inject content.
+ * @param {unknown} value - heading text.
+ * @param {string} [fallback] - value used when the text is empty.
+ * @returns {string} single-line heading text.
+ */
+function headingText(value, fallback = '') {
+  const text = String(value ?? '').replace(/[\r\n]+/g, ' ').trim()
+  return text === '' ? fallback : text
+}
+
+/**
+ * Pick a tilde fence longer than any tilde-only line in `text`. A body line
+ * that is itself `~~~` (or a longer run) must not close the block early; the
+ * longer marker keeps the original content verbatim without rewriting it.
+ * @param {unknown} text - fenced body.
+ * @returns {string} fence marker, at least three tildes.
+ */
+function fenceFor(text) {
+  let longest = 0
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (/^~+$/.test(trimmed)) longest = Math.max(longest, trimmed.length)
+  }
+  return '~'.repeat(Math.max(3, longest + 1))
+}
+
+/**
+ * Render one fenced block. Backtick-only lines in the body cannot close a
+ * tilde fence, and a body tilde fence is always shorter than the marker.
+ * @param {unknown} text - block body.
+ * @param {string} [language] - optional info string.
+ * @returns {string[]} opening fence, body, closing fence.
+ */
+function fencedBlock(text, language = '') {
+  const body = String(text ?? '')
+  const fence = fenceFor(body)
+  return [`${fence}${language}`, body, fence]
+}
+
+/**
  * Render the field rows and bodies of one finding (no heading).
  * @param {object} view - finding view or graph-node projection.
  * @param {object} task - task record.
@@ -257,10 +319,10 @@ function findingBodyLines(view, task, options = {}) {
   const summary = String(view.summary ?? '').trim()
   if (summary !== '') lines.push('', summary)
   const evidence = String(view.evidence ?? '').trim()
-  if (evidence !== '') lines.push('', '**PoC / 证据：**', '', '~~~', evidence, '~~~')
+  if (evidence !== '') lines.push('', '**PoC / 证据：**', '', ...fencedBlock(evidence))
   const report = String(view.report ?? '').trim()
   if (options.includeReport !== false && report !== '') {
-    lines.push('', '**详细报告：**', '', '~~~markdown', report, '~~~')
+    lines.push('', '**详细报告：**', '', ...fencedBlock(report, 'markdown'))
   }
   return lines
 }
@@ -275,8 +337,9 @@ function findingBodyLines(view, task, options = {}) {
  * @returns {string[]} Markdown lines.
  */
 function findingLines(view, task, index, headingLevel, options = {}) {
+  const title = headingText(view.title ?? view.name ?? view.id, String(view.id ?? ''))
   return [
-    `${'#'.repeat(headingLevel)} ${index}. [${view.severity ?? DEFAULT_SEVERITY}] ${view.title ?? view.name ?? view.id}`,
+    `${'#'.repeat(headingLevel)} ${index}. [${view.severity ?? DEFAULT_SEVERITY}] ${title}`,
     '',
     ...findingBodyLines(view, task, options),
     '',
@@ -286,33 +349,41 @@ function findingLines(view, task, index, headingLevel, options = {}) {
 /**
  * Render the task-level Markdown report.
  *
- * Only `finding` nodes feed the `## 发现` section. The fact counter and the
- * bounded fact summary are kept because earlier snapshots and tests rely on
- * them; facts are never listed as findings.
+ * Strictly findings-only: facts are never counted, listed, or summarized. The
+ * default selection is the business-confirmed statuses from
+ * {@link CONFIRMED_STATUSES}; `includeAll` renders every finding view. A direct
+ * `profile.report` call may carry only graph nodes (no business layer), so
+ * confirmed nodes with no view are rendered from their payload instead.
  * @param {object} options - render inputs.
  * @param {string} options.title - product label, e.g. `审计报告`.
  * @param {object|null} options.profile - active profile.
  * @param {object} options.task - task record.
  * @param {object} options.snapshot - snapshot with `nodes` (and optionally
  *   `entities`/`findingViews`).
- * @param {boolean} [options.includeAll] - include unconfirmed finding nodes.
+ * @param {boolean} [options.includeAll] - include handling-only statuses.
  * @returns {string} Markdown.
  */
 export function renderTaskReport({ title = '审计报告', profile = null, task = {}, snapshot = {}, includeAll = false }) {
   const nodes = Array.isArray(snapshot.nodes) ? snapshot.nodes : []
-  const facts = nodes.filter(isObservationFact)
   const entityById = new Map(
     (Array.isArray(snapshot.entities) ? snapshot.entities : []).map((entity) => [entity.id, entity]),
   )
   const views = Array.isArray(snapshot.findingViews) ? snapshot.findingViews : []
-  const selected = includeAll
-    ? views.filter((view) => view.nodeState != null)
-    : views.filter((view) => normalizeObservationState(view.nodeState) === 'confirmed')
-  const byViewId = new Set(selected.map((view) => view.id))
+  const selected = reportFindingViews(views, includeAll)
+  // Any node already represented by a view must not re-enter through the
+  // node-only fallback, even when that view was filtered out by business status.
+  const represented = new Set()
+  for (const view of views) {
+    if (!view) continue
+    if (view.id != null) represented.add(String(view.id))
+    if (view.nodeId != null) represented.add(String(view.nodeId))
+  }
   // A direct profile.report call may carry only nodes (no business layer), so
   // confirmed nodes without a view are rendered from their payload.
   const nodeOnly = sortFindingNodes(nodes.filter((node) => (
-    node?.kind === 'finding' && !byViewId.has(node.id) && (includeAll || isConfirmedFinding(node))
+    node?.kind === 'finding'
+    && !represented.has(String(node.id))
+    && (includeAll || isConfirmedFinding(node))
   ))).map((node) => ({
     id: node.id,
     taskId: node.taskId,
@@ -336,7 +407,7 @@ export function renderTaskReport({ title = '审计报告', profile = null, task 
   const unit = snapshot.coverage?.unit ?? profile?.coverageUnit ?? 'file'
 
   const lines = [
-    `# ${title} — ${taskHeadline(task)}`,
+    `# ${headingText(title, '审计报告')} — ${headingText(taskHeadline(task), '未命名任务')}`,
     '',
     `- 任务：${task.id ?? ''}`,
     `- 目标：${task.target ?? ''}`,
@@ -345,7 +416,6 @@ export function renderTaskReport({ title = '审计报告', profile = null, task 
     `- 生成时间：${new Date().toISOString()}`,
     `- 覆盖：${covered} / ${total} ${unit}`,
     `- 实体：${snapshot.counts?.entities ?? assets.reduce((sum, item) => sum + item.count, 0)}`,
-    `- 事实：${facts.length}`,
     `- 发现：${findingViewsList.length}`,
     '',
     '## 摘要',
@@ -366,14 +436,6 @@ export function renderTaskReport({ title = '审计报告', profile = null, task 
     })
   }
 
-  if (facts.length > 0) {
-    lines.push('## 事实摘要', '')
-    for (const fact of facts.slice(0, 15)) {
-      lines.push(`- ${fact.payload?.summary ?? fact.id}`)
-    }
-    if (facts.length > 15) lines.push(`- …共 ${facts.length} 条`)
-    lines.push('')
-  }
   return `${lines.join('\n')}\n`
 }
 
@@ -389,7 +451,7 @@ export function renderFindingsMarkdown(task, views, options = {}) {
   const findings = sortFindingViews(views)
   const generatedAt = options.generatedAt ?? new Date().toISOString()
   const lines = [
-    `# 发现导出 — ${taskHeadline(task)}`,
+    `# 发现导出 — ${headingText(taskHeadline(task), '未命名任务')}`,
     '',
     `- 任务：${task?.id ?? ''}`,
     `- 目标：${task?.target ?? ''}`,
@@ -429,11 +491,18 @@ function escapeTableCell(value) {
 
 /**
  * Escape one CSV cell.
+ *
+ * A cell whose text starts with `=`, `+`, `-` or `@` is a spreadsheet formula
+ * trigger, so it is prefixed with a single quote before quoting. This keeps
+ * evidence such as `-2+3` or a title such as `=HYPERLINK(...)` inert when the
+ * CSV is opened in Excel, LibreOffice, or Google Sheets.
  * @param {unknown} value - cell value.
- * @returns {string} quoted cell.
+ * @returns {string} quoted, formula-neutralized cell.
  */
 function csvCell(value) {
-  return `"${String(value ?? '').replace(/"/g, '""')}"`
+  let text = String(value ?? '')
+  if (/^[=+\-@]/.test(text)) text = `'${text}`
+  return `"${text.replace(/"/g, '""')}"`
 }
 
 /**
@@ -500,8 +569,9 @@ export function findingFileName(view, index) {
  * @returns {string} Markdown.
  */
 export function renderFindingMarkdown(view, task) {
+  const title = headingText(view.title ?? view.name ?? view.id, String(view.id ?? ''))
   return `${[
-    `# [${view.severity ?? DEFAULT_SEVERITY}] ${view.title ?? view.name ?? view.id}`,
+    `# [${view.severity ?? DEFAULT_SEVERITY}] ${title}`,
     '',
     ...findingBodyLines(view, task),
     '',

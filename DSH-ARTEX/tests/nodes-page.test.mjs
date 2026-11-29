@@ -121,8 +121,21 @@ test('kind/state/q 过滤在分页之前生效，total 为过滤后数量', asyn
   assert.equal(none.total, 0)
   assert.deepEqual(none.items, [])
   assert.deepEqual(none.edges, [])
-  assert.deepEqual(none.refs, {})
+  assert.equal(Object.keys(none.refs).length, 0)
   assert.deepEqual(none.assets, [])
+})
+
+test('refs 是无原型对象，__proto__ 这类节点 id 不污染原型', async () => {
+  const store = createMemoryStore()
+  await store.putNode(node({ id: '__proto__', kind: 'goal', state: 'open', payload: { text: 'g' }, createdAt: '2026-01-01', updatedAt: '2026-01-01' }))
+  await store.putNode(node({ id: 'n2', kind: 'intent', state: 'open', payload: {}, createdAt: '2026-01-02', updatedAt: '2026-01-02' }))
+  await store.putEdge({ id: 'e1', taskId: 't1', from: '__proto__', to: 'n2', relation: 'spawns' })
+
+  const page = nodesPage(store, 't1', { size: 10 })
+  assert.equal(Object.getPrototypeOf(page.refs), null)
+  assert.equal(Object.hasOwn(page.refs, '__proto__'), true)
+  assert.equal(page.refs.__proto__.kind, 'goal')
+  assert.equal(Object.hasOwn(page.refs, 'toString'), false)
 })
 
 test('page/size 越界收敛到合法范围，越页返回空 items', async () => {

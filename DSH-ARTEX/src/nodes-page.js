@@ -148,7 +148,10 @@ export function nodesPage(store, taskId, options = {}) {
   const nodeById = new Map(allNodes.map((node) => [node.id, node]))
 
   const edges = []
-  const refs = {}
+  // A null-prototype map keeps node ids such as `__proto__`/`constructor` from
+  // touching `Object.prototype`; a plain `{}` would silently drop them or
+  // mutate the prototype on assignment.
+  const refs = Object.create(null)
   if (pageIds.size > 0) {
     let stored = []
     try {

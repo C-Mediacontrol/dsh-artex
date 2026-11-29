@@ -104,10 +104,9 @@ test('origin 不计入 snapshot 的事实计数与列表；空任务 counts.fact
   assert.deepEqual(snapshot.facts.map((fact) => fact.summary), ['真实观察'])
 })
 
-test('两个 profile 的报告事实统计排除 origin，origin 不进事实摘要', async () => {
+test('两个 profile 的报告严格 findings-only：不输出事实计数/事实摘要，也不含事实文本', async () => {
   const store = createMemoryStore()
-  const originSummary = 'ONLY-ORIGIN-SUMMARY-42'
-  const created = await createTask(store, creationSpec({ description: originSummary }))
+  const created = await createTask(store, creationSpec())
 
   const snapshot = {
     ...snapshotOf(store, created.task, codeAuditProfile),
@@ -115,28 +114,30 @@ test('两个 profile 的报告事实统计排除 origin，origin 不进事实摘
   }
   const codeReport = codeAuditProfile.report(created.task, snapshot)
   const docReport = docResearchProfile.report(created.task, snapshot)
-  assert.match(codeReport, /事实：0/)
-  assert.match(docReport, /事实：0/)
-  // Task 8 titles the report with the task description, which is the same text
-  // the origin node carries, so the summary may legitimately appear in the
-  // title. It must never be counted or listed as a fact.
-  assert.equal(codeReport.includes('## 事实摘要'), false)
-  assert.equal(docReport.includes('## 事实摘要'), false)
+  for (const report of [codeReport, docReport]) {
+    assert.equal(report.includes('事实：'), false)
+    assert.equal(report.includes('## 事实摘要'), false)
+  }
 
+  const factSummary = 'ONLY-FACT-SUMMARY-42'
   await store.putNode(buildNode({
     taskId: created.task.id,
     kind: 'fact',
     state: 'confirmed',
-    payload: { summary: '真实事实摘要' },
+    payload: { summary: factSummary },
   }))
   const withFact = {
     ...snapshotOf(store, created.task, codeAuditProfile),
     nodes: store.listNodes(created.task.id),
   }
-  const codeWithFact = codeAuditProfile.report(created.task, withFact)
-  assert.match(codeWithFact, /事实：1/)
-  assert.equal(codeWithFact.includes('真实事实摘要'), true)
-  assert.match(docResearchProfile.report(created.task, withFact), /事实：1/)
+  for (const report of [
+    codeAuditProfile.report(created.task, withFact),
+    docResearchProfile.report(created.task, withFact),
+  ]) {
+    assert.equal(report.includes('事实：'), false)
+    assert.equal(report.includes('## 事实摘要'), false)
+    assert.equal(report.includes(factSummary), false)
+  }
 })
 
 test('/explore start 的 --description 进入 buildTask 并成为 origin summary', async () => {
