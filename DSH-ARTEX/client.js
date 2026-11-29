@@ -4513,6 +4513,24 @@ window.__ModuleLoader__.load({
       return output
     }
 
+    /**
+     * Whether one transcript row carries readable content.
+     *
+     * The Host also emits control-plane bookkeeping (`turn/start`, `step/start`,
+     * `permission/preset`, `agent/inbox/spliced`, ...). Those rows have no
+     * user-visible body, so rendering each as an empty bubble only adds noise.
+     * Keep human turns, rounds and tool calls unconditionally; drop everything
+     * else that has no readable body.
+     * @param {object} row - normalized transcript row.
+     * @returns {boolean} true when the row is worth showing.
+     */
+    function isTranscriptRowReadable(row) {
+      if (!row) return false
+      if (row.kind === 'user' || row.kind === 'round') return true
+      if (row.kind === 'tool_use' || row.kind === 'tool_result') return true
+      return transcriptBody(row).trim() !== ''
+    }
+
     /** Local `HH:MM:SS` for an instant; '' when it cannot be parsed. */
     function formatClock(value) {
       const stamp = Date.parse(value ?? '')
@@ -5308,7 +5326,7 @@ window.__ModuleLoader__.load({
 
       // One folded execution row per tool call (its result folded in), so the
       // transcript reads as steps instead of paired host events.
-      const transcriptRows = pairTranscriptEvents(events)
+      const transcriptRows = pairTranscriptEvents(events).filter(isTranscriptRowReadable)
 
       const workerControls = worker && workerIntentId
         ? h('div', {
@@ -5445,8 +5463,14 @@ window.__ModuleLoader__.load({
 
       return h('div', {
         style: {
-          flex: 1,
-          minHeight: 0,
+          flex: '1 1 auto',
+          // The two panes below own their scrolling. A viewport-relative height
+          // keeps the page itself still, so reading a worker transcript never
+          // drags the session list along with it.
+          height: 'calc(100dvh - 235px)',
+          minHeight: '420px',
+          minWidth: 0,
+          overflow: 'hidden',
           display: 'flex',
           flexDirection: 'column',
           padding: '12px 16px 14px',
@@ -5583,7 +5607,7 @@ window.__ModuleLoader__.load({
             !eventsLoaded && eventsError === ''
               ? h('div', { style: { color: muted } }, '读取 transcript…')
               : null,
-            eventsLoaded && events.length === 0 && eventsError === '' && !eventsUnavailable
+            eventsLoaded && transcriptRows.length === 0 && eventsError === '' && !eventsUnavailable
               ? h(EmptyState, { title: '暂无活动记录', hint: '该会话还没有可读的 transcript 事件。' })
               : null,
             transcriptRows.map((row, index) => h(TranscriptItem, {

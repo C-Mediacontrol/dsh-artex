@@ -51,7 +51,7 @@ export function snapshotOf(store, task, profile, options = {}) {
       createdAt: task.createdAt,
       updatedAt: task.updatedAt,
     },
-    graph: buildGraph(nodes, entities, edges),
+    graph: buildGraph(nodes, edges),
     todo: Array.isArray(task.todo) ? task.todo : [],
     goals: pick('goal').map((node) => ({
       id: node.id,
@@ -101,14 +101,16 @@ export function snapshotOf(store, task, profile, options = {}) {
 /**
  * Bounded node-link projection for the graph view. Active digests collapse
  * their members (edges are rewired onto the digest, `covers` is structural and
- * never drawn), mirroring ARTEX's collapseDigestGraph.
+ * never drawn), mirroring ARTEX's collapseDigestGraph. Assets are deliberately
+ * absent: ARTEX keeps the exploration chain and the asset-coverage graph apart,
+ * and mixing hundreds of asset nodes into one layered column destroys the
+ * aspect ratio of the chain.
  * @param {Array<object>} nodes - exploration nodes of the task.
- * @param {Array<object>} entities - entities of the task.
  * @param {Array<object>} edges - edges of the task.
  * @returns {{nodes: Array<object>, edges: Array<object>, truncated: boolean}} graph.
  */
-function buildGraph(nodes, entities, edges) {
-  const limits = { goal: 50, intent: 40, fact: 40, finding: 40, hint: 20, entity: 80 }
+function buildGraph(nodes, edges) {
+  const limits = { goal: 50, intent: 40, fact: 40, finding: 40, hint: 20 }
   const byId = new Map(nodes.map((node) => [node.id, node]))
 
   const labelOf = (node) => {
@@ -129,7 +131,7 @@ function buildGraph(nodes, entities, edges) {
   const seen = new Set()
   const remapped = []
   for (const edge of edges) {
-    if (edge.relation === 'covers') continue
+    if (edge.relation === 'covers' || edge.relation === 'anchors') continue
     const from = remap(edge.from)
     const to = remap(edge.to)
     if (from === to) continue
@@ -161,14 +163,6 @@ function buildGraph(nodes, entities, edges) {
       })
     }
   }
-  for (const entity of entities
-    .slice()
-    .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
-    .slice(0, limits.entity)) {
-    kept.push({ id: entity.id, kind: 'entity', state: '', label: entity.key })
-  }
-  if (entities.length > limits.entity) truncated = true
-
   for (const digest of activeDigests) {
     const memberIds = covers.filter((edge) => edge.from === digest.id).map((edge) => edge.to)
     const memberLabels = memberIds
