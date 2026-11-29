@@ -157,6 +157,35 @@ function normalizeTimestamp(value) {
 }
 
 /**
+ * Extract the readable text of one message body.
+ *
+ * The shipped DSH log wraps a message as `data.message` and puts the actual
+ * body in `message.content`, which is either a string or an array of content
+ * blocks (`{type:'text', text}`). Rendering that envelope as JSON would bury
+ * the tool output/assistant text in transport fields (`toolCallId`, `surface`,
+ * …), so detail/summary read this projection instead. A content array with no
+ * text block yields null rather than an envelope dump.
+ * @param {unknown} value - message content, a content block, or a block array.
+ * @returns {string|null} readable text, or null when there is none.
+ */
+function messageText(value) {
+  if (typeof value === 'string') return value.trim() === '' ? null : value
+  if (Array.isArray(value)) {
+    const parts = []
+    for (const part of value) {
+      const text = messageText(part)
+      if (text !== null) parts.push(text)
+    }
+    return parts.length > 0 ? parts.join('\n') : null
+  }
+  if (value && typeof value === 'object') {
+    if (typeof value.text === 'string') return value.text.trim() === '' ? null : value.text
+    if (Object.hasOwn(value, 'content')) return messageText(value.content)
+  }
+  return null
+}
+
+/**
  * Fold one host or legacy transcript record into the ledger row shape.
  *
  * Accepted inputs are the synthetic `{type:'tool_use', toolName, toolUseId,
@@ -164,6 +193,10 @@ function normalizeTimestamp(value) {
  * (`tool/call`, `tool/result`, `assistant/message`, …) whose payload lives
  * under `data`. Unknown types are preserved as their own `kind`, so a future
  * host event type degrades to an unrecognized row instead of being dropped.
+ *
+ * For envelope events the display text comes from `data.message.content`
+ * before any envelope field, so a `tool/result` shows the tool output and an
+ * `assistant/message` shows the assistant text, never the wrapper object.
  * @param {object} event - raw transcript record.
  * @returns {{kind: string, tool: string|null, toolUseId: string|null, summary: string, detail: string|null, isError: boolean, at: string|null}} row.
  */
@@ -180,23 +213,6 @@ function normalizeEvent(event) {
     message?.toolCallId,
     message?.tool_use_id,
   )
-  const summarySource = firstDefined(
-    event.summary,
-    event.input,
-    event.content,
-    data?.arguments,
-    message?.content,
-    '',
-  )
-  const detailSource = firstDefined(
-    event.content,
-    event.output,
-    data?.message,
-    data?.content,
-    data?.error,
-    message?.content,
-    null,
-  )
   const isError = Boolean(firstDefined(
     event.isError,
     message?.isError,
@@ -204,6 +220,29 @@ function normalizeEvent(event) {
     event.error,
     false,
   ))
+  // The message body is the readable projection of `data.message`; null means
+  // the message carries no text (or there is no message at all).
+  const messageBody = messageText(message?.content)
+  const summarySource = firstDefined(
+    event.summary,
+    event.input,
+    event.content,
+    data?.arguments,
+    messageBody ?? undefined,
+    '',
+  )
+  const detailSource = firstDefined(
+    event.content,
+    event.output,
+    messageBody ?? undefined,
+    data?.content,
+    data?.error,
+    // Only a record without a `message` body may fall back to the raw envelope;
+    // an unreadable message (image-only, unknown block) stays null instead of
+    // rendering transport fields as the event detail.
+    message === null ? data?.message : undefined,
+    null,
+  )
   return {
     kind,
     tool: typeof tool === 'string' && tool !== '' ? tool : null,
@@ -282,6 +321,57 @@ export function pageSessionEvents(events, options = {}) {
 }
 
 /**
+ * Whether a read returned at least one record carrying a payload the ledger can
+ * render (tool name/input, message body, …). The shipped `listEvents` only
+ * returns lightweight `{seq, type, time, surface}` rows, so this distinguishes
+ * "a log with content" from "a log index" without consulting record counts.
+ * @param {unknown} records - records of one successful read.
+ * @returns {boolean} true when a record has displayable fields.
+ */
+function hasPayloadRecords(records) {
+  if (!Array.isArray(records)) return false
+  return records.some((record) => {
+    if (!record || typeof record !== 'object') return false
+    return ['data', 'content', 'input', 'toolName'].some((key) => {
+      if (!Object.hasOwn(record, key)) return false
+      const value = record[key]
+      return value !== undefined && value !== null
+    })
+  })
+}
+
+/**
+ * Resolve the transcript records a session tab can serve.
+ *
+ * Availability is a property of the **read**, never of a record count: a read
+ * that succeeded with `[]` is an empty transcript, not an unavailable log.
+ * Callers pass the nullable result of each host read (`null` = that read
+ * failed, an array = it succeeded, empty or not):
+ *
+ * - `listed`: `sessionQuery.listEvents(ref)` result (may be lightweight);
+ * - `snapshot`: `sessionQuery.readSession(ref).events` result (full payloads).
+ *
+ * A payload-bearing listing wins; otherwise the full snapshot wins when it was
+ * usable; otherwise the listing is served as-is. Only "every read failed"
+ * (both `null`) is unavailable. The extraction is pure so the route can wire
+ * it without its own length-based guesses.
+ * @param {{listed?: unknown, snapshot?: unknown}} [sessions] - nullable read results.
+ * @returns {{events: object[], unavailable: boolean}} raw records plus the read state.
+ */
+export function transcriptFrom(sessions) {
+  const listed = Array.isArray(sessions?.listed) ? sessions.listed : null
+  const snapshot = Array.isArray(sessions?.snapshot) ? sessions.snapshot : null
+  if (hasPayloadRecords(listed)) return { events: listed, unavailable: false }
+  // The snapshot is the full log, so prefer it unless it is an empty success
+  // that would discard readable lightweight rows.
+  if (snapshot !== null && (snapshot.length > 0 || listed === null)) {
+    return { events: snapshot, unavailable: false }
+  }
+  if (listed !== null) return { events: listed, unavailable: false }
+  return { events: [], unavailable: true }
+}
+
+/**
  * Clamp a route-supplied page number.
  * @param {unknown} value - candidate.
  * @param {number} fallback - value used when absent/invalid.
@@ -317,6 +407,41 @@ function toMillis(value) {
     return Number.isFinite(parsed) ? parsed : null
   }
   return null
+}
+
+/**
+ * Whether a timestamp belongs to the execution cycle starting at a cutoff.
+ * `null` disables the filter, which is the no-rerun (single-cycle) case.
+ * @param {unknown} timestamp - ISO/epoch candidate.
+ * @param {number|null} cutoffMs - cycle start in epoch ms, or null.
+ * @returns {boolean} true when the timestamp is inside the cycle.
+ */
+function inCurrentCycle(timestamp, cutoffMs) {
+  if (cutoffMs === null) return true
+  const ms = toMillis(timestamp)
+  return ms !== null && ms >= cutoffMs
+}
+
+/**
+ * End timestamp of the **current** execution cycle.
+ *
+ * A rerun overwrites `workerSessionRef` but leaves the previous cycle's
+ * `finishedAt`/`settledAt` on the payload, so a naive first-match would report
+ * the old end. Candidate timestamps before the rerun cutoff are ignored; the
+ * node's own `updatedAt` is the last write and therefore always current for a
+ * settled intent.
+ * @param {object|null|undefined} payload - intent payload.
+ * @param {unknown} updatedAt - intent node update time.
+ * @param {number|null} cutoffMs - rerun mark in epoch ms, or null.
+ * @returns {string|null} end timestamp, or null when nothing belongs to the cycle.
+ */
+function currentCycleEnd(payload, updatedAt, cutoffMs) {
+  for (const key of ['finishedAt', 'settledAt']) {
+    const value = nonEmpty(payload?.[key])
+    if (value !== null && inCurrentCycle(value, cutoffMs)) return value
+  }
+  const updated = nonEmpty(updatedAt)
+  return updated !== null && inCurrentCycle(updated, cutoffMs) ? updated : null
 }
 
 /**
@@ -356,6 +481,10 @@ function buildSessionRow(input) {
       : null,
     lastActivity: typeof input.lastActivity === 'string' ? input.lastActivity : null,
     activityCount: Number.isFinite(input.activityCount) ? input.activityCount : 0,
+    // Abnormal settle note (planner failed/stopped). `status` stays inside the
+    // badge vocabulary, so the reason travels separately instead of inventing
+    // a state the client cannot render.
+    error: typeof input.error === 'string' && input.error !== '' ? input.error : null,
   }
 }
 
@@ -400,6 +529,11 @@ function bucketBySessionRef(activities, kind) {
         lastActivity: null,
         activityCount: 0,
         hasEnd: false,
+        // Settle disposition recorded by the engine on the `end` activity:
+        // `done` | `failed` | `stopped`, or null for rows written before the
+        // engine recorded one.
+        outcome: null,
+        error: null,
       }
       buckets.set(key, bucket)
     }
@@ -413,6 +547,12 @@ function bucketBySessionRef(activities, kind) {
     if (activity.phase === 'end') {
       bucket.hasEnd = true
       if (at !== null && (bucket.endedAt === null || at > bucket.endedAt)) bucket.endedAt = at
+      if (typeof activity.outcome === 'string' && activity.outcome !== '') {
+        bucket.outcome = activity.outcome
+      }
+      if (typeof activity.error === 'string' && activity.error !== '') {
+        bucket.error = activity.error
+      }
     }
   }
   return buckets
@@ -420,12 +560,31 @@ function bucketBySessionRef(activities, kind) {
 
 /**
  * Resolve the display status of a planner bucket.
+ *
+ * A `phase: end` only proves the activation settled; it does not prove the
+ * round succeeded (an abort or a failure also writes the end row). The engine
+ * therefore records the settle disposition on that activity, and only a
+ * `done` outcome maps to `done`. A failed round uses `blocked` — the intent
+ * vocabulary's execution-error state — and a cancelled one uses `stopped`, so
+ * both stay renderable by the shared badge map while the row's `error` field
+ * carries the reason. Rows written before the outcome existed cannot prove
+ * success, so they keep the live task status instead of claiming `done`.
  * @param {object} bucket - planner bucket.
  * @param {string} taskStatus - derived task status.
  * @returns {string} status.
  */
 function plannerStatus(bucket, taskStatus) {
-  if (bucket.hasEnd) return 'done'
+  if (bucket.hasEnd) {
+    if (bucket.outcome === 'done') return 'done'
+    if (bucket.outcome === 'failed') return 'blocked'
+    if (bucket.outcome === 'stopped') return 'stopped'
+    // Legacy row: no recorded outcome. Do not manufacture `done`; fall back to
+    // what the task itself knows until it settles.
+    if (TERMINAL_TASK_STATUSES.has(taskStatus)) return taskStatus
+    if (taskStatus === 'paused') return 'paused'
+    if (taskStatus === 'running') return 'running'
+    return 'unknown'
+  }
   if (TERMINAL_TASK_STATUSES.has(taskStatus)) return taskStatus
   if (taskStatus === 'paused') return 'paused'
   if (taskStatus === 'running') return 'running'
@@ -496,6 +655,7 @@ export function listSessions(store, taskOrId, options = {}) {
       lastActivityAt: bucket.lastActivityAt,
       lastActivity: bucket.lastActivity,
       activityCount: bucket.activityCount,
+      error: bucket.error,
       now,
     }))
   }
@@ -514,7 +674,16 @@ export function listSessions(store, taskOrId, options = {}) {
     // it is queue state, not a session row.
     if (ref === null && intent.state === 'open') continue
     const related = workerActivities.get(intent.id) ?? []
-    const relatedLast = related.at(-1) ?? null
+    // A rerun starts a new execution cycle for the same intent. The row must
+    // describe that cycle, not the whole history: its span begins at the new
+    // dispatch (or the rerun mark) and its end never reads the old cycle's
+    // payload timestamps.
+    const rerunAt = nonEmpty(intent.payload?.rerunAt)
+    const cutoffMs = toMillis(rerunAt)
+    const cycle = cutoffMs === null
+      ? related
+      : related.filter((activity) => inCurrentCycle(activity.createdAt, cutoffMs))
+    const relatedLast = cycle.at(-1) ?? null
     const settled = WORKER_SETTLED_STATES.has(intent.state)
     const summary = nonEmpty(intent.payload?.summary)
     workers.push(buildSessionRow({
@@ -523,16 +692,16 @@ export function listSessions(store, taskOrId, options = {}) {
       intentId: intent.id,
       label: summary ? clipText(summary, 80) : `意图 ${String(intent.id).slice(-8)}`,
       status: intent.state,
-      startedAt: nonEmpty(related[0]?.createdAt) ?? nonEmpty(intent.createdAt),
+      startedAt: nonEmpty(cycle[0]?.createdAt)
+        ?? (cutoffMs === null ? null : rerunAt)
+        ?? nonEmpty(intent.createdAt),
       endedAt: settled
-        ? nonEmpty(intent.payload?.finishedAt)
-          ?? nonEmpty(intent.payload?.settledAt)
-          ?? nonEmpty(intent.updatedAt)
+        ? currentCycleEnd(intent.payload, intent.updatedAt, cutoffMs)
           ?? nonEmpty(relatedLast?.createdAt)
         : null,
       lastActivityAt: nonEmpty(relatedLast?.createdAt) ?? nonEmpty(intent.updatedAt),
       lastActivity: typeof relatedLast?.text === 'string' ? relatedLast.text : null,
-      activityCount: related.length,
+      activityCount: cycle.length,
       now,
     }))
   }
@@ -749,9 +918,43 @@ export async function controlIntent(store, input, hooks = {}) {
 
   // cancel
   const cancelMode = mode ?? 'soft'
-  const aborted = state === 'running' ? abort() : false
   if (cancelMode === 'hard') {
-    const removedEdges = await removeIntentNode(store, node)
+    // Hard cancel must not delete a node whose state the caller no longer
+    // observed. The CAS runs on the store's serial queue — the same one every
+    // worker claim/settle uses — so a concurrent claim or settle wins and the
+    // request becomes a 409 instead of racing the physical removal. The node is
+    // first parked in the terminal `deleted` state: if physical removal fails
+    // halfway, it degrades to a soft delete rather than half-deleting a live
+    // claim, and the intermediate state is still terminal for every other path.
+    const won = await store.compareAndSetIntent(intentId, state, 'deleted', {
+      payload: {
+        delete_reason: reason || 'deleted by user',
+        deletedAt: nowIso(),
+        deletedBy: 'user',
+        hardDelete: true,
+        note: reason || 'deleted by user',
+      },
+    })
+    if (!won) {
+      throw new SessionError(
+        'intent_conflict',
+        `intent ${intentId} changed state before the hard delete`,
+        409,
+      )
+    }
+    // Abort only after the state is ours: a claim that lost the CAS is never
+    // signalled, and the winner stops the child before its node disappears.
+    const aborted = state === 'running' ? abort() : false
+    let removedEdges
+    try {
+      removedEdges = await removeIntentNode(store, node)
+    } catch (error) {
+      throw new SessionError(
+        'hard_delete_incomplete',
+        `intent ${intentId} was deleted but physical removal failed: ${error?.message ?? error}`,
+        500,
+      )
+    }
     return {
       ok: true,
       action,
@@ -761,6 +964,7 @@ export async function controlIntent(store, input, hooks = {}) {
       aborted,
     }
   }
+  const aborted = state === 'running' ? abort() : false
   const won = await store.compareAndSetIntent(intentId, state, 'deleted', {
     payload: {
       // `delete_reason` is the documented soft-cancel field: the node (and its

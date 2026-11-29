@@ -12,6 +12,7 @@ import {
   listSessions,
   normalizeEvents,
   pageSessionEvents,
+  transcriptFrom,
 } from '../src/sessions.js'
 
 const SESSIONS = '/dsh-explore/api/sessions'
@@ -306,6 +307,57 @@ test('normalizeEvents 适配宿主 DSH 事件形状并把超长内容截断', ()
   assert.equal(rows[5].kind, 'plugin:custom')
 })
 
+test('normalizeEvents 真实 tool/result 与 assistant/message 的 detail 取 message.content 文本', () => {
+  const rows = normalizeEvents([
+    {
+      type: 'tool/result',
+      seq: 1,
+      data: { message: { toolCallId: 'c1', isError: false, content: 'ok' } },
+    },
+    {
+      type: 'tool/result',
+      seq: 2,
+      data: {
+        message: {
+          toolCallId: 'c2',
+          isError: false,
+          content: [{ type: 'text', text: 'line-1' }, { type: 'text', text: 'line-2' }],
+        },
+      },
+    },
+    {
+      type: 'assistant/message',
+      seq: 3,
+      data: { message: { content: [{ type: 'text', text: 'done' }] } },
+    },
+    {
+      type: 'assistant/message',
+      seq: 4,
+      data: { message: { content: 'plain text' } },
+    },
+    {
+      // An unreadable body (image-only) must stay empty instead of dumping the
+      // transport envelope (`toolCallId`/`isError`) as the detail.
+      type: 'tool/result',
+      seq: 5,
+      data: { message: { toolCallId: 'c5', isError: false, content: [{ type: 'image', data: 'x' }] } },
+    },
+  ])
+
+  assert.equal(rows[0].detail, 'ok')
+  assert.equal(rows[0].summary, 'ok')
+  assert.equal(rows[0].toolUseId, 'c1')
+  assert.equal(rows[1].detail, 'line-1\nline-2')
+  assert.equal(rows[2].detail, 'done')
+  assert.equal(rows[2].summary, 'done')
+  assert.equal(rows[3].detail, 'plain text')
+  assert.equal(rows[4].detail, null)
+  for (const row of rows) {
+    assert.doesNotMatch(String(row.detail), /toolCallId|"isError"/)
+    assert.doesNotMatch(String(row.summary), /"type":"text"/)
+  }
+})
+
 test('pageSessionEvents 按 seq 反向分页；无 seq 时按偏移退化', () => {
   const sequenced = Array.from({ length: 10 }, (_, index) => ({
     type: 'text',
@@ -330,6 +382,53 @@ test('pageSessionEvents 按 seq 反向分页；无 seq 时按偏移退化', () =
   ], { before: 1, limit: 1 })
   assert.deepEqual(legacy.events.map((row) => row.summary), ['b'])
   assert.equal(legacy.nextBefore, 2)
+})
+
+// ── transcriptFrom ───────────────────────────────────────────────────────
+
+test('transcriptFrom 以读取成功判可用，而不是 events.length', () => {
+  // A successful read that returned no rows is an empty transcript.
+  assert.deepEqual(transcriptFrom({ listed: [], snapshot: null }), {
+    events: [],
+    unavailable: false,
+  })
+  assert.deepEqual(transcriptFrom({ listed: null, snapshot: [] }), {
+    events: [],
+    unavailable: false,
+  })
+  // Every read failed: only now is the log unavailable.
+  assert.deepEqual(transcriptFrom({ listed: null, snapshot: null }), {
+    events: [],
+    unavailable: true,
+  })
+  assert.deepEqual(transcriptFrom(), { events: [], unavailable: true })
+  assert.deepEqual(transcriptFrom({ listed: 'garbage' }), { events: [], unavailable: true })
+})
+
+test('transcriptFrom 优先带 payload 的清单，否则用完整快照', () => {
+  const lightweight = [{ seq: 1, type: 'tool/call', time: 1, surface: 'current' }]
+  const full = [
+    {
+      seq: 1,
+      type: 'tool/call',
+      time: 1,
+      data: { callId: 'c1', name: 'read', arguments: '{"path":"a.js"}' },
+    },
+  ]
+  assert.deepEqual(transcriptFrom({ listed: lightweight, snapshot: full }), {
+    events: full,
+    unavailable: false,
+  })
+  // A payload-bearing listing is already usable; the snapshot is not needed.
+  assert.deepEqual(transcriptFrom({ listed: full, snapshot: full }), {
+    events: full,
+    unavailable: false,
+  })
+  // Only the lightweight listing exists: still an available log.
+  assert.deepEqual(transcriptFrom({ listed: lightweight, snapshot: null }), {
+    events: lightweight,
+    unavailable: false,
+  })
 })
 
 // ── canControlIntent ─────────────────────────────────────────────────────
@@ -402,7 +501,8 @@ test('listSessions 聚合 main/planner/worker/system 并标出 unknown ref', asy
   })
   await store.putActivity({
     id: 'a2', taskId: task.id, intentId: null, kind: 'planner', text: 'round 1 end',
-    sessionRef: 'child-p1', phase: 'end', createdAt: '2026-01-01T00:00:40.000Z',
+    sessionRef: 'child-p1', phase: 'end', outcome: 'done',
+    createdAt: '2026-01-01T00:00:40.000Z',
   })
   await store.putActivity({
     id: 'a3', taskId: task.id, intentId: null, kind: 'planner', text: 'round 2 start',
@@ -413,8 +513,11 @@ test('listSessions 聚合 main/planner/worker/system 并标出 unknown ref', asy
     id: 'a4', taskId: task.id, intentId: null, kind: 'planner', text: 'round 0 start',
     createdAt: '2026-01-01T00:00:05.000Z',
   })
+  // The worker activity must be filed under the owning task (an intent id here
+  // would make `listActivities(task.id)` miss it and the row would lose its
+  // span/activity metadata).
   await store.putActivity({
-    id: 'a5', taskId: running.id, intentId: running.id, kind: 'worker', text: 'dispatch',
+    id: 'a5', taskId: task.id, intentId: running.id, kind: 'worker', text: 'dispatch',
     sessionRef: 'child-w1', createdAt: '2026-01-01T00:00:20.000Z',
   })
   await store.putActivity({
@@ -447,8 +550,17 @@ test('listSessions 聚合 main/planner/worker/system 并标出 unknown ref', asy
 
   // worker: live + done + legacy unknown; the open intent is not a session
   const workers = new Map(ledger.groups.worker.map((row) => [row.ref === 'unknown' ? row.intentId : row.ref, row]))
-  assert.equal(workers.get('child-w1').status, 'running')
-  assert.equal(workers.get('child-w1').intentId, running.id)
+  const live = workers.get('child-w1')
+  assert.equal(live.status, 'running')
+  assert.equal(live.intentId, running.id)
+  // The live worker's span and metadata come from its recorded activity (the
+  // task-scoped list), not from the intent's creation time.
+  assert.equal(live.startedAt, '2026-01-01T00:00:20.000Z')
+  assert.equal(live.durationMs, 160000)
+  assert.equal(live.activityCount, 1)
+  assert.equal(live.lastActivityAt, '2026-01-01T00:00:20.000Z')
+  assert.equal(live.lastActivity, 'dispatch')
+  assert.equal(live.error, null)
   assert.equal(workers.get('child-w2').status, 'done')
   assert.equal(workers.get('child-w2').endedAt, '2026-01-01T00:02:00.000Z')
   assert.equal(workers.get(legacy.id).ref, 'unknown')
@@ -466,6 +578,154 @@ test('listSessions 聚合 main/planner/worker/system 并标出 unknown ref', asy
   assert.equal(ledger.counts.planner, 3)
   assert.equal(ledger.counts.worker, 3)
   assert.equal(ledger.counts.system, 1)
+})
+
+test('listSessions 的 worker 行按 rerun 后的当前执行周期算跨度与耗时', async () => {
+  const store = createMemoryStore()
+  const task = {
+    ...buildTask({
+      sessionId: 's-rerun',
+      profile: 'code-audit',
+      target: 't',
+      budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    }),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    startedAt: '2026-01-01T00:00:00.000Z',
+  }
+  await store.putTask(task)
+
+  const rerun = {
+    ...buildNode({
+      taskId: task.id,
+      kind: 'intent',
+      state: 'blocked',
+      payload: {
+        summary: 'rerun worker',
+        workerSessionRef: 'child-new',
+        // The first execution started at 10s and ended at 40s; the rerun mark
+        // is 60s and the new execution ends at 80s (a 20s run).
+        rerunAt: '2026-01-01T00:01:00.000Z',
+        finishedAt: '2026-01-01T00:00:40.000Z',
+        settledAt: '2026-01-01T00:01:20.000Z',
+      },
+    }),
+    createdAt: '2026-01-01T00:00:05.000Z',
+    updatedAt: '2026-01-01T00:01:20.000Z',
+  }
+  const plain = {
+    ...buildNode({
+      taskId: task.id,
+      kind: 'intent',
+      state: 'done',
+      payload: {
+        summary: 'single-run worker',
+        workerSessionRef: 'child-plain',
+        finishedAt: '2026-01-01T00:00:40.000Z',
+      },
+    }),
+    createdAt: '2026-01-01T00:00:05.000Z',
+    updatedAt: '2026-01-01T00:00:40.000Z',
+  }
+  await store.putNode(rerun)
+  await store.putNode(plain)
+
+  const activity = (id, intentId, text, sessionRef, createdAt) => ({
+    id, taskId: task.id, intentId, kind: 'worker', text, sessionRef, createdAt,
+  })
+  const activities = [
+    // Old execution: 10s → 40s.
+    activity('r1', rerun.id, `dispatch ${rerun.id}`, 'child-old', '2026-01-01T00:00:10.000Z'),
+    activity('r2', rerun.id, `finished ${rerun.id}`, 'child-old', '2026-01-01T00:00:40.000Z'),
+    // New execution: 60s → 80s.
+    activity('r3', rerun.id, `dispatch ${rerun.id}`, 'child-new', '2026-01-01T00:01:00.000Z'),
+    activity('r4', rerun.id, `finished ${rerun.id}`, 'child-new', '2026-01-01T00:01:20.000Z'),
+    // A worker without a rerun mark keeps the old single-cycle behavior.
+    activity('p1', plain.id, `dispatch ${plain.id}`, 'child-plain', '2026-01-01T00:00:10.000Z'),
+    activity('p2', plain.id, `finished ${plain.id}`, 'child-plain', '2026-01-01T00:00:40.000Z'),
+  ]
+  for (const row of activities) await store.putActivity(row)
+
+  const ledger = listSessions(store, task, { now: Date.parse('2026-01-01T00:02:00.000Z') })
+  const rerunRow = ledger.groups.worker.find((row) => row.intentId === rerun.id)
+  assert.equal(rerunRow.ref, 'child-new')
+  // Span and duration describe the current execution, not history[0].
+  assert.equal(rerunRow.startedAt, '2026-01-01T00:01:00.000Z')
+  assert.equal(rerunRow.endedAt, '2026-01-01T00:01:20.000Z')
+  assert.equal(rerunRow.durationMs, 20_000)
+  assert.equal(rerunRow.activityCount, 2)
+  assert.equal(rerunRow.lastActivityAt, '2026-01-01T00:01:20.000Z')
+  assert.equal(rerunRow.lastActivity, `finished ${rerun.id}`)
+
+  const plainRow = ledger.groups.worker.find((row) => row.intentId === plain.id)
+  assert.equal(plainRow.startedAt, '2026-01-01T00:00:10.000Z')
+  assert.equal(plainRow.endedAt, '2026-01-01T00:00:40.000Z')
+  assert.equal(plainRow.durationMs, 30_000)
+  assert.equal(plainRow.activityCount, 2)
+})
+
+test('listSessions 的 planner 行按 settle outcome 判态；legacy end 不再无条件 done', async () => {
+  const store = createMemoryStore()
+  const task = {
+    ...buildTask({
+      sessionId: 's-plan',
+      profile: 'code-audit',
+      target: 't',
+      budget: { maxRounds: 4, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    }),
+    createdAt: '2026-01-01T00:00:00.000Z',
+    startedAt: '2026-01-01T00:00:00.000Z',
+  }
+  await store.putTask(task)
+
+  const plannerActivity = (id, ref, at, extra = {}) => ({
+    id,
+    taskId: task.id,
+    intentId: null,
+    kind: 'planner',
+    text: `${ref} ${extra.phase ?? 'start'}`,
+    sessionRef: ref,
+    createdAt: at,
+    ...extra,
+  })
+  const rows = [
+    plannerActivity('done-s', 'child-done', '2026-01-01T00:00:00.000Z', { phase: 'start' }),
+    plannerActivity('done-e', 'child-done', '2026-01-01T00:00:10.000Z', { phase: 'end', outcome: 'done' }),
+    plannerActivity('fail-s', 'child-failed', '2026-01-01T00:00:00.000Z', { phase: 'start' }),
+    plannerActivity('fail-e', 'child-failed', '2026-01-01T00:00:10.000Z', {
+      phase: 'end',
+      outcome: 'failed',
+      error: 'planner round 1 failed: boom',
+    }),
+    plannerActivity('stop-s', 'child-stopped', '2026-01-01T00:00:00.000Z', { phase: 'start' }),
+    plannerActivity('stop-e', 'child-stopped', '2026-01-01T00:00:10.000Z', {
+      phase: 'end',
+      outcome: 'stopped',
+      error: 'planner round 1 stopped',
+    }),
+    // Written before the engine recorded a settle outcome.
+    plannerActivity('legacy-s', 'child-legacy', '2026-01-01T00:00:00.000Z', { phase: 'start' }),
+    plannerActivity('legacy-e', 'child-legacy', '2026-01-01T00:00:10.000Z', { phase: 'end' }),
+  ]
+  for (const row of rows) await store.putActivity(row)
+
+  const ledger = listSessions(store, task, { running: true, now: Date.parse('2026-01-01T00:05:00.000Z') })
+  const byRef = new Map(ledger.groups.planner.map((row) => [row.ref, row]))
+  assert.equal(byRef.get('child-done').status, 'done')
+  assert.equal(byRef.get('child-done').error, null)
+  assert.equal(byRef.get('child-failed').status, 'blocked')
+  assert.match(byRef.get('child-failed').error, /boom/)
+  assert.equal(byRef.get('child-stopped').status, 'stopped')
+  assert.match(byRef.get('child-stopped').error, /stopped/)
+  // No recorded outcome: prove nothing, keep the live task status.
+  assert.equal(byRef.get('child-legacy').status, 'running')
+
+  // Once the task settles, the legacy row follows the task status.
+  const finished = { ...store.getTask(task.id), status: 'done', state: 'done', finishedAt: '2026-01-01T00:04:00.000Z' }
+  await store.putTask(finished)
+  const settled = new Map(listSessions(store, finished).groups.planner.map((row) => [row.ref, row]))
+  assert.equal(settled.get('child-legacy').status, 'done')
+  assert.equal(settled.get('child-failed').status, 'blocked')
+  assert.equal(settled.get('child-stopped').status, 'stopped')
 })
 
 test('listSessions 的 main 行按暂停位与终态派生状态', async () => {
@@ -870,7 +1130,8 @@ test('controlIntent 注入 abortWorker：调用了所属任务的 controller 钩
   assert.equal(result.aborted, true)
   assert.equal(store.getNode(running.id).state, 'paused')
 
-  // Hard cancel aborts before removing the node; an already-aborted hook is reported.
+  // Hard cancel parks the node in `deleted` and then aborts before removing it;
+  // an already-aborted hook is reported.
   const second = buildNode({ taskId: task.id, kind: 'intent', state: 'running', payload: {} })
   await store.putNode(second)
   const hard = await controlIntent(store, { intentId: second.id, action: 'cancel', mode: 'hard' }, {
@@ -882,6 +1143,81 @@ test('controlIntent 注入 abortWorker：调用了所属任务的 controller 钩
   assert.equal(hard.aborted, true)
   assert.equal(hard.removedEdges, 0)
   assert.equal(store.getNode(second.id), undefined)
+})
+
+test('controlIntent hard cancel 与并发 claim/settle 竞争时回 409 且不删节点', async () => {
+  const store = createMemoryStore()
+  const task = {
+    ...buildTask({ sessionId: 's1', profile: 'code-audit', target: 't', budget: { maxRounds: 1, maxIntents: 5, maxWallclockMs: 1, workers: 1 } }),
+  }
+  await store.putTask(task)
+  const anchor = buildNode({ taskId: task.id, kind: 'fact', state: 'confirmed', payload: { summary: 'fact' } })
+  await store.putNode(anchor)
+  const aborts = []
+
+  // A dispatcher claims `open → running` between the route's read and the
+  // hard-delete CAS. Both go through the store's serial queue, so the later
+  // delete CAS observes `running` and must lose.
+  const open = buildNode({ taskId: task.id, kind: 'intent', state: 'open', payload: { summary: 'race' } })
+  await store.putNode(open)
+  const edge = { id: 'edge_hard_race', taskId: task.id, from: open.id, to: anchor.id, relation: 'yields' }
+  await store.putEdge(edge)
+  const claim = store.compareAndSetIntent(open.id, 'open', 'running')
+  const deleteOpen = controlIntent(store, { intentId: open.id, action: 'cancel', mode: 'hard' }, {
+    abortWorker() {
+      aborts.push(open.id)
+      return true
+    },
+  })
+  await assert.rejects(
+    deleteOpen,
+    (error) => error?.code === 'intent_conflict' && error.status === 409,
+  )
+  assert.equal(await claim, true)
+  assert.equal(store.getNode(open.id).state, 'running')
+  assert.equal(store.getNode(open.id).payload.delete_reason, undefined)
+  assert.ok(store.listEdges(task.id).some((row) => row.id === edge.id))
+  // The lost CAS never aborts the claim that won.
+  assert.deepEqual(aborts, [])
+
+  // The worker settles `running → done` first: the human hard delete is a 409,
+  // not a race that deletes a finished claim.
+  const running = buildNode({ taskId: task.id, kind: 'intent', state: 'running', payload: { summary: 'settling' } })
+  await store.putNode(running)
+  const settle = store.compareAndSetIntent(running.id, 'running', 'done', {
+    payload: { finishedAt: '2026-01-01T00:00:40.000Z' },
+  })
+  const deleteRunning = controlIntent(store, { intentId: running.id, action: 'cancel', mode: 'hard' }, {
+    abortWorker() {
+      aborts.push(running.id)
+      return true
+    },
+  })
+  await assert.rejects(
+    deleteRunning,
+    (error) => error?.code === 'intent_conflict' && error.status === 409,
+  )
+  assert.equal(await settle, true)
+  assert.equal(store.getNode(running.id).state, 'done')
+  assert.equal(store.getNode(running.id).payload.delete_reason, undefined)
+  assert.deepEqual(aborts, [])
+
+  // A hard cancel that wins the CAS still removes the node and its edges.
+  const doomed = buildNode({ taskId: task.id, kind: 'intent', state: 'running', payload: { summary: 'doomed' } })
+  await store.putNode(doomed)
+  const doomedEdge = { id: 'edge_hard_win', taskId: task.id, from: doomed.id, to: anchor.id, relation: 'yields' }
+  await store.putEdge(doomedEdge)
+  const removed = await controlIntent(store, { intentId: doomed.id, action: 'cancel', mode: 'hard' }, {
+    abortWorker() {
+      aborts.push(doomed.id)
+      return true
+    },
+  })
+  assert.equal(removed.mode, 'hard')
+  assert.equal(removed.aborted, true)
+  assert.equal(removed.removedEdges, 1)
+  assert.equal(store.getNode(doomed.id), undefined)
+  assert.equal(store.listEdges(task.id).some((row) => row.id === doomedEdge.id), false)
 })
 
 // ── engine session refs + abort ─────────────────────────────────────────
@@ -917,6 +1253,10 @@ test('engine 把 activation.childId 写入 intent.workerSessionRef 与 activity.
   assert.equal(plannerEnd.sessionRef, 'child-planner-1')
   assert.match(plannerStart.text, /round 1 start/)
   assert.match(plannerEnd.text, /round 1 end/)
+  // A successful activation records its settle disposition, so the ledger can
+  // tell `done` from a failed/stopped round instead of inferring it from `end`.
+  assert.equal(plannerEnd.outcome, 'done')
+  assert.equal(plannerEnd.error, undefined)
 
   // Engine-level audit rows form the `system` group (no host child id).
   assert.ok(activities.some((activity) => activity.kind === 'system' && /run started/.test(activity.text)))
@@ -927,10 +1267,42 @@ test('engine 把 activation.childId 写入 intent.workerSessionRef 与 activity.
   assert.equal(ledger.groups.worker[0].ref, 'child-worker-1')
   assert.equal(ledger.groups.planner[0].ref, 'child-planner-1')
   assert.equal(ledger.groups.planner[0].status, 'done')
+  assert.equal(ledger.groups.planner[0].error, null)
   assert.equal(ledger.groups.system.length, 1)
   assert.equal(ledger.groups.system[0].ref, 'unknown')
   assert.equal(ledger.groups.system[0].refKnown, false)
   assert.equal(calls.filter((spec) => spec.label === 'explore-worker').length, 1)
+})
+
+test('engine 的 planner 失败把 failed/error 写进 end 活动与台账', async () => {
+  const subagents = {
+    startActivation(spec) {
+      if (spec.label === 'explore-planner') {
+        return Promise.resolve({
+          childId: 'child-planner-bad',
+          result: Promise.reject(new Error('planner boom')),
+        })
+      }
+      return Promise.resolve({ childId: 'child-worker-x', result: Promise.resolve() })
+    },
+  }
+  const { store, engine } = engineHarness(subagents)
+  const task = engineTask(store)
+
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  await waitFor(() => !engine.running(task.id), 'run settle')
+
+  const end = store.listActivities(task.id)
+    .find((activity) => activity.kind === 'planner' && activity.phase === 'end')
+  assert.equal(end.sessionRef, 'child-planner-bad')
+  assert.equal(end.outcome, 'failed')
+  assert.match(end.error, /planner boom/)
+  assert.equal(store.getTask(task.id).status, 'failed')
+
+  const ledger = listSessions(store, store.getTask(task.id))
+  const row = ledger.groups.planner.find((item) => item.ref === 'child-planner-bad')
+  assert.equal(row.status, 'blocked')
+  assert.match(row.error, /planner boom/)
 })
 
 test('engine.abortWorker 只中断目标 intent 的 worker，不越权中止任务 run', async () => {
