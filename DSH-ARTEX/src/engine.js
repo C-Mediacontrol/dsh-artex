@@ -73,19 +73,26 @@ export function createEngine(state) {
         workerControllers: new Map(),
       }
       runs.set(taskId, run)
+      let reserved
       try {
-        await store.putTask({
-          ...task,
-          status: task.status ?? 'created',
-          state: 'running',
-          queued: false,
-          updatedAt: nowIso(),
-        })
+        // The reservation is a targeted merge, not a whole-row rewrite: a
+        // concurrent scope/constraint edit or a settle may land between the
+        // read above and this write, and must survive it. The terminal/paused
+        // check runs again inside the per-task queue for the same reason.
+        reserved = await store.mutateTask(taskId, (current) => (
+          isTerminal(current) || current.paused
+            ? null
+            : { status: current.status ?? 'created', state: 'running', queued: false }
+        ))
       } catch (error) {
         // Only drop this reservation: a failed write must not delete a
         // replacement run that took over after this one was aborted.
         if (runs.get(taskId) === run) runs.delete(taskId)
         throw error
+      }
+      if (!reserved) {
+        if (runs.get(taskId) === run) runs.delete(taskId)
+        return false
       }
       // Resume reopens the claims an explicit pause parked. Best effort: a
       // storage hiccup must not strand an otherwise valid run.
@@ -132,14 +139,12 @@ export function createEngine(state) {
           payload: { note: 'task paused', pausedAt: nowIso() },
         })
       }
-      const updated = {
-        ...task,
+      const updated = await store.mutateTask(taskId, (current) => ({
         paused: true,
         queued: false,
-        state: isTerminal(task) ? task.state : 'paused',
-        updatedAt: nowIso(),
-      }
-      await store.putTask(updated)
+        state: isTerminal(current) ? current.state : 'paused',
+      }))
+      if (!updated) return null
       await recordActivity(store, taskId, 'system', 'task paused')
       return updated
     } catch {
@@ -210,6 +215,94 @@ export function createEngine(state) {
 }
 
 /**
+ * Resolve the agent that owns the verifier child for one retest.
+ *
+ * A retest used to require a **live** task-session agent, so a retest requested
+ * after the task finished ("no live task session") could never run — even
+ * though the task session is fully persisted. The resolution order is:
+ *
+ * 1. the live agent of the task session (`agents.get`), which keeps a running
+ *    task's verifier parented to the session the user is watching;
+ * 2. the host's persisted-identity resume (`agents.resume(ownerCtx,
+ *    { resumeSessionId })`, per the shipped `ResumeAgentOptions` contract) when
+ *    the session is closed — this is what makes a `done` task retestable;
+ * 3. a temporary verifier agent (`agents.createAgent`) when the host cannot
+ *    resume the session, so the review can still run under its own root;
+ * 4. an explicit error telling the user to open the task session.
+ *
+ * A resumed/created handle is owned by this plugin context and released after
+ * the round settles (the documented `AgentHandle.dispose()` unloads the live
+ * agent and closes its write handle; the persisted session log is untouched).
+ * @param {object} state - plugin state.
+ * @param {object} task - task record.
+ * @returns {Promise<{agent: object, dispose: Function|null, source: 'live'|'resumed'|'temporary'}>} resolved owner.
+ */
+async function resolveVerifierOwner(state, task) {
+  const agents = state.ctx?.agents
+  const sessionId = typeof task?.sessionId === 'string' ? task.sessionId.trim() : ''
+  if (sessionId === '') throw new Error('the task has no session id')
+  const failures = []
+
+  if (typeof agents?.get === 'function') {
+    try {
+      const live = agents.get(sessionId)
+      if (live) return { agent: live, dispose: null, source: 'live' }
+    } catch (error) {
+      failures.push(`get: ${error?.message ?? error}`)
+    }
+  }
+
+  if (typeof agents?.resume === 'function') {
+    try {
+      const handle = await agents.resume(state.ctx, { resumeSessionId: sessionId })
+      const agent = handle?.agent ?? handle ?? null
+      if (agent) {
+        return {
+          agent,
+          dispose: typeof handle?.dispose === 'function' ? () => handle.dispose() : null,
+          source: 'resumed',
+        }
+      }
+      failures.push('resume returned no agent')
+    } catch (error) {
+      failures.push(`resume: ${error?.message ?? error}`)
+    }
+  }
+
+  if (typeof agents?.createAgent === 'function') {
+    try {
+      const handle = await agents.createAgent(state.ctx, { sessionId: randomUUID() })
+      const agent = handle?.agent ?? handle ?? null
+      if (agent) {
+        return {
+          agent,
+          dispose: typeof handle?.dispose === 'function' ? () => handle.dispose() : null,
+          source: 'temporary',
+        }
+      }
+      failures.push('createAgent returned no agent')
+    } catch (error) {
+      failures.push(`createAgent: ${error?.message ?? error}`)
+    }
+  }
+
+  throw new Error(failures.length > 0 ? failures.join('; ') : 'the host exposes no agent service')
+}
+
+/**
+ * Release a resolved verifier owner once and swallow teardown failures: the
+ * retest row, not the agent lifetime, is the authoritative outcome.
+ * @param {{dispose: Function|null, released?: boolean}|null} owner - resolved owner.
+ * @returns {Promise<void>} completion.
+ */
+async function releaseVerifierOwner(owner) {
+  if (!owner || owner.released === true) return
+  owner.released = true
+  if (typeof owner.dispose !== 'function') return
+  await owner.dispose().catch(() => {})
+}
+
+/**
  * Dispatch one independent verifier child for a pending retest.
  *
  * The retest row is read for its finding id, the finding and task provide the
@@ -245,14 +338,20 @@ async function runVerifier(state, lifecycleSignal, taskId, retestId) {
   // duplicate guard too: concurrent dispatchers re-read it under the per-finding
   // lock and only one wins `pending → running`.
   if (retest.status !== 'pending') return { started: false, retest }
-  const agent = state.ctx?.agents?.get?.(task.sessionId)
-  if (!agent) {
-    const failed = await finishRetest(store, retestId, 'failed', 'no live task session for this retest')
-      .catch(() => null)
+  // The task session may have been closed since the task settled: a done task is
+  // still retestable because the host can resume its persisted session (or, for
+  // a host without resume, because a temporary verifier agent can own the child).
+  let owner
+  try {
+    owner = await resolveVerifierOwner(state, task)
+  } catch (error) {
+    const reason = `no live task session for this retest (${error?.message ?? error}); open the task session first`
+    const failed = await finishRetest(store, retestId, 'failed', reason).catch(() => null)
     return { started: false, retest: failed ?? store.getRetestRow(retestId) ?? retest }
   }
   const subagents = state.ctx?.subagents
   if (!subagents?.startActivation) {
+    await releaseVerifierOwner(owner)
     const failed = await finishRetest(store, retestId, 'failed', 'subagents service is unavailable')
       .catch(() => null)
     return { started: false, retest: failed ?? store.getRetestRow(retestId) ?? retest }
@@ -279,20 +378,28 @@ async function runVerifier(state, lifecycleSignal, taskId, retestId) {
     // retest's lifecycle.
     running = await startRetestRecord(store, retestId, { sessionRef: childId, snapshot })
     if (!running) {
+      // Another dispatcher owns the row: this owner is not needed.
+      await releaseVerifierOwner(owner)
       return { started: false, retest: store.getRetestRow(retestId) ?? retest }
     }
     if (signal.aborted) {
       // Shutdown raced the claim: do not publish a child into a closing plugin.
       const settled = await finishRetest(store, retestId, 'stopped', 'verifier cancelled').catch(() => null)
+      await releaseVerifierOwner(owner)
       return { started: false, retest: settled ?? store.getRetestRow(retestId) ?? running }
     }
     const profile = state.profiles?.[task.profile] ?? {}
-    await recordActivity(store, task.id, 'verifier', `dispatch ${retestId}`).catch(() => {})
+    await recordActivity(
+      store,
+      task.id,
+      'verifier',
+      owner.source === 'live' ? `dispatch ${retestId}` : `dispatch ${retestId} (${owner.source} session)`,
+    ).catch(() => {})
     const activation = await subagents.startActivation({
       provider: 'spawn',
       label: 'explore-verifier',
       prompt: [{ type: 'text', text: verifierPrompt(profile, task, finding, running) }],
-      parent: agent,
+      parent: owner.agent,
       signal,
       delivery: 'caller',
       maxDepth: ACTIVATION_MAX_DEPTH,
@@ -305,7 +412,9 @@ async function runVerifier(state, lifecycleSignal, taskId, retestId) {
     }
     const dispatched = store.getRetestRow(retestId) ?? running
     // Settlement runs off the dispatch path. The job catches its own errors and
-    // always finishes the row, so `startRetest` never leaks a rejection.
+    // always finishes the row, so `startRetest` never leaks a rejection. It also
+    // releases a resumed/temporary owner: the retest row, not the agent
+    // lifetime, is the authoritative outcome.
     void (async () => {
       try {
         const result = await activation.result
@@ -321,6 +430,8 @@ async function runVerifier(state, lifecycleSignal, taskId, retestId) {
           `failed ${retestId}: ${failure.reason}`,
         ).catch(() => {})
         return settled
+      } finally {
+        await releaseVerifierOwner(owner)
       }
     })()
     return { started: true, retest: dispatched }
@@ -330,6 +441,7 @@ async function runVerifier(state, lifecycleSignal, taskId, retestId) {
     const failure = verifierFailure(error, signal, lifecycleSignal)
     const settled = await finishRetest(store, retestId, failure.status, failure.reason).catch(() => null)
     await recordActivity(store, task.id, 'verifier', `failed ${retestId}: ${failure.reason}`).catch(() => {})
+    await releaseVerifierOwner(owner)
     return { started: false, retest: settled ?? store.getRetestRow(retestId) ?? running }
   }
 }
@@ -456,11 +568,19 @@ async function loop(state, run) {
 
     const profile = state.profiles[task.profile] ?? {}
     const before = progressSignature(state, store, task, profile)
-    await store.putTask({ ...task, rounds: task.rounds + 1, updatedAt: nowIso() })
+    // Only the round counter is owned here: a concurrent settle or route edit
+    // must not be rolled back by a stale row, and a task that settled or
+    // paused while this round was being prepared owns its own next state.
+    const advanced = await store.mutateTask(task.id, (current) => (
+      isTerminal(current) || current.paused
+        ? null
+        : { rounds: (Number(current.rounds) || 0) + 1 }
+    ))
+    if (!advanced) return
     // The planner round's start/end activities are written by activatePlan,
     // which is where the child id is known: that keeps `activity.sessionRef`
     // the honest identity of the session the row belongs to.
-    await activatePlan(state, run, task, profile, store)
+    await activatePlan(state, run, advanced, profile, store)
     const current = store.getTask(run.taskId)
     if (!current || isTerminal(current) || current.paused || run.controller.signal.aborted) return
     if (state.settings?.digest !== false) {
@@ -556,11 +676,18 @@ function dispatchWorker(state, store, run, task, intent) {
           }
         }
       }
-      await activation.result
+      const result = await activation.result
       await recordActivity(store, task.id, 'worker', `finished ${intent.id}`, intent.id)
       // A stop/pause/finish sweep owns the claim's state; do not turn a late
       // completion into a worker verdict after the task settled.
       if (run.controller.signal.aborted) return
+      // An interrupted turn is a stop, not a worker failure: the intent-level
+      // pause/cancel (or a shutdown) aborted this child, so parking it as
+      // `blocked` would report an error the worker never hit.
+      if (result?.stopReason === 'aborted') {
+        await settleIntent(store, intent.id, 'stopped', 'worker interrupted').catch(() => {})
+        return
+      }
       // A worker that settles without finish_work produced no usable result.
       await settleIntent(store, intent.id, 'blocked', 'worker finished without finish_work').catch(() => {})
     } catch (error) {
@@ -727,7 +854,9 @@ function progressSignature(state, store, task, profile) {
 async function activatePlan(state, run, task, profile, store) {
   const subagents = state.ctx.subagents
   if (!subagents) throw new Error('subagents service is unavailable')
-  const round = Number(task.rounds ?? 0) + 1
+  // `task` is the row written by the round reservation, so its `rounds` already
+  // counts this round.
+  const round = Math.max(1, Number(task.rounds ?? 0) || 0)
   const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(STEP_TIMEOUT_MS)])
   let activation
   try {
@@ -859,84 +988,104 @@ function goalsProven(store, taskId) {
   return goals.length > 0 && goals.every((goal) => goal.state === 'proven')
 }
 
+/**
+ * Settle one task on its own serialized task queue.
+ *
+ * The whole settle runs through `store.mutateTask`: the terminal/paused guard,
+ * the claim sweep and the report all read the **latest** row inside the queue,
+ * and only the settlement fields are merged. A concurrent scope/constraint edit
+ * therefore survives, and a second settle (or a pause that won the queue first)
+ * makes this one a no-op instead of emitting a duplicate report.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} task - task record the caller observed (re-read inside the queue).
+ * @param {string} nextState - `done`, `failed` or `timeout`.
+ * @param {string} reason - stoppedReason recorded on the row.
+ * @param {object|null} agent - task session agent for the closing injection.
+ * @param {{force?: boolean}} [options] - an explicit finalize wins over `paused`.
+ * @returns {Promise<void>} completion.
+ */
 async function finish(state, store, task, nextState, reason, agent, { force = false } = {}) {
   if (!task) return
-  // Re-read: a concurrent pause/stop (or another settle path) owns the task
-  // state, so a stale settle must not overwrite it or emit a duplicate report.
-  // An explicit finalize (stop) passes `force` because the human action wins.
-  const latest = store.getTask(task.id)
-  if (!latest || isTerminal(latest) || (!force && latest.paused)) return
-  task = latest
   const status = nextState === 'failed' || nextState === 'timeout' ? nextState : 'done'
 
-  // Any unsettled claim stops with the task: dispatched, planned or parked by
-  // a pause. The CAS keeps a worker that settled first (done/blocked/...).
-  for (const node of store.listNodes(task.id)) {
-    if (node.kind !== 'intent') continue
-    if (node.state !== 'open' && node.state !== 'running' && node.state !== 'paused') continue
-    const where = node.state === 'open' ? ' before dispatch' : ''
-    await store.compareAndSetIntent(node.id, node.state, 'stopped', {
-      payload: { note: `task ${status}${where}: ${reason}` },
-    }).catch(() => {})
-  }
+  const settled = await store.mutateTask(task.id, async (latest) => {
+    // Re-read inside the queue: a concurrent pause/stop (or another settle
+    // path) owns the task state, so a stale settle must not overwrite it or
+    // emit a duplicate report. An explicit finalize (stop) passes `force`
+    // because the human action wins.
+    if (isTerminal(latest) || (!force && latest.paused)) return null
 
-  let updated = {
-    ...task,
-    status,
-    // Compatibility mirror for snapshot/report readers from before the
-    // derived-status model; the coarse status above stays authoritative.
-    state: status,
-    paused: false,
-    queued: false,
-    stoppedReason: reason,
-    finishedAt: nowIso(),
-    updatedAt: nowIso(),
-  }
-  let reportPath = null
-
-  if (state.settings?.digest !== false) {
-    await compactTask(store, task, { threshold: state.settings?.digestThreshold }).catch(() => {})
-  }
-
-  try {
-    const profile = state.profiles?.[task.profile]
-    if (profile?.report) {
-      const snapshot = {
-        ...snapshotOf(store, task, profile),
-        nodes: store.listNodes(task.id),
-        // Findings-only report: the entity inventory feeds the per-kind asset
-        // counts and the business views carry the nine-state status.
-        entities: store.listEntities(task.id),
-        findingViews: findingViews(store, task.id),
-      }
-      const markdown = profile.report(
-        { ...task, status, state: status, paused: false, queued: false, stoppedReason: reason },
-        snapshot,
-      )
-      const dir = state.settings?.reportDir || defaultReportDir()
-      await mkdir(dir, { recursive: true })
-      reportPath = path.join(dir, `${task.id}.md`)
-      await writeFile(reportPath, `${markdown}\n`, 'utf8')
-      updated.reportPath = reportPath
+    // Any unsettled claim stops with the task: dispatched, planned or parked by
+    // a pause. The CAS keeps a worker that settled first (done/blocked/...).
+    for (const node of store.listNodes(latest.id)) {
+      if (node.kind !== 'intent') continue
+      if (node.state !== 'open' && node.state !== 'running' && node.state !== 'paused') continue
+      const where = node.state === 'open' ? ' before dispatch' : ''
+      await store.compareAndSetIntent(node.id, node.state, 'stopped', {
+        payload: { note: `task ${status}${where}: ${reason}` },
+      }).catch(() => {})
     }
-  } catch {
-    // The task still settles; a report failure is reported through nothing else.
-  }
 
-  await store.putTask(updated)
-  await recordActivity(store, task.id, 'system', `task settled: ${status} (${reason})`)
+    if (state.settings?.digest !== false) {
+      await compactTask(store, latest, { threshold: state.settings?.digestThreshold }).catch(() => {})
+    }
+
+    const patch = {
+      status,
+      // Compatibility mirror for snapshot/report readers from before the
+      // derived-status model; the coarse status above stays authoritative.
+      state: status,
+      paused: false,
+      queued: false,
+      stoppedReason: reason,
+      finishedAt: nowIso(),
+    }
+
+    try {
+      const profile = state.profiles?.[latest.profile]
+      if (profile?.report) {
+        const snapshot = {
+          ...snapshotOf(store, latest, profile),
+          nodes: store.listNodes(latest.id),
+          // Findings-only report: the entity inventory feeds the per-kind asset
+          // counts and the business views carry the nine-state status.
+          entities: store.listEntities(latest.id),
+          findingViews: findingViews(store, latest.id),
+        }
+        const markdown = profile.report(
+          { ...latest, status, state: status, paused: false, queued: false, stoppedReason: reason },
+          snapshot,
+        )
+        const dir = state.settings?.reportDir || defaultReportDir()
+        await mkdir(dir, { recursive: true })
+        const file = path.join(dir, `${latest.id}.md`)
+        await writeFile(file, `${markdown}\n`, 'utf8')
+        patch.reportPath = file
+      }
+    } catch {
+      // The task still settles; a report failure is reported through nothing else.
+    }
+
+    return patch
+  })
+
+  // A settle that lost the queue (already terminal, or paused by the user) owns
+  // nothing: no duplicate activity row and no second closing injection.
+  if (!settled) return
+  await recordActivity(store, settled.id, 'system', `task settled: ${status} (${reason})`)
 
   if (agent) {
-    const nodes = store.listNodes(task.id)
+    const nodes = store.listNodes(settled.id)
     const findings = nodes.filter((node) => node.kind === 'finding').length
     const facts = nodes.filter(isObservationFact).length
     try {
       agent.inject({
         content: [{
           type: 'text',
-          text: `（探索引擎）任务 ${task.id} 已结束：状态 ${status}，原因 ${reason}；`
+          text: `（探索引擎）任务 ${settled.id} 已结束：状态 ${status}，原因 ${reason}；`
             + `${facts} 条事实、${findings} 条发现。`
-            + (reportPath ? `报告：${reportPath}` : '')
+            + (settled.reportPath ? `报告：${settled.reportPath}` : '')
             + '需要细节时用 explore_overview 或 /explore status。',
         }],
         source: { kind: 'explore', form: 'task-finished' },

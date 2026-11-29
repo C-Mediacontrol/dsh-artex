@@ -7,7 +7,7 @@
  * No shipped package is imported: a linked plugin resolves only its own files,
  * so the spec and tool definitions are hand-built to the documented shapes.
  */
-import { INTENT_STATES, normalizeIntentState, normalizeNode } from './model.js'
+import { INTENT_STATES, normalizeIntentState, normalizeNode, nowIso } from './model.js'
 import { normalizeTask } from './task-status.js'
 
 /** Identity fields a CAS patch may never change; they are checked per write. */
@@ -38,6 +38,71 @@ function createSerialQueue() {
 function rewritesIdentity(patch) {
   if (patch === null || typeof patch !== 'object') return true
   return RESERVED_PATCH_KEYS.some((key) => Object.hasOwn(patch, key))
+}
+
+/**
+ * Per-key promise chains: every job for one key runs after the previous job for
+ * the same key settled, while different keys stay concurrent. The kernel domain
+ * has no transaction primitive, so this guarantees only **single-process
+ * atomicity**; cross-process writers need a domain-layer transaction.
+ * @returns {(key: string, job: Function) => Promise<unknown>} enqueue function.
+ */
+function createKeyedQueue() {
+  const tails = new Map()
+  return (key, job) => {
+    const previous = tails.get(key) ?? Promise.resolve()
+    const run = previous.then(job)
+    // Keep the chain alive after a rejected job; callers still see the rejection.
+    const tail = run.catch(() => {})
+    tails.set(key, tail)
+    // Drop the entry once this is still the newest job, so a long-lived store
+    // does not accumulate one promise per task forever.
+    tail.finally(() => {
+      if (tails.get(key) === tail) tails.delete(key)
+    })
+    return run
+  }
+}
+
+/**
+ * Build the `mutateTask` primitive for one store.
+ *
+ * A task row is the most contended record in the plugin: routes rewrite
+ * `scope`/`constraints`, the engine rewrites `rounds`/`status`, and revive
+ * rewrites the whole run window. Each of them used to write a row it had read
+ * earlier, so a slow write (an entity put, a report file) could resurrect a
+ * terminal status or an old round count. This wraps every mutation in a
+ * per-task serial queue, re-reads the latest row *inside* the queue, and merges
+ * only the fields the mutator returned.
+ *
+ * `mutate` receives the latest task and returns a partial row (or `null`/
+ * `undefined` to decline because the task moved underneath it). Only the
+ * returned keys are written; `id` is identity and can never change, and
+ * `updatedAt` is stamped unless the mutator set it. A declined mutation returns
+ * `undefined` so a caller can tell "someone else owns it" from a real result.
+ * @param {(taskId: string) => object|undefined} readTask - normalized read.
+ * @param {(row: object) => Promise<unknown>|unknown} writeTask - row write.
+ * @returns {(taskId: string, mutate: (current: object) => object|null|undefined|Promise<object|null|undefined>) => Promise<object|undefined>} mutator.
+ */
+function createTaskMutator(readTask, writeTask) {
+  const enqueue = createKeyedQueue()
+  return (taskId, mutate) => {
+    if (typeof taskId !== 'string' || taskId.trim() === '') return Promise.resolve(undefined)
+    if (typeof mutate !== 'function') return Promise.resolve(undefined)
+    return enqueue(taskId, async () => {
+      const current = readTask(taskId)
+      if (!current) return undefined
+      const patch = await mutate(current)
+      if (patch === null || patch === undefined) return undefined
+      if (typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new TypeError('mutateTask mutator must return a partial task object, null or undefined')
+      }
+      const next = { ...current, ...patch, id: current.id }
+      if (!Object.hasOwn(patch, 'updatedAt')) next.updatedAt = nowIso()
+      await writeTask(next)
+      return next
+    })
+  }
 }
 
 const looseJson = {
@@ -140,6 +205,20 @@ function createStore(domain) {
       if (!sessionId) return undefined
       return store.listTasks().find((task) => task.sessionId === sessionId)
     },
+    /**
+     * Read-modify-write one task on its own serial queue.
+     *
+     * The mutator receives the **latest** stored row, not the caller's snapshot,
+     * and returns only the fields it owns; untouched fields (a terminal status,
+     * the current round count, a concurrently edited scope) are preserved. The
+     * read-check-write is atomic **within this process** — the kernel domain has
+     * no transaction primitive, so cross-process writers still need a
+     * domain-layer transaction.
+     * @param {string} taskId - task id.
+     * @param {(current: object) => object|null|undefined|Promise<object|null|undefined>} mutate - partial row, or null/undefined to decline.
+     * @returns {Promise<object|undefined>} the written row, or undefined when the task is missing or the mutator declined.
+     */
+    mutateTask: createTaskMutator((id) => store.getTask(id), (row) => store.putTask(row)),
 
     // ── exploration nodes ───────────────────────────────────────────────
     putNode(node) {
@@ -319,7 +398,8 @@ function createStore(domain) {
  * full look-alike of {@link createStore}: it covers only the domain
  * name/version pair, single-key meta storage (`putMeta` ignores `row.id` and
  * always writes the fixed key `'meta'`, `listMeta` returns `[meta]` or `[]`),
- * event filtering, the retest table, and the `compareAndSetIntent` CAS rule (only an `intent`
+ * event filtering, the retest table, the per-task `mutateTask` merge rule, and
+ * the `compareAndSetIntent` CAS rule (only an `intent`
  * node in the expected state may advance; legacy `queued`/`failed` rows match
  * `open`/`blocked`). Rows are stored at their `id` and reads return the stored
  * objects, except that a legacy intent row is copied with its state
@@ -352,6 +432,8 @@ export function createMemoryStore() {
     taskForSession: (sessionId) => (sessionId
       ? normalizeTask(list('tasks', (row) => row.sessionId === sessionId)[0])
       : undefined),
+    // Same per-task serialized read-merge-write contract as the durable store.
+    mutateTask: createTaskMutator((id) => api.getTask(id), (row) => api.putTask(row)),
     putNode: (row) => (table('nodes').set(row.id, row), row),
     getNode: (id) => normalizeNode(table('nodes').get(id)),
     listNodes: (taskId) => list('nodes', (row) => row.taskId === taskId).map(normalizeNode),

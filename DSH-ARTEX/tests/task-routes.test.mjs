@@ -7,6 +7,7 @@ import { buildNode, buildTask } from '../src/model.js'
 const GOALS = '/dsh-explore/api/goals'
 const CONSTRAINTS = '/dsh-explore/api/constraints'
 const SCOPE = '/dsh-explore/api/scope'
+const ASSETS = '/dsh-explore/api/assets'
 const TASKS = '/dsh-explore/api/tasks'
 
 const SAME_ORIGIN = Object.freeze({
@@ -18,14 +19,16 @@ const SAME_ORIGIN = Object.freeze({
 
 /**
  * Minimal table-backed domain look-alike for `openStore`/`createStore`.
+ * Table handles are cached, so a test can wrap one handle (for example
+ * `domain.table('entities').put`) and the store's retained handle sees it.
  * @returns {object} domain handle plus a test-only table accessor.
  */
 function createFakeDomain() {
   const tables = new Map()
   const table = (name) => {
-    if (!tables.has(name)) tables.set(name, new Map())
-    const rows = tables.get(name)
-    return {
+    if (tables.has(name)) return tables.get(name)
+    const rows = new Map()
+    const handle = {
       put(key, value) {
         rows.set(key, value)
         return value
@@ -37,6 +40,8 @@ function createFakeDomain() {
         return [...rows.entries()]
       },
     }
+    tables.set(name, handle)
+    return handle
   }
   return { table, close() {} }
 }
@@ -401,4 +406,90 @@ test('GET /tasks：taskSummary 暴露 finishedAt', async () => {
   const summaries = new Map(response.payload.tasks.map((summary) => [summary.id, summary]))
   assert.equal(summaries.get(done.id).finishedAt, finishedAt)
   assert.equal(summaries.get(pending.id).finishedAt, null)
+})
+
+test('POST /scope 与并发 finish 不互相回滚：延迟 entity put 后终态/rounds 仍保留', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain, { rounds: 2 })
+  // Delay the entity publish, so the route's task snapshot is already stale by
+  // the time it writes the scope back — the window the whole-row rewrite lost.
+  const entities = domain.table('entities')
+  const originalPut = entities.put
+  let gated = false
+  entities.put = async (key, value) => {
+    if (!gated) {
+      gated = true
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return originalPut(key, value)
+  }
+
+  const pending = post(routes, SCOPE, { taskId: task.id, action: 'add', kind: 'file', key: 'src/race.js' })
+  // Let the route read the task, then settle it exactly like finish() does.
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const settled = {
+    ...domain.table('tasks').get(task.id),
+    status: 'done',
+    state: 'done',
+    rounds: 7,
+    stoppedReason: 'max_rounds',
+    finishedAt: new Date().toISOString(),
+  }
+  domain.table('tasks').put(task.id, settled)
+
+  const response = await pending
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.payload.scope, [{ kind: 'file', key: 'src/race.js' }])
+  const final = domain.table('tasks').get(task.id)
+  // A whole-row write from the stale snapshot used to resurrect `created` and
+  // round 2 over the concurrent terminal settle.
+  assert.equal(final.status, 'done')
+  assert.equal(final.state, 'done')
+  assert.equal(final.rounds, 7)
+  assert.match(final.stoppedReason, /max_rounds/)
+  assert.deepEqual(final.scope, [{ kind: 'file', key: 'src/race.js' }])
+})
+
+test('写路由拒绝多余字段：goals/constraints/scope/assets 均 400', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain)
+
+  const cases = [
+    [GOALS, { taskId: task.id, action: 'add', text: '目标', scope: [{ kind: 'file', key: 'x' }] }],
+    [CONSTRAINTS, { taskId: task.id, action: 'add', kind: 'deny', text: '约束', note: 'typo' }],
+    [SCOPE, { taskId: task.id, action: 'add', kind: 'file', key: 'src/a.js', path: 'src/a.js' }],
+    [ASSETS, { taskId: task.id, action: 'add', kind: 'file', key: 'src/a.js', label: 'a' }],
+  ]
+  for (const [path, body] of cases) {
+    const response = await post(routes, path, body)
+    assert.equal(response.status, 400, `${path} accepted an unknown field`)
+    assert.match(response.payload.error, /unexpected/)
+  }
+  // The rejected writes left the task untouched.
+  const stored = domain.table('tasks').get(task.id)
+  assert.deepEqual(stored.scope, [])
+  assert.deepEqual(stored.constraints, [])
+})
+
+test('POST /scope：kind 按 profile 词表校验', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain)
+
+  const rejected = await post(routes, SCOPE, {
+    taskId: task.id,
+    action: 'add',
+    kind: 'not-a-kind',
+    key: 'src/a.js',
+  })
+  assert.equal(rejected.status, 400)
+  assert.match(rejected.payload.error, /kind must be one of/)
+
+  const accepted = await post(routes, SCOPE, {
+    taskId: task.id,
+    action: 'add',
+    kind: 'file',
+    key: 'src/a.js',
+  })
+  assert.equal(accepted.status, 200)
+  assert.deepEqual(accepted.payload.scope, [{ kind: 'file', key: 'src/a.js' }])
 })

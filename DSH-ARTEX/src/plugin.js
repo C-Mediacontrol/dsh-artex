@@ -190,30 +190,37 @@ export function apply(ctx, config) {
       if (stopped) stoppedRetests += 1
     }
     for (const task of store.listTasks()) {
-      let changed = false
+      let changedClaim = false
       for (const node of store.listNodes(task.id)) {
         if (node.kind === 'intent' && node.state === 'running') {
           const won = await store.compareAndSetIntent(node.id, 'running', 'paused', {
             payload: { note: 'interrupted by restart' },
           })
-          if (won) changed = true
+          if (won) changedClaim = true
         }
       }
-      const wasLive = task.state === 'running' || task.state === 'paused' || task.state === 'interrupted'
-      if (!isTerminal(task) && (wasLive || task.paused === true)) {
-        await store.putTask({
-          ...task,
-          status: 'created',
-          paused: true,
-          queued: false,
-          state: 'created',
-          stoppedReason: task.paused === true ? (task.stoppedReason ?? null) : 'interrupted by restart',
-          updatedAt: nowIso(),
-        })
-        paused += 1
-      } else if (changed) {
-        await store.putTask({ ...task, updatedAt: nowIso() })
-      }
+      // Targeted merge on the task's own queue: a route/engine write that
+      // already ran for this task is preserved, and a task that moved on (for
+      // example an explicit resume during reconciliation) declines the write.
+      const updatedAt = nowIso()
+      const reconciled = await store.mutateTask(task.id, (current) => {
+        const live = current.state === 'running'
+          || current.state === 'paused'
+          || current.state === 'interrupted'
+        if (isTerminal(current)) return null
+        if (live || current.paused === true) {
+          return {
+            status: 'created',
+            paused: true,
+            queued: false,
+            state: 'created',
+            stoppedReason: current.paused === true ? (current.stoppedReason ?? null) : 'interrupted by restart',
+            updatedAt,
+          }
+        }
+        return changedClaim ? { updatedAt } : null
+      })
+      if (reconciled?.paused === true && reconciled.status === 'created') paused += 1
     }
     if (paused > 0) {
       ctx.logger?.warn?.(`[dsh-explore] ${paused} task(s) paused after restart`)
@@ -1041,6 +1048,27 @@ function requireAction(value, allowed) {
 }
 
 /**
+ * Reject unknown fields on a write body.
+ *
+ * A task-detail route accepts a fixed shape; a typo (`scope` vs `scopeKey`) or
+ * a stray field used to be silently ignored, which made a client believe it had
+ * written something it had not. It is a 400 instead.
+ * @param {object} body - parsed JSON body.
+ * @param {string[]} allowed - exact accepted keys.
+ * @param {string} label - route name used in the message.
+ * @returns {void}
+ */
+function assertOnlyFields(body, allowed, label) {
+  const unexpected = Object.keys(body).filter((key) => !allowed.includes(key))
+  if (unexpected.length > 0) {
+    throw httpError(
+      400,
+      `only ${allowed.join(', ')} may be supplied to ${label}; unexpected: ${unexpected.join(', ')}`,
+    )
+  }
+}
+
+/**
  * Read one findings query into its JSON payload.
  *
  * `id` selects the detail view (the row already carries `report`); otherwise
@@ -1158,6 +1186,7 @@ function readAssets(store, url) {
  * @returns {Promise<object>} JSON result.
  */
 async function applyAssetAction(state, store, body) {
+  assertOnlyFields(body, ['taskId', 'action', 'kind', 'key'], 'the assets route')
   const action = requireAction(body.action, ['add', 'remove', 'delete'])
   const task = requireTask(store, body.taskId)
   const kind = typeof body.kind === 'string' ? body.kind.trim() : ''
@@ -1291,6 +1320,9 @@ const APPROVALS_PAGE_MAX_SIZE = 200
 function readApprovals(store, url) {
   const taskId = (url.searchParams.get('taskId') ?? '').trim()
   if (!taskId) throw httpError(400, 'taskId is required')
+  // The list is task-scoped: an unknown task is a 404, not an empty page that
+  // makes a stale tab look healthy.
+  if (!store.getTask(taskId)) throw httpError(404, `unknown task ${taskId}`)
   const status = (url.searchParams.get('status') ?? '').trim()
   const decisionSource = (url.searchParams.get('decisionSource') ?? '').trim()
   const source = (url.searchParams.get('source') ?? '').trim()
@@ -1656,6 +1688,7 @@ function notifyTask(ctx, task, text, form) {
  * @returns {Promise<object>} JSON result.
  */
 async function applyGoalAction(state, store, body) {
+  assertOnlyFields(body, ['taskId', 'action', 'goalId', 'text'], 'the goals route')
   const task = requireTask(store, body.taskId)
   const action = requireAction(body.action, ['add', 'edit', 'delete'])
   const text = typeof body.text === 'string' ? body.text.trim() : ''
@@ -1711,12 +1744,12 @@ async function applyGoalAction(state, store, body) {
   // Only a task with no live run waits in the queue. A run that is already
   // executing (start rejected it as a duplicate) must keep the `running`
   // mirror engine.start wrote, otherwise a goal added mid-run would rewrite
-  // the task as `queued` and lie about its state.
+  // the task as `queued` and lie about its state. The merge is targeted so a
+  // concurrent settle is not rolled back.
   if (!started && !state.engine.running(current.id)) {
-    const latest = store.getTask(current.id)
-    if (latest && !isTerminal(latest) && !latest.paused) {
-      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
-    }
+    await store.mutateTask(current.id, (latest) => (
+      isTerminal(latest) || latest.paused ? null : { queued: true, state: 'queued' }
+    ))
   }
   notifyTask(
     state.ctx,
@@ -1735,6 +1768,7 @@ async function applyGoalAction(state, store, body) {
  * @returns {Promise<object>} JSON result.
  */
 async function applyConstraintAction(state, store, body) {
+  assertOnlyFields(body, ['taskId', 'action', 'kind', 'text'], 'the constraints route')
   const task = requireTask(store, body.taskId)
   const action = requireAction(body.action, ['add', 'delete'])
   const kind = body.kind
@@ -1744,24 +1778,28 @@ async function applyConstraintAction(state, store, body) {
   const text = typeof body.text === 'string' ? body.text.trim() : ''
   if (!text) throw httpError(400, 'text is required')
 
-  const constraints = Array.isArray(task.constraints) ? task.constraints.slice() : []
-  const index = constraints.findIndex((item) => item?.kind === kind && item?.text === text)
-  if (action === 'add') {
-    if (index === -1) constraints.push({ kind, text })
-  } else {
-    if (index === -1) throw httpError(404, 'constraint not found')
-    constraints.splice(index, 1)
-  }
-
-  const updated = { ...task, constraints, updatedAt: nowIso() }
-  await store.putTask(updated)
+  // Targeted merge on the task queue: the list is rebuilt from the latest row,
+  // so a concurrent scope/round/status write is never rolled back to the stale
+  // snapshot this request read.
+  const updated = await store.mutateTask(task.id, (current) => {
+    const constraints = Array.isArray(current.constraints) ? current.constraints.slice() : []
+    const index = constraints.findIndex((item) => item?.kind === kind && item?.text === text)
+    if (action === 'add') {
+      if (index === -1) constraints.push({ kind, text })
+    } else {
+      if (index === -1) throw httpError(404, 'constraint not found')
+      constraints.splice(index, 1)
+    }
+    return { constraints }
+  })
+  if (!updated) throw httpError(404, `unknown task ${task.id}`)
   notifyTask(
     state.ctx,
     updated,
     `（探索引擎）用户${action === 'add' ? '新增' : '删除'}了约束（${kind}）：${text}。`,
     `constraint-${action}`,
   )
-  return { ok: true, action, constraints }
+  return { ok: true, action, constraints: updated.constraints }
 }
 
 /**
@@ -1773,6 +1811,7 @@ async function applyConstraintAction(state, store, body) {
  * @returns {Promise<object>} JSON result.
  */
 async function applyScopeAction(state, store, body) {
+  assertOnlyFields(body, ['taskId', 'action', 'kind', 'key'], 'the scope route')
   const task = requireTask(store, body.taskId)
   const action = requireAction(body.action, ['add', 'delete'])
   const kind = typeof body.kind === 'string' ? body.kind.trim() : ''
@@ -1781,17 +1820,16 @@ async function applyScopeAction(state, store, body) {
   if (!rawKey) throw httpError(400, 'key is required')
 
   const profile = PROFILES[task.profile]
+  // The scope vocabulary is the profile's entity kinds: a typo is a 400 here,
+  // exactly like the assets route, instead of an entity nobody can ever cover.
+  assertAssetKind(profile ?? null, kind)
   const normalize = typeof profile?.normalizeKey === 'function'
     ? (entityKind, value) => profile.normalizeKey(entityKind, value)
     : (_entityKind, value) => String(value)
   const key = normalize(kind, rawKey)
 
-  const scope = Array.isArray(task.scope) ? task.scope.slice() : []
-  const index = scope.findIndex((item) => item?.kind === kind && item?.key === key)
   let entityId = null
-
   if (action === 'add') {
-    if (index === -1) scope.push({ kind, key })
     let entity = store.findEntity(task.id, kind, key)
     if (!entity) {
       entity = buildEntity({ taskId: task.id, kind, key })
@@ -1799,18 +1837,29 @@ async function applyScopeAction(state, store, body) {
     }
     entityId = entity.id
   } else {
-    if (index === -1) throw httpError(404, 'scope entry not found')
-    scope.splice(index, 1)
     entityId = store.findEntity(task.id, kind, key)?.id ?? null
   }
 
-  const updated = { ...task, scope, updatedAt: nowIso() }
-  await store.putTask(updated)
+  // Targeted merge on the task queue: the entry list is rebuilt from the
+  // latest row, so a terminal status or a fresh round count written while this
+  // request was creating its entity is preserved instead of rolled back.
+  const updated = await store.mutateTask(task.id, (current) => {
+    const scope = Array.isArray(current.scope) ? current.scope.slice() : []
+    const index = scope.findIndex((item) => item?.kind === kind && item?.key === key)
+    if (action === 'add') {
+      if (index === -1) scope.push({ kind, key })
+    } else {
+      if (index === -1) throw httpError(404, 'scope entry not found')
+      scope.splice(index, 1)
+    }
+    return { scope }
+  })
+  if (!updated) throw httpError(404, `unknown task ${task.id}`)
   notifyTask(
     state.ctx,
     updated,
     `（探索引擎）用户${action === 'add' ? '登记' : '移出'}了测试范围：${kind}:${key}。`,
     `scope-${action}`,
   )
-  return { ok: true, action, scope, entityId }
+  return { ok: true, action, scope: updated.scope, entityId }
 }

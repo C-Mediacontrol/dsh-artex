@@ -96,12 +96,7 @@ async function start({ ctx, store, agent, positional, flags, settings, profiles,
   const createdGoals = created.goals
 
   const started = await engine.start(task.id, agent)
-  if (!started) {
-    const latest = store.getTask(task.id)
-    if (latest && !isTerminal(latest) && !latest.paused) {
-      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
-    }
-  }
+  if (!started) await markQueued(store, task.id)
   const informed = inform(agent, taskContext(task, createdGoals, hints), 'task-started')
   const kicked = kickoff(agent, task, createdGoals, ctx)
 
@@ -195,6 +190,22 @@ export async function reviveTerminalTask(store, task) {
   return reviveTask(store, task)
 }
 
+/**
+ * Mark a non-terminal, unpaused task as waiting in the queue.
+ *
+ * The write is a targeted `mutateTask` merge: a live engine reservation, a
+ * settle or a route edit that landed first must not be rolled back to `queued`
+ * by a stale read, and a task that moved on declines the write.
+ * @param {object} store - kernel store.
+ * @param {string} taskId - task id.
+ * @returns {Promise<void>} completion.
+ */
+async function markQueued(store, taskId) {
+  await store.mutateTask(taskId, (current) => (
+    isTerminal(current) || current.paused ? null : { queued: true, state: 'queued' }
+  ))
+}
+
 async function wake({ store, engine, task, agent }) {
   const current = store.getTask(task.id)
   if (!current) return
@@ -202,12 +213,7 @@ async function wake({ store, engine, task, agent }) {
   // A paused task only receives the notification; /explore resume starts it.
   else if (current.paused) return
   await engine.start(task.id, agent)
-  if (!engine.running(task.id)) {
-    const latest = store.getTask(task.id)
-    if (latest && !isTerminal(latest) && !latest.paused) {
-      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
-    }
-  }
+  if (!engine.running(task.id)) await markQueued(store, task.id)
 }
 
 async function pauseTask({ store, task, engine, agent }) {
@@ -235,28 +241,31 @@ async function resumeTask({ store, task, engine, agent }) {
     // exhausted budget, otherwise the restarted loop would settle at once.
     base = await reviveTask(store, current)
   } else {
-    base = {
-      ...current,
-      status: current.status ?? 'created',
-      paused: false,
-      queued: false,
-      // A paused task whose zombie run is still registered must not be written
-      // back as `state:'paused'` with `paused:false`; mirror the run instead
-      // until engine.start rewrites it.
-      state: current.paused ? (running ? 'running' : 'created') : current.state,
-      updatedAt: nowIso(),
-    }
-    await store.putTask(base)
+    // A non-terminal paused task reopens its run window here. Restart
+    // reconciliation parks interrupted tasks as `paused` but leaves the old
+    // `startedAt`, so without the refresh the loop would recompute the
+    // wallclock deadline from the previous run and settle as `timeout` before
+    // the first planner round.
+    const resumed = await store.mutateTask(task.id, (latest) => (
+      isTerminal(latest)
+        ? null
+        : {
+          status: latest.status ?? 'created',
+          paused: false,
+          queued: false,
+          // A paused task whose zombie run is still registered must not be
+          // written back as `state:'paused'` with `paused:false`; mirror the run
+          // instead until engine.start rewrites it.
+          state: latest.paused ? (running ? 'running' : 'created') : latest.state,
+          ...(latest.paused ? { startedAt: nowIso() } : {}),
+        }
+    ))
+    base = resumed ?? store.getTask(task.id) ?? current
   }
   await engine.start(task.id, agent)
 
   // No engine run means the task waits in the queue until a session is free.
-  if (!engine.running(task.id)) {
-    const latest = store.getTask(task.id)
-    if (latest && !isTerminal(latest) && !latest.paused) {
-      await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
-    }
-  }
+  if (!engine.running(task.id)) await markQueued(store, task.id)
 
   const next = resolveTaskStatus(store.getTask(task.id) ?? base, engine.running(task.id))
   inform(agent, `（探索引擎）任务 ${task.id} 已恢复：${next}。`, 'task-resumed')

@@ -412,7 +412,9 @@ test('verifier 会话写工具一律被拒：create_intents 不变图，worker �
 
 /**
  * Build an engine over a memory store with a fake subagents service.
- * @param {{withAgent?: boolean}} [options] - whether the task session has a live agent.
+ * @param {{withAgent?: boolean, resume?: Function, createAgent?: Function}} [options]
+ *   whether the task session has a live agent, plus optional host agent-service
+ *   fakes (`resume` / `createAgent`) for the closed-session dispatch path.
  * @returns {object} harness with store, calls, engine and tool definitions.
  */
 function engineHarness(options = {}) {
@@ -432,10 +434,15 @@ function engineHarness(options = {}) {
       return Promise.resolve({ childId: spec.childId, result: handler(spec) })
     },
   }
+  const agents = {
+    get: (id) => (options.withAgent === false || id !== 's1' ? null : taskAgent),
+    ...(options.resume ? { resume: options.resume } : {}),
+    ...(options.createAgent ? { createAgent: options.createAgent } : {}),
+  }
   const state = {
     ctx: {
       subagents,
-      agents: { get: (id) => (options.withAgent === false || id !== 's1' ? null : taskAgent) },
+      agents,
       tools: { register(definition) { definitions.push(definition) } },
     },
     settings: { digest: false },
@@ -566,6 +573,111 @@ test('verifier 异常结束落 failed；无活跃任务会话时不派发并直�
   const offlineRow = offline.store.getRetestRow(retestB.id)
   assert.equal(offlineRow.status, 'failed')
   assert.match(offlineRow.error, /no live task session/)
+})
+
+test('任务已 done 后仍可复测：无 live agent 时用 agents.resume 恢复任务会话', async () => {
+  const resumed = []
+  const disposed = []
+  let harness
+  harness = engineHarness({
+    withAgent: false,
+    resume: async (ownerCtx, resumeOptions) => {
+      resumed.push({ ownerCtx, resumeOptions })
+      return {
+        agent: harness.taskAgent,
+        dispose: async () => { disposed.push(resumeOptions.resumeSessionId) },
+      }
+    },
+  })
+  const { store, calls, definitions, engine } = harness
+  harness.setHandler((spec) => (async () => {
+    await callTool(definitions, 'explore_record_retest_result', {
+      verdict: 'fixed',
+      summary: '补丁后不再复现',
+      evidence: 'npm test',
+    }, spec.childId)
+    return { stopReason: 'completed', output: [] }
+  })())
+
+  const task = await makeTask(store)
+  // The task settled: the host holds no live agent for its session any more.
+  await store.putTask({
+    ...store.getTask(task.id),
+    status: 'done',
+    state: 'done',
+    finishedAt: nowIso(),
+  })
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+
+  const run = await engine.startRetest(task.id, retest.id)
+  assert.equal(run.started, true)
+  assert.equal(run.retest.status, 'running')
+  // The persisted identity is resumed on the plugin context, and the verifier is
+  // parented to the resumed agent (not to a phantom live session).
+  assert.equal(resumed.length, 1)
+  assert.equal(resumed[0].resumeOptions.resumeSessionId, task.sessionId)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].parent, harness.taskAgent)
+
+  await waitFor(() => store.getRetestRow(retest.id)?.status === 'completed', 'resumed verifier completed')
+  assert.equal(store.getRetestRow(retest.id).verdict, 'fixed')
+  assert.equal(getFinding(store, 'f1').status, 'fixed')
+  // The transient owner is released once the round settled.
+  await waitFor(() => disposed.length === 1, 'resumed owner released')
+  assert.equal(disposed[0], task.sessionId)
+})
+
+test('无法恢复任务会话时错误明确要求先打开会话，且失败后可重试', async () => {
+  const harness = engineHarness({
+    withAgent: false,
+    resume: async () => { throw new Error('session persistence is unavailable') },
+  })
+  const { store, calls, engine } = harness
+  const task = await makeTask(store)
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+
+  const dispatch = await engine.startRetest(task.id, retest.id)
+  assert.equal(dispatch.started, false)
+  assert.equal(calls.length, 0)
+  const failed = store.getRetestRow(retest.id)
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.error, /no live task session/)
+  assert.match(failed.error, /open the task session first/)
+  assert.match(failed.error, /session persistence is unavailable/)
+
+  // A failed row is terminal, so the unique-active slot is free for a retry.
+  const retry = await createRetestRecord(store, { findingId: 'f1' })
+  assert.equal(retry.created, true)
+  assert.notEqual(retry.retest.id, retest.id)
+})
+
+test('宿主既不支持 resume 时用临时 verifier agent 派发', async () => {
+  const created = []
+  const harness = engineHarness({
+    withAgent: false,
+    createAgent: async (ownerCtx, options) => {
+      created.push(options)
+      return {
+        agent: { id: options.sessionId, session: { cwd: null }, inject() {} },
+        dispose: async () => {},
+      }
+    },
+  })
+  const { store, calls, engine } = harness
+  const task = await makeTask(store)
+  await makeFinding(store, { id: 'f1', taskId: task.id })
+  const retest = await createRetest(store, { findingId: 'f1' })
+
+  const run = await engine.startRetest(task.id, retest.id)
+  assert.equal(run.started, true)
+  assert.equal(created.length, 1)
+  assert.equal(typeof created[0].sessionId, 'string')
+  assert.equal(calls.length, 1)
+  // A temporary root owns the verifier: it is not the task session's agent.
+  assert.equal(calls[0].parent.id, created[0].sessionId)
+  await waitFor(() => store.getRetestRow(retest.id)?.status === 'failed', 'temporary verifier settled')
 })
 
 test('verifier 超时拒绝（TimeoutError）落 failed，而不是 stopped', async () => {

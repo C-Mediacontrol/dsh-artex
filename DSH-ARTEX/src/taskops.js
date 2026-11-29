@@ -106,47 +106,54 @@ export async function createTask(store, spec) {
  * exhausted, that budget is extended (`rounds + oldMaxRounds`,
  * `intentCount + oldMaxIntents`) so the revived task cannot hit the same cap
  * immediately. Non-terminal tasks are returned unchanged.
+ *
+ * The write goes through `store.mutateTask`, so the run window is rebuilt from
+ * the latest row inside the per-task queue: a concurrent settle, round bump or
+ * route edit cannot be clobbered by a stale revive snapshot, and a task that
+ * another writer already revived is returned as it now stands.
  * @param {object} store - kernel store.
  * @param {object} task - task record, possibly legacy.
  * @returns {Promise<object>} current or revived task.
  */
 export async function reviveTask(store, task) {
-  const current = store.getTask(task.id) ?? task
+  const current = store.getTask(task?.id) ?? task
+  if (!current) return current
   if (!isTerminal(current)) return current
 
   const now = nowIso()
-  const oldBudget = current.budget ?? {}
-  const budget = { ...oldBudget }
-  const rounds = Number(current.rounds) || 0
-  const maxRounds = Number(oldBudget.maxRounds)
-  const maxIntents = Number(oldBudget.maxIntents)
-  const intentCount = store.listNodes(current.id)
-    .filter((node) => node.kind === 'intent').length
+  const revived = await store.mutateTask(current.id, (latest) => {
+    if (!isTerminal(latest)) return null
+    const oldBudget = latest.budget ?? {}
+    const budget = { ...oldBudget }
+    const rounds = Number(latest.rounds) || 0
+    const maxRounds = Number(oldBudget.maxRounds)
+    const maxIntents = Number(oldBudget.maxIntents)
+    const intentCount = store.listNodes(latest.id)
+      .filter((node) => node.kind === 'intent').length
 
-  // A terminal `done` at the cap means the budget, not the work, stopped the
-  // run. `timeout` is handled by the startedAt reset instead.
-  const roundsExhausted = current.stoppedReason === 'max_rounds'
-    || (current.status === 'done' && Number.isFinite(maxRounds) && rounds >= maxRounds)
-  const intentsExhausted = current.stoppedReason === 'max_intents'
-    || (current.status === 'done' && Number.isFinite(maxIntents) && intentCount >= maxIntents)
-  if (roundsExhausted && Number.isFinite(maxRounds)) budget.maxRounds = rounds + maxRounds
-  if (intentsExhausted && Number.isFinite(maxIntents)) budget.maxIntents = intentCount + maxIntents
+    // A terminal `done` at the cap means the budget, not the work, stopped the
+    // run. `timeout` is handled by the startedAt reset instead.
+    const roundsExhausted = latest.stoppedReason === 'max_rounds'
+      || (latest.status === 'done' && Number.isFinite(maxRounds) && rounds >= maxRounds)
+    const intentsExhausted = latest.stoppedReason === 'max_intents'
+      || (latest.status === 'done' && Number.isFinite(maxIntents) && intentCount >= maxIntents)
+    if (roundsExhausted && Number.isFinite(maxRounds)) budget.maxRounds = rounds + maxRounds
+    if (intentsExhausted && Number.isFinite(maxIntents)) budget.maxIntents = intentCount + maxIntents
 
-  const revived = {
-    ...current,
-    status: 'created',
-    paused: false,
-    queued: false,
-    // Compatibility mirror for pre-derived-status readers.
-    state: 'created',
-    rounds: 0,
-    startedAt: now,
-    finishedAt: null,
-    stoppedReason: null,
-    reportPath: null,
-    budget,
-    updatedAt: now,
-  }
-  await store.putTask(revived)
-  return revived
+    return {
+      status: 'created',
+      paused: false,
+      queued: false,
+      // Compatibility mirror for pre-derived-status readers.
+      state: 'created',
+      rounds: 0,
+      startedAt: now,
+      finishedAt: null,
+      stoppedReason: null,
+      reportPath: null,
+      budget,
+      updatedAt: now,
+    }
+  })
+  return revived ?? store.getTask(current.id) ?? current
 }

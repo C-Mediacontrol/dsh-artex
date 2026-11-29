@@ -465,6 +465,67 @@ test('CSV 公式注入：= + - @ 开头的单元格加单引号前缀', async ()
   assert.equal(response.text.includes(`"'+cmd"`), true)
 })
 
+test('CSV 公式注入：TAB/CR 前缀同样中和', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain)
+  const node = insertNode(domain, {
+    taskId: task.id,
+    kind: 'finding',
+    state: 'confirmed',
+    payload: { title: '\t=1+1', severity: 'medium' },
+    createdAt: '2026-02-02T00:00:00.000Z',
+  })
+  insertFindingRow(domain, node, {
+    status: 'confirmed',
+    name: '\t=1+1',
+    summary: '\r@SUM(A1:A2)',
+  })
+
+  const response = await get(routes, `${EXPORT}?taskId=${task.id}&format=csv`)
+  assert.equal(response.status, 200)
+  // Some importers strip leading whitespace before evaluating the cell, so the
+  // TAB/CR form is a formula trigger too and must be neutralized.
+  assert.equal(response.text.includes(`"'\t=1+1"`), true)
+  assert.equal(response.text.includes(`"'\r@SUM(A1:A2)"`), true)
+})
+
+test('旧 finding 节点已 confirmed 且无业务行：默认报告视为已确认', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain)
+  // A finding written before the business table existed: node only, old `done`
+  // spelling. `listFindings` synthesizes a `pending` placeholder, but the node
+  // itself is the evidence that it was confirmed.
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'finding',
+    state: 'done',
+    payload: { title: '旧结论：上传未鉴权', severity: 'high', evidence: 'src/api/uploads.js:20' },
+    createdAt: '2026-02-04T00:00:00.000Z',
+  })
+
+  const markdown = await get(routes, `${REPORT}?taskId=${task.id}&format=md`)
+  assert.equal(markdown.status, 200)
+  assert.match(markdown.text, /旧结论：上传未鉴权/)
+  assert.equal(markdown.text.includes('_本次未确认发现。_'), false)
+
+  const json = JSON.parse((await get(routes, `${REPORT}?taskId=${task.id}&format=json`)).text)
+  assert.deepEqual(json.findings.map((finding) => finding.title), ['旧结论：上传未鉴权'])
+  assert.equal(json.findings[0].status, 'confirmed')
+  assert.equal(json.findings[0].nodeState, 'confirmed')
+
+  // A persisted pending row still stays out of the default report.
+  const pendingNode = insertNode(domain, {
+    taskId: task.id,
+    kind: 'finding',
+    state: 'confirmed',
+    payload: { title: '待确认结论', severity: 'low' },
+    createdAt: '2026-02-05T00:00:00.000Z',
+  })
+  insertFindingRow(domain, pendingNode, { status: 'pending', name: '待确认结论' })
+  const after = JSON.parse((await get(routes, `${REPORT}?taskId=${task.id}&format=json`)).text)
+  assert.deepEqual(after.findings.map((finding) => finding.title), ['旧结论：上传未鉴权'])
+})
+
 test('Markdown 围栏：证据/报告中单独一行的 ~~~ 不提前闭合，标题换行转义', async () => {
   const { domain, routes } = setup()
   const task = insertTask(domain)

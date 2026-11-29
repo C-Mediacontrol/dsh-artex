@@ -37,6 +37,7 @@ function makeTask(store, overrides = {}) {
 /**
  * Fake subagents whose planner activations can be held open. `auto` resolves
  * every new activation immediately; `releaseAll` resolves the held ones.
+ * `result(spec)` may override the resolved value per activation.
  * @returns {object} fake service with call records.
  */
 function createFakeSubagents() {
@@ -45,6 +46,7 @@ function createFakeSubagents() {
   const fake = {
     calls,
     auto: true,
+    result: null,
     startActivation(spec) {
       const call = { spec, resolve: null }
       const result = new Promise((resolve) => {
@@ -52,11 +54,11 @@ function createFakeSubagents() {
       })
       calls.push(call)
       pending.push(call)
-      if (fake.auto) call.resolve()
+      if (fake.auto) call.resolve(fake.result?.(spec))
       return Promise.resolve({ result })
     },
-    releaseAll() {
-      for (const call of pending.splice(0)) call.resolve()
+    releaseAll(value) {
+      for (const call of pending.splice(0)) call.resolve(value)
     },
   }
   return fake
@@ -174,31 +176,30 @@ test('start 写入失败只清理自己的 run，不误删接管的新 run', asy
   fake.auto = false
   const task = makeTask(store, { budget: budget() })
 
-  let release
-  let gated = false
+  let failed = false
   const originalPutTask = store.putTask
   store.putTask = async (row) => {
-    // Fail only the first reservation write, and only while it is in flight.
-    if (!gated && row.state === 'running') {
-      gated = true
-      await new Promise((resolve) => { release = resolve })
+    // Fail only the first reservation write, after a tick so the replacement
+    // start is already queued behind it (mutations of one task are serialized).
+    if (!failed && row.state === 'running') {
+      failed = true
+      await new Promise((resolve) => setTimeout(resolve, 5))
       throw new Error('simulated write failure')
     }
     return originalPutTask(row)
   }
 
   const first = engine.start(task.id, makeAgent())
-  await waitFor(() => typeof release === 'function', 'gated reservation write')
+  await new Promise((resolve) => setTimeout(resolve, 1))
   assert.equal(engine.running(task.id), true)
 
   // Abort the reservation without persisting a pause, so a replacement run is
   // admitted (the same path resume takes for a zombie run).
   engine.stop(task.id)
-  assert.equal(await engine.start(task.id, makeAgent()), true)
-  assert.equal(engine.running(task.id), true)
-
-  release()
+  const replacement = engine.start(task.id, makeAgent())
   assert.equal(await first, false)
+  assert.equal(await replacement, true)
+  assert.equal(engine.running(task.id), true)
   // The failed reservation settles late; identity-guarded cleanup must not
   // delete the replacement run that now owns the task id.
   assert.equal(engine.running(task.id), true)
@@ -384,4 +385,61 @@ test('goal 追加复活 timeout 任务并重跑', async () => {
   fake.releaseAll()
   await waitFor(() => !engine.running(task.id), 'revived goal run settle')
   assert.notEqual(store.getTask(task.id).status, 'timeout')
+})
+
+test('resume 刷新非终态 paused 的 startedAt：旧窗口不会先 timeout', async () => {
+  const { store, fake, engine, state } = harness()
+  fake.auto = false
+  // Restart reconciliation parks a live task as `created/paused` but keeps the
+  // previous `startedAt`; without the resume refresh the loop would recompute
+  // the deadline from 60s ago and settle as timeout before round 1.
+  const oldStart = new Date(Date.now() - 60000).toISOString()
+  const task = makeTask(store, {
+    status: 'created',
+    state: 'created',
+    paused: true,
+    stoppedReason: 'interrupted by restart',
+    rounds: 2,
+    startedAt: oldStart,
+    budget: budget({ maxRounds: 5, maxWallclockMs: 1000 }),
+  })
+  const agent = makeAgent()
+  const command = commandHarness({ store, engine, state })
+
+  const result = await command.handler({ agent, rawInput: 'resume' })
+  assert.equal(result.kind, 'success', result.text)
+
+  const resumed = store.getTask(task.id)
+  assert.equal(resumed.paused, false)
+  assert.ok(Date.parse(resumed.startedAt) > Date.parse(oldStart))
+  await waitFor(() => fake.calls.length >= 1, 'resumed planner round')
+  assert.notEqual(store.getTask(task.id).status, 'timeout')
+
+  fake.auto = true
+  fake.releaseAll()
+  await waitFor(() => !engine.running(task.id), 'resumed run settle')
+  assert.notEqual(store.getTask(task.id).status, 'timeout')
+})
+
+test('worker 被中断（stopReason=aborted）落 stopped，而不是 blocked', async () => {
+  const { store, fake, engine } = harness()
+  fake.result = (spec) => (spec.label === 'explore-worker' ? { stopReason: 'aborted' } : undefined)
+  const task = makeTask(store, { budget: budget({ maxRounds: 1, maxIntents: 5 }) })
+  const intent = buildNode({
+    taskId: task.id,
+    kind: 'intent',
+    state: 'open',
+    payload: { summary: '会被中断的意图' },
+  })
+  store.putNode(intent)
+
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  await waitFor(() => !engine.running(task.id), 'worker abort run settle')
+
+  const settled = store.getNode(intent.id)
+  // An interrupted turn is a stop: `blocked` would claim the worker failed.
+  assert.equal(settled.state, 'stopped')
+  assert.equal(settled.payload.note, 'worker interrupted')
+  // The run itself still completed normally.
+  assert.equal(store.getTask(task.id).status, 'done')
 })

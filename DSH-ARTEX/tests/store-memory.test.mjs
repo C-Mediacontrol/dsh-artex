@@ -104,3 +104,81 @@ test('内存 store 补齐的方法均为函数且可重复调用', () => {
   assert.deepEqual(store.listMeta(), [])
   assert.deepEqual(store.listActivities('t1', 'i1'), [])
 })
+
+test('mutateTask 只合并目标字段：并发 rounds 与终态都不回滚', async () => {
+  const store = createMemoryStore()
+  store.putTask({
+    id: 't1',
+    sessionId: 's1',
+    status: 'created',
+    state: 'created',
+    rounds: 0,
+    scope: [],
+    constraints: [],
+  })
+
+  // Both jobs read the same starting row only if the queue is missing; with the
+  // per-task queue the second read sees the first write, and each merge keeps
+  // the field the other job owns.
+  await Promise.all([
+    store.mutateTask('t1', (current) => ({ rounds: current.rounds + 1 })),
+    store.mutateTask('t1', () => ({ status: 'done', state: 'done', finishedAt: new Date().toISOString() })),
+  ])
+
+  const row = store.getTask('t1')
+  assert.equal(row.rounds, 1)
+  assert.equal(row.status, 'done')
+  assert.equal(row.state, 'done')
+  assert.equal(typeof row.finishedAt, 'string')
+})
+
+test('mutateTask 读最新行：延迟发布 putTask 时后一个任务不会拿到旧快照', async () => {
+  const store = createMemoryStore()
+  store.putTask({ id: 'slow', sessionId: 's1', status: 'created', rounds: 0, scope: [] })
+  const original = store.putTask
+  store.putTask = async (row) => {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    return original(row)
+  }
+  try {
+    const first = store.mutateTask('slow', () => ({ rounds: 9 }))
+    const second = store.mutateTask('slow', (current) => {
+      assert.equal(current.rounds, 9)
+      return { scope: [{ kind: 'file', key: 'src/a.js' }] }
+    })
+    await Promise.all([first, second])
+  } finally {
+    store.putTask = original
+  }
+  const row = store.getTask('slow')
+  assert.equal(row.rounds, 9)
+  assert.deepEqual(row.scope, [{ kind: 'file', key: 'src/a.js' }])
+})
+
+test('mutateTask：任务缺失或 mutator 放弃时返回 undefined 且不写盘', async () => {
+  const store = createMemoryStore()
+  assert.equal(await store.mutateTask('missing', () => ({ rounds: 1 })), undefined)
+
+  store.putTask({ id: 't1', sessionId: 's1', status: 'created', rounds: 0 })
+  const before = store.getTask('t1')
+  assert.equal(await store.mutateTask('t1', () => null), undefined)
+  assert.equal(await store.mutateTask('t1', () => undefined), undefined)
+  // Identity is not writable through the merge.
+  const updated = await store.mutateTask('t1', () => ({ id: 'hijacked', rounds: 2 }))
+  assert.equal(updated.id, 't1')
+  assert.equal(store.getTask('t1').id, 't1')
+  assert.equal(store.getTask('t1').rounds, 2)
+  assert.equal(store.getTask('t1').updatedAt === before.updatedAt, false)
+})
+
+test('mutateTask：mutator 抛错只拒绝本次调用，队列仍可继续', async () => {
+  const store = createMemoryStore()
+  store.putTask({ id: 't1', sessionId: 's1', status: 'created', rounds: 0 })
+  await assert.rejects(
+    () => store.mutateTask('t1', () => { throw new Error('boom') }),
+    /boom/,
+  )
+  assert.equal(store.getTask('t1').rounds, 0)
+  const after = await store.mutateTask('t1', () => ({ rounds: 3 }))
+  assert.equal(after.rounds, 3)
+})

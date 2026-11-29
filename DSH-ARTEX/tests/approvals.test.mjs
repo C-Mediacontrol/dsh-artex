@@ -8,6 +8,7 @@ import {
   ApprovalRequired,
   getFinding,
   putFinding,
+  requestApproval,
   setFindingStatus,
 } from '../src/findings.js'
 import {
@@ -462,6 +463,84 @@ test('审批创建串行化：并发 confirmed 只产生一条 pending（I1）',
   assert.equal((await setFindingStatus(store, 'f1', 'confirmed')).status, 'confirmed')
 })
 
+test('allowed 与 fixed 并发：finding 写锁串行化，审批记录与实际一致', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'high', report: 'R0' })
+  const request = await createApproval(store, { findingId: 'f1' })
+
+  const originalPutApproval = store.putApprovalRow
+  let releaseAllowed
+  const awaitingPublish = new Promise((resolve) => { releaseAllowed = resolve })
+  store.putApprovalRow = async (row) => {
+    // Hold the decision inside its critical section, after `awaiting_result` is
+    // recorded and before its finding write: exactly the window a writer without
+    // the per-finding queue used to see the pre-decision row.
+    if (row.status === 'allowed' && row.executionStatus === 'awaiting_result') {
+      releaseAllowed()
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return originalPutApproval(row)
+  }
+
+  try {
+    const deciding = decideApproval(store, request.id, 'allowed')
+    await awaitingPublish
+    let observed = null
+    const fixed = setFindingStatus(store, 'f1', 'fixed', 'retest', {
+      beforeCommit: ({ current }) => { observed = current.status },
+    })
+    const [approval] = await Promise.all([deciding, fixed])
+
+    // The retest write-back read the row *after* the decision committed, so its
+    // write cannot resurrect the pre-decision state.
+    assert.equal(observed, 'confirmed')
+    assert.equal(approval.status, 'allowed')
+    assert.equal(approval.executionStatus, 'succeeded')
+    const final = getFinding(store, 'f1')
+    assert.equal(final.status, 'fixed')
+    assert.equal(final.statusChangedBy, 'retest')
+    // The report body written before the race is intact: the merge is per field.
+    assert.equal(final.report, 'R0')
+  } finally {
+    store.putApprovalRow = originalPutApproval
+  }
+})
+
+test('false_positive → confirmed 需要新审批：离开 confirmed 会消费旧 allowed', async () => {
+  const store = createMemoryStore()
+  await putFinding(store, { id: 'f1', taskId: 't1', severity: 'high' })
+  const request = await requestApproval(store, { findingId: 'f1' })
+  const allowed = await decideApproval(store, request.id, 'allowed')
+  assert.equal(allowed.executionStatus, 'succeeded')
+  assert.equal(getFinding(store, 'f1').status, 'confirmed')
+
+  // Leaving `confirmed` retires the allowance: the decision stays auditable but
+  // it can no longer release a later confirmation.
+  const moved = await setFindingStatus(store, 'f1', 'false_positive', 'human')
+  assert.equal(moved.status, 'false_positive')
+  const retired = store.getApprovalRow(request.id)
+  assert.ok(retired.consumedAt)
+  assert.match(retired.consumedReason, /left confirmed/)
+  assert.equal(retired.status, 'allowed')
+
+  let second = null
+  await assert.rejects(
+    () => setFindingStatus(store, 'f1', 'confirmed', 'human'),
+    (error) => { second = error; return error.code === 'approval_required' },
+  )
+  assert.notEqual(second.approvalId, request.id)
+  const rows = store.listApprovalRows(null, 'f1')
+  assert.equal(rows.length, 2)
+  const fresh = rows.find((row) => row.id === second.approvalId)
+  assert.equal(fresh.status, 'pending')
+  assert.equal(fresh.consumedAt, undefined)
+
+  // The fresh request is the one a human decision can release.
+  const reAllowed = await decideApproval(store, fresh.id, 'allowed')
+  assert.equal(reAllowed.executionStatus, 'succeeded')
+  assert.equal(getFinding(store, 'f1').status, 'confirmed')
+})
+
 test('无 taskId 的旧 finding：闸门按 findingId 查，confirm→pending→allowed→confirmed（I2）', async () => {
   const store = createMemoryStore()
   const node = buildNode({
@@ -686,6 +765,8 @@ test('GET /approvals：200 列表（含 finding 名称/严重度、status 过滤
   assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&status=allowed`)).payload.total, 0)
   assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&decisionSource=human`)).payload.total, 1)
   assert.equal((await getJson(routes, `${APPROVALS}?taskId=${other.id}`)).payload.total, 0)
+  // An unknown task is a 404, not a healthy empty list for a stale tab.
+  assert.equal((await getJson(routes, `${APPROVALS}?taskId=task_missing`)).status, 404)
   assert.equal((await getJson(routes, APPROVALS)).status, 400)
   assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&status=accepted`)).status, 400)
   assert.equal((await getJson(routes, `${APPROVALS}?taskId=${task.id}&decisionSource=oracle`)).status, 400)

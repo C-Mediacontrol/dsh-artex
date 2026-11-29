@@ -253,6 +253,32 @@ test('explore_prove_goal 拒绝 origin/dismissed 作为证据，不写 proves �
   )
 })
 
+test('explore_upsert_entity 并发同一 key：锁内回查只产生一个实体', async () => {
+  const { store, definitions } = setup()
+  const task = await makeTask(store)
+  const originalPut = store.putEntity
+  // Publish the entity after a tick: with a pre-lock index both workers read
+  // "no entity" before the first write lands and each creates its own row.
+  store.putEntity = async (row) => {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    return originalPut(row)
+  }
+  try {
+    const args = { taskId: task.id, kind: 'file', key: 'src/race.js' }
+    const [first, second] = await Promise.all([
+      call(definitions, 'explore_upsert_entity', args, 'worker-1'),
+      call(definitions, 'explore_upsert_entity', args, 'worker-2'),
+    ])
+    assert.ok(first.entity?.id)
+    // One logical `(kind, key)` is one entity: the second upsert merges into the
+    // row the first one published instead of inventing a sibling.
+    assert.equal(first.entity.id, second.entity.id)
+    assert.equal(store.listEntities(task.id).length, 1)
+  } finally {
+    store.putEntity = originalPut
+  }
+})
+
 test('explore_overview 的事实计数排除 origin', async () => {
   const { store, definitions } = setup()
   const task = await makeTask(store)

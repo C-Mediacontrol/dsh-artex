@@ -305,8 +305,12 @@ function approvalRowsFor(store, findingId) {
 }
 
 /**
- * Whether an `allowed` request already exists for one finding. Decisions are
- * terminal (`allowed` never returns to `pending`), so this lock-free read is
+ * Whether an `allowed` request is still **live** for one finding.
+ *
+ * A decision is terminal, but an allowance is only valid for the confirmation
+ * it granted: once the finding leaves `confirmed` the old allowance is consumed
+ * (it carries `consumedAt`) and may not release a later confirmation. Decisions
+ * are terminal (`allowed` never returns to `pending`), so this lock-free read is
  * monotone and safe as a fast path outside {@link withFindingLock}. It is what
  * lets `decideApproval` write the `allowed` row first and then call
  * `setFindingStatus` without re-entering the per-finding queue.
@@ -315,7 +319,79 @@ function approvalRowsFor(store, findingId) {
  * @returns {boolean} true when the confirmation is already granted.
  */
 function hasAllowedApproval(store, findingId) {
-  return approvalRowsFor(store, findingId).some((row) => row.status === 'allowed')
+  return approvalRowsFor(store, findingId)
+    .some((row) => row.status === 'allowed' && row.consumedAt == null)
+}
+
+/**
+ * Retire the allowances of one finding, because the finding is no longer
+ * `confirmed`.
+ *
+ * `allowed` is a human decision to confirm that finding **once**. When the
+ * finding moves out of `confirmed` (a retest writes `fixed`, a human marks it
+ * `false_positive`, ...), leaving the allowance live would let a later
+ * `false_positive → confirmed` transition skip approval forever. The rows keep
+ * their `allowed` status (the decision did happen and stays auditable) and gain
+ * `consumedAt`/`consumedReason`; {@link hasAllowedApproval} and the request
+ * reuse check ignore consumed rows, so the next confirmation opens a fresh
+ * request.
+ *
+ * Runs inside the per-finding queue (the caller holds it), so the approval rows
+ * are written directly.
+ * @param {object} store - kernel store.
+ * @param {string} findingId - finding id.
+ * @param {string} reason - why the allowance no longer applies.
+ * @returns {Promise<void>} resolves after every retirement write.
+ */
+async function consumeAllowedApprovals(store, findingId, reason) {
+  const rows = approvalRowsFor(store, findingId)
+    .filter((row) => row.status === 'allowed' && row.consumedAt == null)
+  if (rows.length === 0) return
+  const consumedAt = nowIso()
+  for (const row of rows) {
+    await store.putApprovalRow({ ...row, consumedAt, consumedReason: reason })
+  }
+}
+
+/**
+ * The body of {@link requestApproval}: reuse a live allowance/pending request or
+ * open one, **assuming the caller already holds the per-finding queue**.
+ *
+ * `setFindingStatusUnlocked` calls this while it holds that queue, so routing it
+ * through {@link withFindingLock} again would deadlock on itself.
+ * @param {object} store - kernel store.
+ * @param {{findingId: string, severity?: string}} input - request target.
+ * @param {{append?: boolean}} [options] - `append: true` always opens a new row.
+ * @returns {Promise<object>} the reused/`allowed` row, or the persisted request.
+ */
+async function requestApprovalUnlocked(store, { findingId, severity } = {}, { append = false } = {}) {
+  const id = typeof findingId === 'string' ? findingId.trim() : ''
+  if (!id) throw new FindingError('invalid_finding', 'findingId is required')
+  const explicitSeverity = typeof severity === 'string' && severity.trim() !== ''
+    ? severity.trim()
+    : null
+  if (!append) {
+    const rows = approvalRowsFor(store, id)
+    const allowed = rows.find((row) => row.status === 'allowed' && row.consumedAt == null)
+    if (allowed) return allowed
+    const pending = rows.find((row) => row.status === 'pending')
+    if (pending) return pending
+  }
+  const finding = getFinding(store, id)
+  const row = {
+    id: newId('approval'),
+    taskId: finding?.taskId ?? null,
+    findingId: id,
+    severity: explicitSeverity ?? finding?.severity ?? DEFAULT_SEVERITY,
+    status: 'pending',
+    decisionSource: 'human',
+    reason: '',
+    executionStatus: 'not_started',
+    createdAt: nowIso(),
+    decidedAt: null,
+  }
+  await store.putApprovalRow(row)
+  return row
 }
 
 /**
@@ -327,12 +403,12 @@ function hasAllowedApproval(store, findingId) {
  * decision lifecycle (`approvals.js`) is layered on top and the dependency
  * only points one way, `approvals → findings`.
  *
- * The whole "reuse a pending request, otherwise open one" decision runs on the
+ * The whole "reuse a live request, otherwise open one" decision runs on the
  * per-finding queue (I1), so two concurrent confirmations cannot each create a
  * record: the loser observes the winner's pending row and points at it. The
- * queue body also re-checks for an `allowed` row, because a decision may have
- * landed between the gate's lock-free fast path and this lock; it then returns
- * that allowance instead of opening a request nobody needs.
+ * queue body also re-checks for a live `allowed` row, because a decision may
+ * have landed between the gate's lock-free fast path and this lock; it then
+ * returns that allowance instead of opening a request nobody needs.
  *
  * `taskId` is **derived from the finding**, never taken from the caller: a
  * request may not be filed under a task its finding does not belong to, and a
@@ -344,51 +420,28 @@ function hasAllowedApproval(store, findingId) {
  * @returns {Promise<object>} the reused/`allowed` row, or the persisted
  *   `pending` request.
  */
-export async function requestApproval(store, { findingId, severity } = {}, { append = false } = {}) {
-  const id = typeof findingId === 'string' ? findingId.trim() : ''
-  if (!id) throw new FindingError('invalid_finding', 'findingId is required')
-  const explicitSeverity = typeof severity === 'string' && severity.trim() !== ''
-    ? severity.trim()
-    : null
-  return withFindingLock(store, id, async () => {
-    if (!append) {
-      const rows = approvalRowsFor(store, id)
-      const allowed = rows.find((row) => row.status === 'allowed')
-      if (allowed) return allowed
-      const pending = rows.find((row) => row.status === 'pending')
-      if (pending) return pending
-    }
-    const finding = getFinding(store, id)
-    const row = {
-      id: newId('approval'),
-      taskId: finding?.taskId ?? null,
-      findingId: id,
-      severity: explicitSeverity ?? finding?.severity ?? DEFAULT_SEVERITY,
-      status: 'pending',
-      decisionSource: 'human',
-      reason: '',
-      executionStatus: 'not_started',
-      createdAt: nowIso(),
-      decidedAt: null,
-    }
-    await store.putApprovalRow(row)
-    return row
-  })
+export function requestApproval(store, input = {}, options = {}) {
+  const id = typeof input?.findingId === 'string' ? input.findingId.trim() : ''
+  if (!id) return Promise.reject(new FindingError('invalid_finding', 'findingId is required'))
+  return withFindingLock(store, id, () => requestApprovalUnlocked(store, input, options))
 }
 
 /**
  * Enforce the high-severity confirmation gate (spec §2.5, D4).
  *
- * A `high`/`critical` finding may only reach `confirmed` with an `allowed`
+ * A `high`/`critical` finding may only reach `confirmed` with a live `allowed`
  * approval. Without one the transition is refused and the refusal carries a
- * `pending` request: {@link requestApproval} reuses an already open request so
- * repeated attempts point at the same record, and opens a fresh one when the
- * last decision was `denied`/`timeout` (neither counts as allowance).
+ * `pending` request: {@link requestApprovalUnlocked} reuses an already open
+ * request so repeated attempts point at the same record, and opens a fresh one
+ * when the last decision was `denied`/`timeout` (neither counts as allowance).
  * `medium`/`low`/`info` confirm directly.
  *
  * The lookup is by finding id, not task id: an approval row whose task id is
  * `null` (legacy finding without a task) must still be found, reused and later
  * honoured by the decision lifecycle.
+ *
+ * The caller holds the per-finding queue, so the request is reused/opened
+ * through {@link requestApprovalUnlocked} instead of re-entering the queue.
  * @param {object} store - kernel store.
  * @param {object} finding - the record that is about to be confirmed.
  * @returns {Promise<void>} resolves when the transition may proceed.
@@ -396,27 +449,35 @@ export async function requestApproval(store, { findingId, severity } = {}, { app
  */
 async function assertConfirmationAllowed(store, finding) {
   if (!APPROVAL_SEVERITIES.has(finding.severity)) return
-  // Fast path: `allowed` is terminal, so this read cannot admit a transition
-  // the serialized path would refuse; it also avoids re-entering the queue from
-  // `decideApproval` (which holds this finding's lock while it writes).
+  // Fast path: a live `allowed` is terminal, so this read cannot admit a
+  // transition the serialized path would refuse; it also avoids re-entering
+  // the queue from `decideApproval` (which holds this finding's lock while it
+  // writes).
   if (hasAllowedApproval(store, finding.id)) return
-  const request = await requestApproval(store, {
+  const request = await requestApprovalUnlocked(store, {
     findingId: finding.id,
     severity: finding.severity,
   })
   // A concurrent human decision may have granted the allowance while this call
   // waited for the queue; that is a pass, not another refusal.
-  if (request.status === 'allowed') return
+  if (request.status === 'allowed' && request.consumedAt == null) return
   throw new ApprovalRequired(request.id)
 }
 
 /**
- * Change one finding's business status. The nine statuses have no transition
- * rules (spec §2.3), so the vocabulary is the only gate here — except for
- * `confirmed`, which the severity gate above may refuse.
+ * Change one finding's business status **while the caller already holds the
+ * per-finding queue**.
  *
- * A legacy finding (node only) gets its business row written on this mutation,
- * which is the lazy migration of old data.
+ * `decideApproval` and the confirmation gate's own decision path hold that queue
+ * and must not re-enter it (that would deadlock), so they call this variant.
+ * Everything else uses {@link setFindingStatus}, which takes the queue itself.
+ *
+ * The nine statuses have no transition rules (spec §2.3), so the vocabulary is
+ * the only gate here — except for `confirmed`, which the severity gate above may
+ * refuse. A legacy finding (node only) gets its business row written on this
+ * mutation, which is the lazy migration of old data. Leaving `confirmed`
+ * consumes the finding's live allowances so they cannot release a later
+ * confirmation.
  * @param {object} store - kernel store.
  * @param {string} id - finding id.
  * @param {string} status - canonical business status.
@@ -426,7 +487,7 @@ async function assertConfirmationAllowed(store, finding) {
  *   throwing hook aborts the transition with the stored status untouched.
  * @returns {Promise<object>} persisted row.
  */
-export async function setFindingStatus(store, id, status, actor = 'human', options = {}) {
+export async function setFindingStatusUnlocked(store, id, status, actor = 'human', options = {}) {
   if (!isFindingStatus(status)) {
     throw new FindingError('invalid_status', `invalid finding status: ${status}`)
   }
@@ -444,6 +505,43 @@ export async function setFindingStatus(store, id, status, actor = 'human', optio
   // lets its own decision through instead of demanding approval for it.
   if (status === 'confirmed') await assertConfirmationAllowed(store, next)
   if (typeof options.beforeCommit === 'function') await options.beforeCommit({ current, next })
+  // A confirmation allowance covers exactly one confirmed period. Once the
+  // finding moves elsewhere the old `allowed` rows are retired, so a later
+  // `false_positive → confirmed` needs a fresh human decision instead of
+  // inheriting a stale one forever.
+  if (current.status === 'confirmed' && status !== 'confirmed') {
+    await consumeAllowedApprovals(store, id, `finding left confirmed for ${status}`)
+  }
   await store.putFindingRow(next)
   return next
+}
+
+/**
+ * Change one finding's business status. The nine statuses have no transition
+ * rules (spec §2.3), so the vocabulary is the only gate here — except for
+ * `confirmed`, which the severity gate above may refuse.
+ *
+ * A legacy finding (node only) gets its business row written on this mutation,
+ * which is the lazy migration of old data.
+ *
+ * The mutation runs on the store's per-finding queue, shared with the approval
+ * decision lifecycle and the retest write-back, so two read-modify-write cycles
+ * on the same finding cannot interleave (the loser would otherwise write a row
+ * based on a snapshot that is already stale).
+ * @param {object} store - kernel store.
+ * @param {string} id - finding id.
+ * @param {string} status - canonical business status.
+ * @param {string} [actor] - who changed it; defaults to `human`.
+ * @param {{beforeCommit?: (context: {current: object, next: object}) => unknown}} [options]
+ *   Awaited after the built-in confirmation gate and before the write, so a
+ *   throwing hook aborts the transition with the stored status untouched.
+ * @returns {Promise<object>} persisted row.
+ */
+export async function setFindingStatus(store, id, status, actor = 'human', options = {}) {
+  // Validate before queueing so an invalid status is rejected the same way for
+  // every caller (and not after waiting behind other work).
+  if (!isFindingStatus(status)) {
+    throw new FindingError('invalid_status', `invalid finding status: ${status}`)
+  }
+  return withFindingLock(store, id, () => setFindingStatusUnlocked(store, id, status, actor, options))
 }

@@ -130,18 +130,30 @@ function resolveAssets(ids, entities) {
 
 /**
  * Project the business layer plus its graph node into one export record.
+ *
+ * A legacy finding written before the business table existed has no persisted
+ * row; `listFindings` synthesizes one with the placeholder status `pending`,
+ * which must not make a finding the node already marks `confirmed` (old rows
+ * spell it `done`) disappear from the default report. Only a node that **no**
+ * business row claims gets that fallback — a node represented by a row keeps the
+ * row's handling status, so the same finding is not rendered twice as two
+ * different conclusions.
  * @param {object} row - `listFindings` row.
  * @param {object|null} node - matching graph node.
  * @param {Map<string, object>} entities - entity index for asset labels.
  * @param {string} taskId - fallback owner.
+ * @param {{legacyUnclaimed?: boolean}} [options] - the row is synthesized and no business row claims this node.
  * @returns {object} finding view.
  */
-function toFindingView(row, node, entities, taskId) {
+function toFindingView(row, node, entities, taskId, options = {}) {
   const payload = node?.payload ?? {}
   const assetIds = Array.isArray(row.assetIds) && row.assetIds.length > 0
     ? row.assetIds.map(String)
     : (Array.isArray(payload.entityIds) ? payload.entityIds.map(String) : [])
   const title = String(row.name || payload.title || payload.name || row.id)
+  const nodeState = node?.state ?? null
+  const legacyConfirmed = options.legacyUnclaimed === true
+    && normalizeObservationState(nodeState) === 'confirmed'
   return {
     id: row.id,
     nodeId: row.nodeId ?? node?.id ?? null,
@@ -149,14 +161,14 @@ function toFindingView(row, node, entities, taskId) {
     title,
     name: title,
     severity: row.severity ?? payload.severity ?? DEFAULT_SEVERITY,
-    status: row.status ?? 'pending',
+    status: legacyConfirmed ? 'confirmed' : (row.status ?? 'pending'),
     vulnclass: row.vulnclass ?? payload.vulnclass ?? null,
     summary: row.summary ?? payload.summary ?? '',
     evidence: row.evidence ?? payload.evidence ?? '',
     report: row.report ?? '',
     assetIds,
     assets: resolveAssets(assetIds, entities),
-    nodeState: node?.state ?? null,
+    nodeState,
     worker: row.worker ?? payload.worker ?? null,
     reportStale: row.reportStale === true,
     createdAt: row.createdAt ?? node?.createdAt ?? null,
@@ -180,16 +192,31 @@ export function findingViews(store, taskId) {
       .map((entity) => [entity.id, entity]),
   )
   const rows = listFindings(store, taskId)
+  // Which graph nodes a persisted business row already represents. A node
+  // without one is a legacy finding: its synthesized `pending` is a placeholder,
+  // not a handling decision, so the node's own state may supply the status.
+  const claimedNodes = new Set()
+  for (const row of rows) {
+    if (row.synthesized === true) continue
+    claimedNodes.add(String(row.nodeId ?? row.id))
+  }
   // A business row's `nodeId` is authoritative; standalone rows written before
   // the node id split still fall back to their own id.
-  return sortFindingViews(rows.map((row) => (
-    toFindingView(row, nodeById.get(row.nodeId ?? row.id) ?? null, entities, taskId)
-  )))
+  return sortFindingViews(rows.map((row) => {
+    const node = nodeById.get(row.nodeId ?? row.id) ?? null
+    const legacyUnclaimed = row.synthesized === true
+      && !claimedNodes.has(String(row.nodeId ?? row.id))
+    return toFindingView(row, node, entities, taskId, { legacyUnclaimed })
+  }))
 }
 
 /**
  * Findings that belong in the task report: business-confirmed statuses only,
  * unless `includeAll` opens it to every finding.
+ *
+ * A legacy confirmed node with no business row already arrives with status
+ * `confirmed` from {@link findingViews}, so it is included here without a second
+ * rule.
  * @param {object[]} views - finding views from {@link findingViews}.
  * @param {boolean} includeAll - whether handling-only statuses are included.
  * @returns {object[]} filtered views.
@@ -492,16 +519,17 @@ function escapeTableCell(value) {
 /**
  * Escape one CSV cell.
  *
- * A cell whose text starts with `=`, `+`, `-` or `@` is a spreadsheet formula
- * trigger, so it is prefixed with a single quote before quoting. This keeps
- * evidence such as `-2+3` or a title such as `=HYPERLINK(...)` inert when the
- * CSV is opened in Excel, LibreOffice, or Google Sheets.
+ * A cell whose text starts with `=`, `+`, `-`, `@`, TAB or CR is a spreadsheet
+ * formula trigger (TAB/CR are stripped by some importers before parsing), so it
+ * is prefixed with a single quote before quoting. This keeps evidence such as
+ * `-2+3`, a title such as `=HYPERLINK(...)`, or a TAB-prefixed payload inert
+ * when the CSV is opened in Excel, LibreOffice, or Google Sheets.
  * @param {unknown} value - cell value.
  * @returns {string} quoted, formula-neutralized cell.
  */
 function csvCell(value) {
   let text = String(value ?? '')
-  if (/^[=+\-@]/.test(text)) text = `'${text}`
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
   return `"${text.replace(/"/g, '""')}"`
 }
 

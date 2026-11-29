@@ -104,32 +104,38 @@ function parseJson(text, fallback) {
   }
 }
 
-function entityIndex(store, taskId) {
-  const index = new Map()
-  for (const entity of store.listEntities(taskId)) index.set(`${entity.kind}\u0000${entity.key}`, entity)
-  return index
-}
-
-async function upsertEntity(store, profile, taskId, spec, index) {
+/**
+ * Insert or merge one entity for one task.
+ *
+ * The existence check is a **fresh** `store.findEntity` inside the caller's
+ * `withEntityLock` job, never an index snapshot a worker built before waiting
+ * for the lock: two workers upserting the same `(kind, key)` would otherwise
+ * both miss each other and create two rows for one logical entity.
+ * @param {object} store - kernel store.
+ * @param {object|null} profile - active profile (key normalization).
+ * @param {string} taskId - owning task id.
+ * @param {object} spec - `{kind, key, attrs?}`.
+ * @returns {Promise<object|undefined>} stored entity.
+ */
+async function upsertEntity(store, profile, taskId, spec) {
   const kind = String(spec?.kind ?? 'file')
   const raw = String(spec?.key ?? '')
   if (raw === '') return undefined
   const normalize = profile?.normalizeKey ?? ((_kind, value) => String(value))
   const key = normalize(kind, raw)
-  const mapKey = `${kind}\u0000${key}`
-  const existing = index.get(mapKey)
+  // Authoritative read *inside* the lock: a stale pre-lock index may already be
+  // obsolete, and trusting it is exactly the duplicate-entity bug.
+  const existing = store.findEntity(taskId, kind, key)
   if (existing) {
     if (spec?.attrs && typeof spec.attrs === 'object') {
       const merged = { ...existing, attrs: { ...existing.attrs, ...spec.attrs }, updatedAt: nowIso() }
       await store.putEntity(merged)
-      index.set(mapKey, merged)
       return merged
     }
     return existing
   }
   const entity = buildEntity({ taskId, kind, key, attrs: spec?.attrs ?? {} })
   await store.putEntity(entity)
-  index.set(mapKey, entity)
   return entity
 }
 
@@ -415,10 +421,10 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         })
         const started = await engine.start(created.task.id, exec.agent)
         if (!started) {
-          const latest = store.getTask(created.task.id)
-          if (latest && !isTerminal(latest) && !latest.paused) {
-            await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })
-          }
+          // Targeted merge: a live reservation or a concurrent settle is kept.
+          await store.mutateTask(created.task.id, (latest) => (
+            isTerminal(latest) || latest.paused ? null : { queued: true, state: 'queued' }
+          ))
         }
 
         return dump({
@@ -447,7 +453,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         if (!task) return dump({ added: false, note: 'No exploration task in this session.' })
         if (task.sessionId !== exec.agent?.id) return dump({ added: false, note: 'Only the task session may add goals.' })
         const goal = await addGoalNode(store, task, args.text, 'user')
-        await store.putTask({ ...task, updatedAt: nowIso() })
+        await store.mutateTask(task.id, () => ({ updatedAt: nowIso() }))
         return dump({ added: true, goal: { id: goal.id, text: args.text } })
       },
     },
@@ -467,7 +473,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         if (task.sessionId !== exec.agent?.id) return dump({ added: false, note: 'Only the task session may add hints.' })
         const hint = buildNode({ taskId: task.id, kind: 'hint', state: 'open', payload: { text: args.text, source: 'user' } })
         await store.putNode(hint)
-        await store.putTask({ ...task, updatedAt: nowIso() })
+        await store.mutateTask(task.id, () => ({ updatedAt: nowIso() }))
         return dump({ added: true, hint: { id: hint.id, text: args.text } })
       },
     },
@@ -493,7 +499,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         const todo = Array.isArray(list)
           ? list.map((item) => String(item).trim()).filter(Boolean).slice(0, 50)
           : []
-        await store.putTask({ ...task, todo, updatedAt: nowIso() })
+        // Only the todo list is owned: a concurrent round/status write survives.
+        const updated = await store.mutateTask(task.id, () => ({ todo }))
+        if (!updated) return dump({ error: `unknown task ${args.taskId}` })
         return dump({ todo })
       },
     },
@@ -788,11 +796,10 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         if (isCommander(exec, task)) return dump({ recorded: false, error: 'worker-only tool' })
         if (intent.state !== 'running') return dump({ recorded: false, error: `intent is ${intent.state}, not running` })
         const profile = profiles[task.profile] ?? {}
-        const index = entityIndex(store, task.id)
         const specs = parseJson(args.entities, [])
         const entityIds = []
         for (const spec of Array.isArray(specs) ? specs : []) {
-          const entity = await withEntityLock(task.id, () => upsertEntity(store, profile, task.id, spec, index))
+          const entity = await withEntityLock(task.id, () => upsertEntity(store, profile, task.id, spec))
           if (entity) entityIds.push(entity.id)
         }
 
@@ -858,11 +865,10 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         }
         const summary = typeof args.summary === 'string' ? args.summary.trim() : ''
         const vulnclass = vulnclassOf(args.title)
-        const index = entityIndex(store, task.id)
         const specs = parseJson(args.entities, [])
         const entityIds = []
         for (const spec of Array.isArray(specs) ? specs : []) {
-          const entity = await withEntityLock(task.id, () => upsertEntity(store, profile, task.id, spec, index))
+          const entity = await withEntityLock(task.id, () => upsertEntity(store, profile, task.id, spec))
           if (entity) entityIds.push(entity.id)
         }
 
@@ -940,14 +946,13 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         if (!String(args.kind ?? '').trim()) return dump({ entity: null, error: 'kind must not be empty' })
         if (!String(args.key ?? '').trim()) return dump({ entity: null, error: 'key must not be empty' })
         const profile = profiles[task.profile] ?? {}
-        const index = entityIndex(store, task.id)
         const entity = await withEntityLock(
           task.id,
           () => upsertEntity(store, profile, task.id, {
             kind: args.kind,
             key: args.key,
             attrs: parseJson(args.attrs, {}),
-          }, index),
+            }),
         )
         if (entity && typeof args.intentId === 'string') {
           const intent = store.getNode(args.intentId)

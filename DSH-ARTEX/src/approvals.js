@@ -30,7 +30,12 @@
  * - once any decision takes effect, the finding's other open requests settle to
  *   `timeout` so they cannot be decided later against the new status.
  */
-import { getFinding, requestApproval, setFindingStatus, withFindingLock } from './findings.js'
+import {
+  getFinding,
+  requestApproval,
+  setFindingStatusUnlocked,
+  withFindingLock,
+} from './findings.js'
 import { nowIso } from './model.js'
 import { STATUS } from './status.js'
 
@@ -247,7 +252,9 @@ export async function decideApproval(store, id, decision, note = '') {
       }
       await store.putApprovalRow(decided)
       try {
-        await setFindingStatus(store, row.findingId, 'false_positive', 'approval')
+        // This job already holds the per-finding queue, so the unlocked
+        // variant is used to avoid re-entering it (a self-deadlock).
+        await setFindingStatusUnlocked(store, row.findingId, 'false_positive', 'approval')
       } catch {
         // The decision itself is recorded and the finding can be retried later;
         // `not_executed` stays truthful about the intercepted action.
@@ -297,7 +304,8 @@ export async function decideApproval(store, id, decision, note = '') {
     }
     await store.putApprovalRow(awaiting)
     try {
-      await setFindingStatus(store, row.findingId, 'confirmed', 'approval')
+      // Already inside the per-finding queue: use the unlocked variant.
+      await setFindingStatusUnlocked(store, row.findingId, 'confirmed', 'approval')
     } catch (error) {
       // The approval was granted but the finding write did not land: keep the
       // decision and report the execution layer truthfully. A finding that
