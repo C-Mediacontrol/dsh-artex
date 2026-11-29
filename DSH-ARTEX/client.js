@@ -22,6 +22,117 @@ window.__ModuleLoader__.load({
     const surface = 'var(--dsw-alias-surface-base, #ffffff)'
     const accent = 'var(--dsw-alias-accent, #4d8dff)'
 
+    // ── Status vocabulary ────────────────────────────────────────────────────
+    // Mirrors src/status.js (the Host is the single source of truth). This
+    // file is zero-dependency with no Tailwind, so each tone carries concrete
+    // CSS colors instead of utility classes; `rose` stays the only solid tone,
+    // reserved for critical severity.
+    const TONES = {
+      neutral: { bg: 'rgba(127,127,127,0.15)', text: 'var(--dsw-alias-text-secondary, #525252)', border: 'rgba(127,127,127,0.28)' },
+      blue: { bg: 'rgba(59,130,246,0.15)', text: '#2563eb', border: 'rgba(59,130,246,0.28)' },
+      green: { bg: 'rgba(34,197,94,0.15)', text: '#16a34a', border: 'rgba(34,197,94,0.28)' },
+      amber: { bg: 'rgba(245,158,11,0.15)', text: '#d97706', border: 'rgba(245,158,11,0.28)' },
+      red: { bg: 'rgba(239,68,68,0.15)', text: '#dc2626', border: 'rgba(239,68,68,0.28)' },
+      rose: { bg: '#f43f5e', text: '#ffffff', border: '#f43f5e' },
+      violet: { bg: 'rgba(139,92,246,0.15)', text: '#7c3aed', border: 'rgba(139,92,246,0.28)' },
+      slate: { bg: 'rgba(100,116,139,0.15)', text: '#475569', border: 'rgba(100,116,139,0.28)' },
+    }
+
+    /** Domain → value → [Chinese label, tone]; values are fixed by the spec. */
+    const CLIENT_STATUS = {
+      task: {
+        created: ['已创建', 'slate'], queued: ['排队中', 'amber'], running: ['运行中', 'blue'],
+        paused: ['已暂停', 'amber'], done: ['已完成', 'green'], failed: ['失败', 'red'], timeout: ['超时', 'red'],
+      },
+      intent: {
+        open: ['待领', 'slate'], running: ['执行中', 'blue'], paused: ['已暂停', 'amber'],
+        done: ['已完成', 'green'], blocked: ['执行出错', 'red'], exhausted: ['预算耗尽', 'violet'],
+        stopped: ['已停止', 'slate'], deleted: ['已删除', 'slate'],
+      },
+      goal: { open: ['进行中', 'blue'], met: ['已达成', 'green'], abandoned: ['已放弃', 'slate'] },
+      severity: { critical: ['严重', 'rose'], high: ['高危', 'red'], medium: ['中危', 'amber'], low: ['低危', 'blue'] },
+      finding: {
+        pending: ['待处理', 'amber'], in_progress: ['处理中', 'blue'], confirmed: ['已确认', 'red'],
+        triaged: ['已处理', 'green'], fixed: ['已修复', 'green'], false_positive: ['误报', 'slate'],
+        ignored: ['忽略', 'slate'], duplicate: ['重复', 'slate'], risk_accepted: ['风险接受', 'violet'],
+      },
+      approval: {
+        pending: ['待审批', 'amber'], allowed: ['已允许', 'green'], denied: ['已拒绝', 'red'], timeout: ['已超时', 'slate'],
+      },
+      execution: {
+        not_started: ['尚未执行', 'slate'], awaiting_result: ['等待结果', 'blue'],
+        not_executed: ['未执行', 'slate'], succeeded: ['执行成功', 'green'], failed: ['执行失败', 'red'], unknown: ['结果未知', 'amber'],
+      },
+      retest: {
+        pending: ['待执行', 'slate'], running: ['执行中', 'blue'], completed: ['已完成', 'green'],
+        failed: ['失败', 'red'], stopped: ['已停止', 'slate'],
+      },
+      // '' is a real state (no verdict saved yet), not an unknown fallback.
+      verdict: {
+        '': ['未保存', 'neutral'],
+        reproduced: ['仍可复现', 'red'], fixed: ['已修复', 'green'], inconclusive: ['无法确认', 'amber'],
+      },
+      fact: { confirmed: ['已确认', 'green'], dismissed: ['已否定', 'slate'], origin: ['起点', 'slate'] },
+      hint: { active: ['待采纳', 'violet'], consumed: ['已采纳', 'slate'] },
+      digest: { active: ['生效中', 'green'], superseded: ['已替代', 'slate'] },
+    }
+
+    /** Ten detail tabs; every tab is switchable, data for most lands later. */
+    const TABS = [
+      { id: 'sessions', label: '会话' },
+      { id: 'overview', label: '总览' },
+      { id: 'graph', label: '探索链路' },
+      { id: 'broadcast', label: '播报板' },
+      { id: 'findings', label: '发现' },
+      { id: 'retests', label: '复测' },
+      { id: 'assets', label: '测试资产' },
+      { id: 'coverage', label: '资产覆盖图' },
+      { id: 'approvals', label: '拦截审批' },
+      { id: 'report', label: '报告' },
+    ]
+
+    /** Chinese label for one domain value; unknown values echo themselves. */
+    function statusLabel(domain, value) {
+      return CLIENT_STATUS[domain]?.[value]?.[0] ?? String(value ?? '')
+    }
+
+    /** Tone name for one domain value; unknown values fall back to neutral. */
+    function statusTone(domain, value) {
+      return CLIENT_STATUS[domain]?.[value]?.[1] ?? 'neutral'
+    }
+
+    /**
+     * Domain-aware state badge: dot + Chinese label, tinted by tone.
+     * Unknown domains/values render the raw key with the neutral tone.
+     * @param {{domain: string, value: string}} props - status coordinates.
+     * @returns {object} badge element.
+     */
+    function StatusBadge(props) {
+      const { domain, value } = props
+      const tone = statusTone(domain, value)
+      const style = TONES[tone] ?? TONES.neutral
+      return h('span', {
+        title: `${domain}: ${value ?? ''}`,
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '6px',
+          borderRadius: '6px',
+          border: `1px solid ${style.border}`,
+          padding: '1px 8px',
+          fontSize: '11px',
+          fontWeight: 600,
+          lineHeight: '18px',
+          background: style.bg,
+          color: style.text,
+          whiteSpace: 'nowrap',
+          flexShrink: 0,
+        },
+      },
+      h('span', { style: { width: '6px', height: '6px', borderRadius: '50%', background: 'currentColor', flexShrink: 0 } }),
+      statusLabel(domain, value))
+    }
+
     const styles = {
       body: {
         height: '100%',
@@ -93,6 +204,29 @@ window.__ModuleLoader__.load({
       return { snap, error }
     }
 
+    /** One shared geometry for every header control, so baselines match. */
+    const CONTROL_BUTTON_STYLE = {
+      height: '28px',
+      padding: '0 10px',
+      borderRadius: '6px',
+      border: `1px solid ${line}`,
+      background: 'transparent',
+      color: ink,
+      fontSize: '12px',
+      lineHeight: '1',
+      boxSizing: 'border-box',
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      whiteSpace: 'nowrap',
+      flexShrink: 0,
+    }
+
+    /**
+     * Pause / resume / stop. Returns a fragment (no wrapper, no margins) so
+     * callers own placement; every caller puts them on a `alignItems:center`
+     * flex row next to 历史.
+     */
     function controlButtons(remote, sessionId, busy, setBusy, setError) {
       const run = async (cmd) => {
         setBusy(cmd)
@@ -114,21 +248,74 @@ window.__ModuleLoader__.load({
         disabled: busy !== '',
         onClick: () => { void run(cmd) },
         style: {
-          border: `1px solid ${line}`,
-          borderRadius: '6px',
-          padding: '3px 10px',
-          background: 'transparent',
-          color: ink,
-          cursor: busy === '' ? 'pointer' : 'default',
+          ...CONTROL_BUTTON_STYLE,
           opacity: busy === '' ? 1 : 0.5,
-          fontSize: '12px',
+          cursor: busy === '' ? 'pointer' : 'default',
         },
       }, busy === cmd ? '…' : label)
-      return h('div', { style: { display: 'flex', gap: '6px', marginBottom: '10px' } },
+      return h(React.Fragment, null,
         button('暂停', '/explore pause'),
         button('继续', '/explore resume'),
         button('停止', '/explore stop'),
       )
+    }
+
+    /**
+     * Header action cluster: pause / resume / stop plus 历史 in one flex row,
+     * all sharing the 28px control height (same top and bottom edge).
+     */
+    function headerControls(remote, sessionId, busy, setBusy, setError, onHistory) {
+      return h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 } },
+        controlButtons(remote, sessionId, busy, setBusy, setError),
+        h('button', {
+          key: 'history',
+          type: 'button',
+          title: '最近任务',
+          onClick: onHistory,
+          style: { ...CONTROL_BUTTON_STYLE, cursor: 'pointer' },
+        }, '历史'),
+      )
+    }
+
+    /** Tab pill: active tab lifts on the raised surface. */
+    function tabStyle(active) {
+      return {
+        height: '28px',
+        padding: '0 10px',
+        borderRadius: '6px',
+        border: `1px solid ${active ? line : 'transparent'}`,
+        background: active ? surface : 'transparent',
+        color: active ? ink : muted,
+        fontSize: '12px',
+        fontWeight: active ? 600 : 400,
+        lineHeight: '1',
+        boxSizing: 'border-box',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+        whiteSpace: 'nowrap',
+        flexShrink: 0,
+        cursor: 'pointer',
+        boxShadow: active ? '0 1px 2px rgba(0,0,0,0.16)' : 'none',
+      }
+    }
+
+    /** Count chip for the 拦截审批 tab. */
+    function pendingBadgeStyle() {
+      return {
+        minWidth: '16px',
+        height: '16px',
+        padding: '0 4px',
+        borderRadius: '999px',
+        background: '#e5484d',
+        color: '#ffffff',
+        fontSize: '10px',
+        fontWeight: 700,
+        lineHeight: '1',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+      }
     }
 
     /** Right-Sidebar body: the compact list panel. */
@@ -164,7 +351,8 @@ window.__ModuleLoader__.load({
             task.reportPath ? row('报告', task.reportPath) : null,
             task.stoppedReason ? row('结束原因', task.stoppedReason) : null,
           ),
-          controlButtons(props.remote, sessionId, busy, setBusy, setActionError),
+          h('div', { key: 'controls', style: { display: 'flex', gap: '6px', marginBottom: '10px' } },
+            controlButtons(props.remote, sessionId, busy, setBusy, setActionError)),
           actionError ? h('div', { key: 'actionError', style: { color: '#e5484d', marginBottom: '8px' } }, actionError) : null,
           h('div', { key: 'goals', style: styles.card },
             h('div', { style: styles.sectionTitle }, '目标'),
@@ -856,7 +1044,37 @@ window.__ModuleLoader__.load({
       }, label)
     }
 
-    /** Main-area view: compact header + the card graph. */
+    /** Pending-approval count for the 拦截审批 tab chip; absent data reads 0. */
+    function pendingApprovalsOf(snap) {
+      if (!snap) return 0
+      if (Number.isFinite(snap.pendingApprovals)) return Math.max(0, snap.pendingApprovals)
+      if (Array.isArray(snap.approvals)) {
+        return snap.approvals.filter((entry) => (entry?.status ?? entry?.state) === 'pending').length
+      }
+      const counts = snap.counts
+      if (counts && Number.isFinite(counts.pendingApprovals)) return Math.max(0, counts.pendingApprovals)
+      return 0
+    }
+
+    /** Uniform placeholder for a tab whose data lands in a later task. */
+    function TabPlaceholder(props) {
+      const { tab } = props
+      return h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '20px 16px 28px' } },
+        h('div', {
+          style: {
+            maxWidth: '520px',
+            border: `1px dashed ${line}`,
+            borderRadius: '10px',
+            padding: '18px 20px',
+            background: raised,
+          },
+        },
+        h('div', { style: { fontSize: '13px', fontWeight: 600, marginBottom: '6px' } }, tab.label),
+        h('div', { style: { color: muted } }, '该维度将在后续任务接入'),
+        ))
+    }
+
+    /** Main-area view: full-bleed detail header + switchable tab bodies. */
     function ExploreView(props) {
       const { sessionId } = props
       const { snap, error } = useSnapshot(sessionId)
@@ -864,6 +1082,7 @@ window.__ModuleLoader__.load({
       const [actionError, setActionError] = React.useState('')
       const [history, setHistory] = React.useState(null)
       const [showHistory, setShowHistory] = React.useState(false)
+      const [activeTab, setActiveTab] = React.useState('graph')
       const loadHistory = async () => {
         try {
           const response = await fetch('/dsh-explore/api/tasks?limit=20', { cache: 'no-store' })
@@ -886,46 +1105,98 @@ window.__ModuleLoader__.load({
       }
 
       const task = snap.task
+      const goals = Array.isArray(snap.goals) ? snap.goals : []
+      const metGoals = goals.filter((goal) => goal.state === 'met').length
+      const pendingApprovals = pendingApprovalsOf(snap)
+      const activeTabMeta = TABS.find((tab) => tab.id === activeTab) ?? TABS[0]
       return h('div', { style: { height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', color: ink, fontSize: '12px', boxSizing: 'border-box' } },
-        h('div', { style: { padding: '9px 14px 8px', borderBottom: `1px solid ${line}`, flexShrink: 0 } },
-          h('div', { style: { display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' } },
-            h('span', { style: { fontWeight: 600, fontSize: '13px' } }, task.state),
-            badge(task.profile),
-            h('span', { style: { color: muted } }, task.target),
-            h('span', { style: { marginLeft: 'auto', display: 'flex', gap: '12px', color: muted } },
-              h('span', null, `轮次 ${task.rounds}/${task.budget.maxRounds}`),
-              h('span', null, `意图 ${snap.counts.intents}/${task.budget.maxIntents}`),
-              h('span', null, `事实 ${snap.counts.facts}`),
-              h('span', null, `发现 ${snap.counts.findings}`),
-              h('span', null, `实体 ${snap.counts.entities}`),
-              h('span', null, `压缩 ${snap.counts.digests ?? 0}`),
-              h('span', null, `覆盖 ${snap.coverage.covered}/${snap.coverage.total} ${snap.coverage.unit}`),
-              task.stoppedReason ? h('span', null, task.stoppedReason) : null,
-            ),
+        // ── Full-bleed sticky detail header: identity, progress, tabs ──────
+        h('div', {
+          style: {
+            position: 'sticky',
+            top: 0,
+            zIndex: 10,
+            flexShrink: 0,
+            borderBottom: `1px solid ${line}`,
+            background: 'color-mix(in srgb, var(--dsw-alias-bg-base, Canvas) 95%, transparent)',
+            backdropFilter: 'blur(8px)',
+            padding: '10px 16px 0',
+          },
+        },
+        // Row 1 — target, task id, status, controls (all on one baseline).
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', minHeight: '32px' } },
+          h('span', {
+            title: task.target,
+            style: {
+              fontSize: '14px', fontWeight: 600, minWidth: 0, flexShrink: 1,
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            },
+          }, task.target),
+          h('span', {
+            title: task.id,
+            style: {
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '11px',
+              background: 'rgba(127,127,127,0.12)',
+              padding: '1px 6px',
+              borderRadius: '4px',
+              color: muted,
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+            },
+          }, task.id),
+          h(StatusBadge, { domain: 'task', value: task.displayStatus ?? task.state }),
+          h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 } },
+            headerControls(props.remote, sessionId, busy, setBusy, setActionError, () => { void loadHistory() }),
           ),
-          h('div', { style: { marginTop: '6px', display: 'flex', alignItems: 'center', gap: '8px' } },
-            controlButtons(props.remote, sessionId, busy, setBusy, setActionError),
-            h('button', {
-              type: 'button',
-              onClick: () => { void loadHistory() },
-              style: {
-                border: `1px solid ${line}`,
-                borderRadius: '6px',
-                padding: '3px 10px',
-                background: 'transparent',
-                color: ink,
-                cursor: 'pointer',
-                fontSize: '12px',
-              },
-            }, '历史'),
-            actionError ? h('span', { style: { color: '#e5484d' } }, actionError) : null,
-            task.reportPath ? h('span', { style: { color: muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, '报告：' + task.reportPath) : null,
-          ),
+        ),
+        // Row 2 — goal progress and the run ledger.
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap',
+            padding: '4px 0', color: muted, fontSize: '11px',
+          },
+        },
+          h('span', { style: { color: ink, fontWeight: 600 } }, `目标 ${metGoals}/${goals.length}`),
+          h('span', null, `轮次 ${task.rounds}/${task.budget.maxRounds}`),
+          h('span', null, `意图 ${snap.counts.intents}/${task.budget.maxIntents}`),
+          h('span', null, `事实 ${snap.counts.facts}`),
+          h('span', null, `发现 ${snap.counts.findings}`),
+          h('span', null, `覆盖 ${snap.coverage.covered}/${snap.coverage.total} ${snap.coverage.unit}`),
+          task.reportPath
+            ? h('span', { title: task.reportPath, style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, '报告：' + task.reportPath)
+            : null,
+          task.stoppedReason ? h('span', null, task.stoppedReason) : null,
+          actionError ? h('span', { style: { color: '#e5484d' } }, actionError) : null,
+        ),
+        // Row 3 — ten horizontally scrollable tabs.
+        h('div', {
+          role: 'tablist',
+          style: {
+            display: 'flex', alignItems: 'center', gap: '4px', height: '32px',
+            overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'thin',
+          },
+        },
+          TABS.map((tab) => h('button', {
+            key: tab.id,
+            type: 'button',
+            role: 'tab',
+            title: tab.label,
+            'aria-selected': activeTab === tab.id,
+            onClick: () => setActiveTab(tab.id),
+            style: tabStyle(activeTab === tab.id),
+          },
+          tab.label,
+          tab.id === 'approvals' && pendingApprovals > 0
+            ? h('span', { key: 'pending', style: pendingBadgeStyle() }, pendingApprovals > 99 ? '99+' : String(pendingApprovals))
+            : null)),
+        ),
         ),
         showHistory
           ? h('div', {
             style: {
-              position: 'absolute', top: '52px', right: '12px', width: '460px', maxHeight: '60%',
+              position: 'absolute', top: '104px', right: '12px', width: 'min(460px, calc(100% - 24px))',
+              maxHeight: 'calc(100% - 132px)',
               overflow: 'auto', background: surface, border: `1px solid ${line}`, borderRadius: '8px',
               boxShadow: '0 8px 24px rgba(0,0,0,0.18)', padding: '8px 10px', zIndex: 20,
             },
@@ -935,12 +1206,12 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               onClick: () => setShowHistory(false),
-              style: { border: `1px solid ${line}`, borderRadius: '6px', background: 'transparent', color: ink, cursor: 'pointer', fontSize: '11px', padding: '1px 8px' },
+              style: { border: `1px solid ${line}`, borderRadius: '6px', background: 'transparent', color: ink, cursor: 'pointer', fontSize: '11px', padding: '2px 8px' },
             }, '关闭')),
           (history ?? []).map((entry) => h('div', { key: entry.id, style: { padding: '6px 0', borderTop: `1px dashed ${line}` } },
-            h('div', { style: { display: 'flex', alignItems: 'baseline', gap: '8px' } },
-              h('span', { style: { fontWeight: 600 } }, entry.state),
-              h('span', { style: { color: muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.target)),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+              h(StatusBadge, { domain: 'task', value: entry.displayStatus ?? entry.state }),
+              h('span', { style: { color: muted, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.target)),
             h('div', { style: { color: muted, fontSize: '11px' } },
               `轮次 ${entry.rounds} · 发现 ${entry.findings ?? 0} · ${new Date(entry.updatedAt).toLocaleString()}`),
             entry.reportPath
@@ -950,11 +1221,23 @@ window.__ModuleLoader__.load({
           (history ?? []).length === 0 ? h('div', { style: { color: muted, padding: '6px 0' } }, '暂无历史任务') : null,
           )
           : null,
-        h(GraphView, {
-          graph: snap.graph ?? { nodes: [], edges: [] },
-          taskId: task.id,
-          truncated: Boolean(snap.graph?.truncated),
-        }),
+        // Body: the graph stays mounted (display-toggled) so pan, zoom and
+        // dragged card offsets survive tab switches. Other tabs are shells.
+        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+          h('div', {
+            style: {
+              flex: 1, minHeight: 0, flexDirection: 'column',
+              display: activeTab === 'graph' ? 'flex' : 'none',
+            },
+          },
+          h(GraphView, {
+            graph: snap.graph ?? { nodes: [], edges: [] },
+            taskId: task.id,
+            truncated: Boolean(snap.graph?.truncated),
+          }),
+          ),
+          activeTab === 'graph' ? null : h(TabPlaceholder, { key: activeTab, tab: activeTabMeta }),
+        ),
       )
     }
 
