@@ -19,7 +19,7 @@ import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 
 /** Maximum scope rows one task may register; keeps a huge tree bounded. */
-export const SCOPE_LIMIT = 2000
+export const SCOPE_LIMIT = 300
 
 /** Directory names that are never walked (VCS, dependencies, build output). */
 export const IGNORED_DIRECTORIES = Object.freeze(['.git', 'node_modules', 'dist', 'build'])

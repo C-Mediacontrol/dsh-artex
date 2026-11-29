@@ -493,10 +493,10 @@ test('taskCoverage / coverageGraph：无任务时返回空口径而不抛错', a
 
 // ── profile.scopeFor + createTask 自动登记 scope/实体 ───────────────────────
 
-test('profile.scopeFor：递归列文件、忽略 .git/node_modules/dist/build、相对 key 用 /、上限 2000', async () => {
+test('profile.scopeFor：递归列文件、忽略 .git/node_modules/dist/build、相对 key 用 /、上限 300', async () => {
   const root = await makeTargetFixture()
   try {
-    assert.equal(SCOPE_LIMIT, 2000)
+    assert.equal(SCOPE_LIMIT, 300)
     const scope = await codeAuditProfile.scopeFor(root)
     assert.deepEqual(scope, [
       { kind: 'file', key: 'README.md' },
