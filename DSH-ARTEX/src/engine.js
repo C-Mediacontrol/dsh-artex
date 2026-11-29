@@ -66,6 +66,9 @@ export function createEngine(state) {
         if (runs.get(taskId) === run) runs.delete(taskId)
         throw error
       }
+      // Resume reopens the claims an explicit pause parked. Best effort: a
+      // storage hiccup must not strand an otherwise valid run.
+      await reopenPausedIntents(store, taskId).catch(() => {})
       loop(state, run)
         .catch((error) => fail(state, run, error))
         // Only remove this exact run: a zombie's late settle must not delete
@@ -100,9 +103,10 @@ export function createEngine(state) {
       const task = store.getTask(taskId)
       if (!task) return null
       for (const node of store.listNodes(taskId)) {
-        if (node.kind === 'intent' && node.state === 'running') {
-          await store.putNode({ ...node, state: 'queued', updatedAt: nowIso() })
-        }
+        if (node.kind !== 'intent' || node.state !== 'running') continue
+        await store.compareAndSetIntent(node.id, 'running', 'paused', {
+          payload: { note: 'task paused', pausedAt: nowIso() },
+        })
       }
       const updated = {
         ...task,
@@ -140,6 +144,23 @@ export function createEngine(state) {
   return { start, stop, running, pause, finalize, shutdown }
 }
 
+/**
+ * Reopen claims parked by an explicit pause. `running` claims are paused while
+ * the task is paused (they may have been interrupted mid-flight); starting the
+ * task again makes them claimable instead of leaving them stranded.
+ * @param {object} store - kernel store.
+ * @param {string} taskId - task id.
+ * @returns {Promise<void>} completion.
+ */
+async function reopenPausedIntents(store, taskId) {
+  for (const node of store.listNodes(taskId)) {
+    if (node.kind !== 'intent' || node.state !== 'paused') continue
+    await store.compareAndSetIntent(node.id, 'paused', 'open', {
+      payload: { note: 'task resumed', resumedAt: nowIso() },
+    })
+  }
+}
+
 async function loop(state, run) {
   const store = await state.storePromise
   const initial = store.getTask(run.taskId)
@@ -165,16 +186,18 @@ async function loop(state, run) {
       return
     }
 
-    const queued = store.listNodes(task.id)
-      .filter((node) => node.kind === 'intent' && node.state === 'queued')
+    // Only `open` claims are dispatchable. Reads normalize legacy `queued`
+    // rows to `open`, so an old frontier still drains without a bulk rewrite.
+    const frontier = store.listNodes(task.id)
+      .filter((node) => node.kind === 'intent' && node.state === 'open')
       .sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)))
     const limit = Math.max(1, Math.min(16, task.budget.workers || 1))
-    while (run.workers.size < limit && queued.length > 0) {
-      const intent = queued.shift()
+    while (run.workers.size < limit && frontier.length > 0) {
+      const intent = frontier.shift()
       dispatchWorker(state, store, run, task, intent)
     }
     if (run.workers.size > 0) {
-      await Promise.race([...run.workers, delay(HEARTBEAT_MS)])
+      await waitForWorkers(run.workers)
       continue
     }
 
@@ -219,31 +242,41 @@ async function loop(state, run) {
 }
 
 /**
- * Spawn one worker for a queued intent, as a direct child of the task session.
+ * Spawn one worker for an open intent, as a direct child of the task session.
+ * Claiming goes through the store's compare-and-set, so two dispatchers (or a
+ * stale frontier snapshot) cannot both own the same intent.
  * @param {object} state - plugin state.
  * @param {object} store - kernel store.
  * @param {object} run - engine run.
  * @param {object} task - task record.
- * @param {object} intent - queued intent.
+ * @param {object} intent - open intent.
  * @returns {void}
  */
 function dispatchWorker(state, store, run, task, intent) {
   const profile = state.profiles[task.profile] ?? {}
-  const claimed = {
-    ...intent,
-    state: 'running',
-    payload: { ...intent.payload, claimedBy: run.taskId, heartbeatAt: nowIso() },
-    updatedAt: nowIso(),
-  }
   const job = (async () => {
+    let claimed
     try {
-      await store.putNode(claimed)
+      claimed = await store.compareAndSetIntent(intent.id, 'open', 'running', {
+        payload: { claimedBy: run.taskId, heartbeatAt: nowIso() },
+      })
+    } catch {
+      // A failed claim write leaves the intent open for the next round.
+      return
+    }
+    // Another dispatcher won the race; it owns the intent and its outcome.
+    if (!claimed) return
+    const current = store.getNode(intent.id) ?? intent
+    // The composed signal carries whichever deadline fired first, so a worker
+    // timeout is still recognizable when the host surfaces it as an AbortError.
+    const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
+
+    try {
       await recordActivity(store, task.id, 'worker', `dispatch ${intent.id}`, intent.id)
-      const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
       const activation = await state.ctx.subagents.startActivation({
         provider: 'spawn',
         label: 'explore-worker',
-        prompt: [{ type: 'text', text: workerPrompt(profile, task, claimed) }],
+        prompt: [{ type: 'text', text: workerPrompt(profile, task, current) }],
         parent: run.agent,
         signal,
         delivery: 'caller',
@@ -251,26 +284,23 @@ function dispatchWorker(state, store, run, task, intent) {
       })
       await activation.result
       await recordActivity(store, task.id, 'worker', `finished ${intent.id}`, intent.id)
-      const settled = store.getNode(intent.id)
-      if (settled && settled.state === 'running') {
-        await store.putNode({
-          ...settled,
-          state: 'failed',
-          payload: { ...settled.payload, note: 'worker finished without finish_work' },
-          updatedAt: nowIso(),
-        })
-      }
+      // A stop/pause/finish sweep owns the claim's state; do not turn a late
+      // completion into a worker verdict after the task settled.
+      if (run.controller.signal.aborted) return
+      // A worker that settles without finish_work produced no usable result.
+      await settleIntent(store, intent.id, 'blocked', 'worker finished without finish_work').catch(() => {})
     } catch (error) {
       await recordActivity(store, task.id, 'worker', `failed ${intent.id}: ${error?.message ?? error}`, intent.id)
-      const failed = store.getNode(intent.id)
-      if (failed && failed.state === 'running') {
-        await store.putNode({
-          ...failed,
-          state: 'failed',
-          payload: { ...failed.payload, note: `worker error: ${error?.message ?? error}` },
-          updatedAt: nowIso(),
-        })
-      }
+      // Pause/stop/shutdown/task-finish own the state of an aborted run; this
+      // job must not overwrite it with a worker verdict.
+      if (run.controller.signal.aborted) return
+      const timedOut = error?.name === 'TimeoutError' || signal.reason?.name === 'TimeoutError'
+      await settleIntent(
+        store,
+        intent.id,
+        timedOut ? 'exhausted' : 'blocked',
+        timedOut ? 'worker timed out' : `worker error: ${error?.message ?? error}`,
+      ).catch(() => {})
     }
   })()
   let tracked
@@ -278,8 +308,38 @@ function dispatchWorker(state, store, run, task, intent) {
   run.workers.add(tracked)
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+/**
+ * Settle a still-running claim with a CAS, so a worker that finished through
+ * `explore_finish_work` (or an engine finish sweep) is never overwritten.
+ * @param {object} store - kernel store.
+ * @param {string} intentId - intent node id.
+ * @param {string} next - canonical next state.
+ * @param {string} note - short reason stored on the payload.
+ * @returns {Promise<boolean>} true when this caller moved the claim.
+ */
+async function settleIntent(store, intentId, next, note) {
+  return store.compareAndSetIntent(intentId, 'running', next, {
+    payload: { note, settledAt: nowIso() },
+  })
+}
+
+/**
+ * Wait until one worker settles, waking at the heartbeat interval so task
+ * state (pause/stop/terminal) is re-read even while a worker hangs. The timer
+ * is cleared on settle so a finished run leaves no pending handle behind.
+ * @param {Set<Promise<unknown>>} workers - tracked worker jobs.
+ * @returns {Promise<void>} completion when a worker settles or the heartbeat fires.
+ */
+async function waitForWorkers(workers) {
+  let timer
+  const heartbeat = new Promise((resolve) => {
+    timer = setTimeout(resolve, HEARTBEAT_MS)
+  })
+  try {
+    await Promise.race([...workers, heartbeat])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -418,26 +478,15 @@ async function finish(state, store, task, nextState, reason, agent, { force = fa
   task = latest
   const status = nextState === 'failed' || nextState === 'timeout' ? nextState : 'done'
 
-  // Any claim still open when the task settles must not linger: running claims
-  // fail/stop, and planned-but-never-dispatched intents stop with the task.
-  const runningState = status === 'done' ? 'failed' : 'stopped'
+  // Any unsettled claim stops with the task: dispatched, planned or parked by
+  // a pause. The CAS keeps a worker that settled first (done/blocked/...).
   for (const node of store.listNodes(task.id)) {
     if (node.kind !== 'intent') continue
-    if (node.state === 'running') {
-      await store.putNode({
-        ...node,
-        state: runningState,
-        payload: { ...node.payload, note: `task ${status}: ${reason}` },
-        updatedAt: nowIso(),
-      })
-    } else if (node.state === 'queued') {
-      await store.putNode({
-        ...node,
-        state: 'stopped',
-        payload: { ...node.payload, note: `task ${status} before dispatch: ${reason}` },
-        updatedAt: nowIso(),
-      })
-    }
+    if (node.state !== 'open' && node.state !== 'running' && node.state !== 'paused') continue
+    const where = node.state === 'open' ? ' before dispatch' : ''
+    await store.compareAndSetIntent(node.id, node.state, 'stopped', {
+      payload: { note: `task ${status}${where}: ${reason}` },
+    }).catch(() => {})
   }
 
   let updated = {

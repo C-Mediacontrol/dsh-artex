@@ -108,6 +108,6 @@ export function workerPrompt(profile, task, intent) {
     '- 发现缺陷调用 explore_record_finding，带 severity 与 evidence。',
     `- 发现的覆盖单位（kind="${unit}"）用 explore_upsert_entity 登记：taskId、intentId 原样传，`
       + 'key 用**相对目标目录**的路径，不要混用绝对路径、盘符或带目标前缀的路径（同一文件只能有一个 key）。',
-    `- 结束时必须调用 explore_finish_work，intentId="${intent.id}"，outcome=done 或 failed。`,
+    `- 结束时必须调用 explore_finish_work，intentId="${intent.id}"，outcome=done 或 blocked。`,
   ].join('\n')
 }

@@ -7,6 +7,44 @@ export const NODE_KINDS = ['goal', 'intent', 'fact', 'finding', 'hint', 'digest'
 export const RELATIONS = ['spawns', 'derived_from', 'yields', 'proves', 'anchors', 'covers']
 
 /**
+ * Canonical intent lifecycle, fixed by spec §2.2 (D9). Every write path uses
+ * these values; there is no `queued` or `failed` intent state.
+ */
+export const INTENT_STATES = Object.freeze([
+  'open', 'running', 'paused', 'done', 'blocked', 'exhausted', 'stopped', 'deleted',
+])
+
+/**
+ * Legacy intent spellings folded onto the canonical vocabulary at read time.
+ * `queued` predates the eight-state model; `failed` was the old worker-error
+ * state before `blocked` existed. Nothing is rewritten in bulk.
+ */
+const LEGACY_INTENT_STATES = Object.freeze({ queued: 'open', failed: 'blocked' })
+
+/**
+ * Map one stored intent state onto the canonical vocabulary.
+ * @param {unknown} state - state read from storage.
+ * @returns {unknown} canonical state, or the input when it is not a legacy alias.
+ */
+export function normalizeIntentState(state) {
+  return LEGACY_INTENT_STATES[state] ?? state
+}
+
+/**
+ * Read-time adapter for exploration nodes, mirroring `normalizeTask`: only
+ * legacy intent states are folded, nothing is written back. Rows that already
+ * use a canonical state are returned unchanged (same object).
+ * @param {object|null|undefined} node - stored node record.
+ * @returns {object|null|undefined} normalized node, or the input when absent.
+ */
+export function normalizeNode(node) {
+  if (!node || typeof node !== 'object' || node.kind !== 'intent') return node
+  const state = normalizeIntentState(node.state)
+  if (state === node.state) return node
+  return { ...node, state }
+}
+
+/**
  * Mint a stable record id.
  * @param {string} prefix - short kind prefix such as `task` or `node`.
  * @returns {string} unique id.

@@ -1,12 +1,58 @@
 /** Shared task creation and revival used by the command, routes and engine. */
-import { buildNode, buildTask, nowIso } from './model.js'
+import { buildNode, buildTask, newId, nowIso } from './model.js'
 import { isTerminal } from './task-status.js'
 
 /**
- * Create one task with its initial goals and hints.
+ * Find a task's origin root fact, if the task was created with one.
+ * Tasks written before the origin node existed simply have none; they are
+ * never backfilled in bulk.
  * @param {object} store - kernel store.
- * @param {object} spec - sessionId, cwd, target, profileId, goals, hints, budget.
- * @returns {Promise<{task: object, goals: Array<{id: string, text: string}>, hints: string[]}>} creation result.
+ * @param {string} taskId - task id.
+ * @returns {object|null} origin fact node or null.
+ */
+export function originOf(store, taskId) {
+  return store
+    .listNodes(taskId)
+    .find((node) => node.kind === 'fact' && node.state === 'origin') ?? null
+}
+
+/**
+ * Add one goal and, when the task has an origin root, link
+ * `origin --spawns--> goal` so the broadcast board shows where it came from.
+ * @param {object} store - kernel store.
+ * @param {object} task - task record.
+ * @param {string} text - goal statement.
+ * @param {string} [source] - user or system.
+ * @param {object|null} [origin] - known origin node; looked up when omitted.
+ * @returns {Promise<object>} created goal node.
+ */
+export async function addGoalNode(store, task, text, source = 'user', origin) {
+  const goal = buildNode({
+    taskId: task.id,
+    kind: 'goal',
+    state: 'open',
+    payload: { text, source },
+  })
+  await store.putNode(goal)
+  const parent = origin === undefined ? originOf(store, task.id) : origin
+  if (parent) {
+    await store.putEdge({
+      id: newId('edge'),
+      taskId: task.id,
+      from: parent.id,
+      to: goal.id,
+      relation: 'spawns',
+      createdAt: nowIso(),
+    })
+  }
+  return goal
+}
+
+/**
+ * Create one task with its origin root, initial goals, hints and spawns edges.
+ * @param {object} store - kernel store.
+ * @param {object} spec - sessionId, cwd, target, description, profileId, goals, hints, budget.
+ * @returns {Promise<{task: object, goals: Array<{id: string, text: string}>, hints: string[], origin: object}>} creation result.
  */
 export async function createTask(store, spec) {
   const task = buildTask({
@@ -21,15 +67,19 @@ export async function createTask(store, spec) {
   })
   await store.putTask(task)
 
+  // Every task gets exactly one root fact (spec §2.2/D10). The summary falls
+  // back to the target when no description was supplied.
+  const origin = buildNode({
+    taskId: task.id,
+    kind: 'fact',
+    state: 'origin',
+    payload: { summary: task.description || task.target },
+  })
+  await store.putNode(origin)
+
   const goals = []
   for (const text of spec.goals ?? []) {
-    const goal = buildNode({
-      taskId: task.id,
-      kind: 'goal',
-      state: 'open',
-      payload: { text, source: spec.source ?? 'user' },
-    })
-    await store.putNode(goal)
+    const goal = await addGoalNode(store, task, text, spec.source ?? 'user', origin)
     goals.push({ id: goal.id, text })
   }
 
@@ -43,7 +93,7 @@ export async function createTask(store, spec) {
     }))
   }
 
-  return { task, goals, hints }
+  return { task, goals, hints, origin }
 }
 
 /**

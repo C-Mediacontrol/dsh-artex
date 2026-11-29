@@ -3,9 +3,9 @@ import { openStore } from './store.js'
 import { createEngine } from './engine.js'
 import { registerTools } from './tools.js'
 import { registerCommands, userMessage } from './commands.js'
-import { reviveTask } from './taskops.js'
+import { addGoalNode, reviveTask } from './taskops.js'
 import { snapshotOf } from './snapshot.js'
-import { buildEntity, buildNode, nowIso } from './model.js'
+import { buildEntity, nowIso } from './model.js'
 import { isTerminal } from './task-status.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
@@ -130,16 +130,18 @@ export function apply(ctx, config) {
 
   // Restart reconciliation: a task that was live when the host stopped cannot
   // keep a derived `running` status (the engine run table is empty), so it is
-  // paused at `created` and any claim still marked `running` returns to
-  // `queued` for the next `/explore resume`.
+  // paused at `created` and any claim still marked `running` is paused with it.
+  // `/explore resume` reopens paused intents to `open` through engine.start.
   state.storePromise.then(async (store) => {
     let paused = 0
     for (const task of store.listTasks()) {
       let changed = false
       for (const node of store.listNodes(task.id)) {
         if (node.kind === 'intent' && node.state === 'running') {
-          await store.putNode({ ...node, state: 'queued', updatedAt: nowIso() })
-          changed = true
+          const won = await store.compareAndSetIntent(node.id, 'running', 'paused', {
+            payload: { note: 'interrupted by restart' },
+          })
+          if (won) changed = true
         }
       }
       const wasLive = task.state === 'running' || task.state === 'paused' || task.state === 'interrupted'
@@ -559,13 +561,7 @@ async function applyGoalAction(state, store, body) {
 
   if (!text) throw httpError(400, 'text is required')
   if (action === 'add') {
-    goal = buildNode({
-      taskId: task.id,
-      kind: 'goal',
-      state: 'open',
-      payload: { text, source: 'user' },
-    })
-    await store.putNode(goal)
+    goal = await addGoalNode(store, task, text, 'user')
   } else {
     goal = {
       ...goal,

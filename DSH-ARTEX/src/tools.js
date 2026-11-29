@@ -1,11 +1,8 @@
 /** Model-facing kernel tools: five-node exploration graph, domain-neutral. */
 import { buildEntity, buildNode, clampInt, newId, nowIso } from './model.js'
-import { workerPrompt } from './prompts.js'
-import { createTask } from './taskops.js'
+import { addGoalNode, createTask } from './taskops.js'
 import { isTerminal } from './task-status.js'
 
-/** In-process claim guard: one worker activation per (task, intent). */
-const claimedIntents = new Set()
 /** Per-task entity write queue so concurrent workers cannot duplicate one key. */
 const entityQueues = new Map()
 
@@ -80,19 +77,6 @@ function textOutput() {
 
 function dump(value) {
   return JSON.stringify(value, null, 2)
-}
-
-function textOf(output) {
-  if (!Array.isArray(output)) return ''
-  return output
-    .filter((block) => block && block.type === 'text')
-    .map((block) => block.text)
-    .join('\n')
-}
-
-function truncate(text, max = 4000) {
-  const value = String(text ?? '')
-  return value.length > max ? `${value.slice(0, max)}\n…[truncated]` : value
 }
 
 function parseJson(text, fallback) {
@@ -207,7 +191,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       parameters: objectSchema({
         taskId: str('Task id; omit to use the task bound to the calling session.'),
         kind: str('Filter by node kind: goal, intent, fact, finding or hint.'),
-        state: str('Filter by state, such as open, queued, running, done or failed.'),
+        state: str('Filter by state, such as open, running, paused, done, blocked or exhausted.'),
         offset: num('Zero-based offset; default 0.'),
         limit: num('Page size; default 20, maximum 100.'),
         includeCovered: bool('Include members folded into a digest; default false.'),
@@ -419,8 +403,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         const task = store.taskForSession(exec.agent?.id)
         if (!task) return dump({ added: false, note: 'No exploration task in this session.' })
         if (task.sessionId !== exec.agent?.id) return dump({ added: false, note: 'Only the task session may add goals.' })
-        const goal = buildNode({ taskId: task.id, kind: 'goal', state: 'open', payload: { text: args.text, source: 'user' } })
-        await store.putNode(goal)
+        const goal = await addGoalNode(store, task, args.text, 'user')
         await store.putTask({ ...task, updatedAt: nowIso() })
         return dump({ added: true, goal: { id: goal.id, text: args.text } })
       },
@@ -496,7 +479,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
           const node = buildNode({
             taskId: task.id,
             kind: 'intent',
-            state: 'queued',
+            state: 'open',
             payload: {
               summary: item.summary,
               entityIds: Array.isArray(item.entityIds) ? item.entityIds : [],
@@ -556,75 +539,10 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       }, ['taskId', 'intentId']),
       output: textOutput(),
       isConcurrencySafe: () => true,
-      async execute(args, exec) {
+      async execute() {
+        // Kept only so old prompts that still call it get a clear answer. The
+        // engine owns claiming (CAS open → running); this tool never claims.
         return dump({ ran: false, error: 'workers are dispatched by the engine; create intents and end this round' })
-        const store = await storePromise
-        const task = store.getTask(args.taskId)
-        const intent = store.getNode(args.intentId)
-        if (!task || !intent || intent.kind !== 'intent' || intent.taskId !== task.id) {
-          return dump({ ran: false, error: 'unknown task or intent' })
-        }
-        if (exec.agent?.id === task.sessionId) return dump({ ran: false, error: 'planner-only tool' })
-        if (!exec.agent) return dump({ ran: false, error: 'no calling agent' })
-        if (intent.state !== 'queued') return dump({ ran: false, error: `intent state is ${intent.state}` })
-
-        const claimKey = `${task.id}:${intent.id}`
-        if (claimedIntents.has(claimKey)) return dump({ ran: false, error: 'intent is already running' })
-        claimedIntents.add(claimKey)
-        try {
-        const claimed = { ...intent, state: 'running', updatedAt: nowIso() }
-        await store.putNode(claimed)
-
-        const profile = profiles[task.profile] ?? {}
-        let report = ''
-        try {
-          const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(15 * 60 * 1000)])
-          const activation = await ctx.subagents.startActivation({
-            provider: 'spawn',
-            label: 'explore-worker',
-            prompt: [{ type: 'text', text: workerPrompt(profile, task, claimed) }],
-            parent: exec.agent,
-            signal,
-            delivery: 'caller',
-            maxDepth: 4,
-          })
-          const result = await activation.result
-          report = textOf(result?.output)
-        } catch (error) {
-          const failed = store.getNode(intent.id)
-          if (failed && failed.state === 'running') {
-            await store.putNode({
-              ...failed,
-              state: 'failed',
-              payload: { ...failed.payload, note: `worker error: ${error?.message ?? error}` },
-              updatedAt: nowIso(),
-            })
-          }
-          return dump({ ran: false, error: String(error?.message ?? error) })
-        }
-
-        const settled = store.getNode(intent.id)
-        if (settled && settled.state === 'running') {
-          await store.putNode({
-            ...settled,
-            state: 'failed',
-            payload: { ...settled.payload, note: 'worker settled without finish_work' },
-            updatedAt: nowIso(),
-          })
-        }
-        const final = store.getNode(intent.id)
-        const nodes = store.listNodes(task.id)
-        return dump({
-          ran: true,
-          intentId: intent.id,
-          state: final?.state ?? 'unknown',
-          facts: nodes.filter((node) => node.kind === 'fact' && node.ownerIntentId === intent.id).length,
-          findings: nodes.filter((node) => node.kind === 'finding' && node.ownerIntentId === intent.id).length,
-          report: truncate(report),
-        })
-        } finally {
-          claimedIntents.delete(claimKey)
-        }
       },
     },
 
@@ -692,7 +610,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
     // ── worker tools ────────────────────────────────────────────────────
     {
       name: 'explore_claim_intent',
-      description: 'Worker-only: claim the next queued intent for this task.',
+      description: 'Deprecated: the engine claims open intents with a compare-and-set; this tool is a placeholder.',
       parameters: objectSchema({ taskId: str('Task id.') }, ['taskId']),
       output: textOutput(),
       async execute() {
@@ -736,7 +654,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         const node = buildNode({
           taskId: task.id,
           kind: 'fact',
-          state: 'done',
+          // Worker-written facts are confirmed observations (spec §2.2); the
+          // task root uses the separate `origin` state.
+          state: 'confirmed',
           ownerIntentId: intent.id,
           payload: {
             summary: args.summary,
@@ -867,7 +787,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       description: 'Worker-only: finish the claimed intent with its outcome.',
       parameters: objectSchema({
         intentId: str('Intent node id.'),
-        outcome: str('done or failed.'),
+        outcome: str('done or blocked (legacy `failed` is accepted as blocked).'),
         note: str('Short summary of what was done or why it failed.'),
       }, ['intentId', 'outcome']),
       output: textOutput(),
@@ -877,17 +797,21 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         if (!intent || intent.kind !== 'intent') return dump({ finished: false, error: `unknown intent ${args.intentId}` })
         const task = store.getTask(intent.taskId)
         if (isCommander(exec, task)) return dump({ finished: false, error: 'worker-only tool' })
-        if (intent.state === 'done' || intent.state === 'failed') {
-          return dump({ finished: true, intentId: intent.id, state: intent.state, note: 'already settled' })
-        }
+        // Only a live claim may be settled. An already-settled intent (or one
+        // the task sweep stopped) is reported, never silently accepted.
         if (intent.state !== 'running') return dump({ finished: false, error: `intent is ${intent.state}, not running` })
-        const state = args.outcome === 'failed' ? 'failed' : 'done'
-        await store.putNode({
-          ...intent,
-          state,
-          payload: { ...intent.payload, note: args.note ?? null, finishedAt: nowIso() },
-          updatedAt: nowIso(),
+        const requested = String(args.outcome ?? '').trim()
+        if (requested !== 'done' && requested !== 'blocked' && requested !== 'failed') {
+          return dump({ finished: false, error: 'outcome must be done or blocked' })
+        }
+        const state = requested === 'done' ? 'done' : 'blocked'
+        const won = await store.compareAndSetIntent(intent.id, 'running', state, {
+          payload: { note: args.note ?? null, finishedAt: nowIso() },
         })
+        if (!won) {
+          const current = store.getNode(intent.id)
+          return dump({ finished: false, error: `intent is ${current?.state ?? 'unknown'}, not running` })
+        }
         return dump({ finished: true, intentId: intent.id, state })
       },
     },

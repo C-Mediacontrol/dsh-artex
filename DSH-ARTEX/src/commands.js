@@ -3,7 +3,7 @@ import { buildNode, clampInt, nowIso } from './model.js'
 import { constraintLines, scopeLines } from './prompts.js'
 import { statusLabel } from './status.js'
 import { isTerminal, resolveTaskStatus } from './task-status.js'
-import { createTask, reviveTask } from './taskops.js'
+import { addGoalNode, createTask, reviveTask } from './taskops.js'
 
 /**
  * Register the `/explore` command.
@@ -128,8 +128,7 @@ async function start({ ctx, store, agent, positional, flags, settings, profiles,
 
 async function addGoal({ store, agent, task, engine, text }) {
   if (!text) return { kind: 'error', text: '用法：/explore goal <目标文本>' }
-  const goal = buildNode({ taskId: task.id, kind: 'goal', state: 'open', payload: { text, source: 'user' } })
-  await store.putNode(goal)
+  const goal = await addGoalNode(store, task, text, 'user')
   await wake({ store, engine, task, agent })
   inform(agent, `（探索引擎）用户追加了目标：${text}（id ${goal.id}）。`, 'goal-added')
   return { kind: 'success', text: `已追加目标：${text}\n目标 id：${goal.id}` }

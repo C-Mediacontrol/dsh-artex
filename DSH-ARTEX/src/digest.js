@@ -35,7 +35,9 @@ export async function compactTask(store, task, options = {}) {
     if (!node.ownerIntentId) continue
     const intent = nodes.find((candidate) => candidate.id === node.ownerIntentId)
     if (!intent || intent.kind !== 'intent') continue
-    if (intent.state === 'running' || intent.state === 'queued') continue
+    // Only settled intents are cold enough to fold; `queued` is the legacy
+    // alias of `open` and stays active as well.
+    if (intent.state === 'open' || intent.state === 'running' || intent.state === 'paused' || intent.state === 'queued') continue
     if (covered.has(intent.id)) continue
     if (!byOwner.has(intent.id)) byOwner.set(intent.id, { intent, members: [] })
     byOwner.get(intent.id).members.push(node)

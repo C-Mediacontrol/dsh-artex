@@ -7,6 +7,7 @@
  * No shipped package is imported: a linked plugin resolves only its own files,
  * so the spec and tool definitions are hand-built to the documented shapes.
  */
+import { INTENT_STATES, normalizeIntentState, normalizeNode } from './model.js'
 import { normalizeTask } from './task-status.js'
 
 const looseJson = {
@@ -109,12 +110,38 @@ function createStore(domain) {
       return nodes.put(node.id, node)
     },
     getNode(id) {
-      return nodes.get(id)
+      return normalizeNode(nodes.get(id))
     },
     listNodes(taskId) {
       return [...nodes.entries()]
-        .map(([, value]) => value)
+        .map(([, value]) => normalizeNode(value))
         .filter((node) => node.taskId === taskId)
+    },
+    /**
+     * Compare-and-set one intent's state (single-process read-check-write; the
+     * kernel store has no transaction primitive). Both states must belong to
+     * the canonical eight-value vocabulary, only an `intent` node in the
+     * expected state advances, and a legacy `queued`/`failed` row matches
+     * `open`/`blocked` because reads normalize those aliases.
+     * @param {string} id - intent node id.
+     * @param {string} expectedState - canonical state the caller observed.
+     * @param {string} nextState - canonical state to write.
+     * @param {object} [patch] - extra fields; `payload` is merged shallowly.
+     * @returns {Promise<boolean>} true when this caller won the comparison.
+     */
+    async compareAndSetIntent(id, expectedState, nextState, patch = {}) {
+      if (!INTENT_STATES.includes(expectedState) || !INTENT_STATES.includes(nextState)) return false
+      const node = nodes.get(id)
+      if (!node || node.kind !== 'intent') return false
+      if (normalizeIntentState(node.state) !== expectedState) return false
+      await nodes.put(id, {
+        ...node,
+        ...patch,
+        state: nextState,
+        payload: { ...(node.payload ?? {}), ...(patch.payload ?? {}) },
+        updatedAt: new Date().toISOString(),
+      })
+      return true
     },
 
     // ── entities ────────────────────────────────────────────────────────
@@ -164,9 +191,10 @@ function createStore(domain) {
  * name/version pair, single-key meta storage (`putMeta` ignores `row.id` and
  * always writes the fixed key `'meta'`, `listMeta` returns `[meta]` or `[]`),
  * event filtering, and the `compareAndSetIntent` CAS rule (only an `intent`
- * node in the expected state may advance). Rows are stored at their `id` and
- * reads return the stored objects, so callers should treat them as plain
- * records; `domain` is the name/version pair without live tables.
+ * node in the expected state may advance; legacy `queued`/`failed` rows match
+ * `open`/`blocked`). Rows are stored at their `id` and reads return the stored
+ * objects, except that a legacy intent row is copied with its state
+ * normalized; `domain` is the name/version pair without live tables.
  * @returns {object} store handle.
  */
 export function createMemoryStore() {
@@ -192,8 +220,8 @@ export function createMemoryStore() {
       ? normalizeTask(list('tasks', (row) => row.sessionId === sessionId)[0])
       : undefined),
     putNode: (row) => (table('nodes').set(row.id, row), row),
-    getNode: (id) => table('nodes').get(id),
-    listNodes: (taskId) => list('nodes', (row) => row.taskId === taskId),
+    getNode: (id) => normalizeNode(table('nodes').get(id)),
+    listNodes: (taskId) => list('nodes', (row) => row.taskId === taskId).map(normalizeNode),
     putEntity: (row) => (table('entities').set(row.id, row), row),
     getEntity: (id) => table('entities').get(id),
     listEntities: (taskId) => list('entities', (row) => row.taskId === taskId),
@@ -213,9 +241,16 @@ export function createMemoryStore() {
     getApprovalRow: (id) => table('approvals').get(id),
     listApprovalRows: (taskId) => list('approvals', (row) => row.taskId === taskId),
     async compareAndSetIntent(id, expected, next, patch = {}) {
+      if (!INTENT_STATES.includes(expected) || !INTENT_STATES.includes(next)) return false
       const node = table('nodes').get(id)
-      if (!node || node.kind !== 'intent' || node.state !== expected) return false
-      table('nodes').set(id, { ...node, ...patch, state: next, payload: { ...node.payload, ...(patch.payload ?? {}) }, updatedAt: new Date().toISOString() })
+      if (!node || node.kind !== 'intent' || normalizeIntentState(node.state) !== expected) return false
+      table('nodes').set(id, {
+        ...node,
+        ...patch,
+        state: next,
+        payload: { ...(node.payload ?? {}), ...(patch.payload ?? {}) },
+        updatedAt: new Date().toISOString(),
+      })
       return true
     },
   }
