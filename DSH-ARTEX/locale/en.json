@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Exploration Engine",
+    "description": "A domain-neutral autonomous exploration workflow: a five-node exploration graph, a shared todo list, planner/worker rounds, coverage tracking and findings.",
+    "detail": "docs/DETAIL.md"
+  }
+}

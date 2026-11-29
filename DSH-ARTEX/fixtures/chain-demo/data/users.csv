@@ -1,0 +1,4 @@
+id,name,email,role
+1,admin,admin@example.test,admin
+2,alice,alice@example.test,user
+3,bob,bob@example.test,user

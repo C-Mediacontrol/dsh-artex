@@ -1,0 +1,428 @@
+/** Planner loop for one exploration task. Workers are planner-owned children. */
+import { mkdir, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { newId, nowIso } from './model.js'
+import { snapshotOf } from './snapshot.js'
+import { plannerPrompt, workerPrompt } from './prompts.js'
+import { compactTask } from './digest.js'
+
+const STEP_TIMEOUT_MS = 30 * 60 * 1000
+const WORKER_TIMEOUT_MS = 15 * 60 * 1000
+const HEARTBEAT_MS = 30 * 1000
+// Explicit depth so a task started inside a delegated session can still spawn
+// planner (n+1) and worker (n+2); the host's configured default applies only
+// to callers that omit their own depth.
+const ACTIVATION_MAX_DEPTH = 4
+
+/**
+ * Create the per-task engine. Each run owns an AbortController and is removed
+ * from the registry when its loop settles.
+ * @param {object} state - plugin state (ctx, settings, profiles, storePromise).
+ * @returns {{start: Function, stop: Function, running: Function, shutdown: Function}} engine API.
+ */
+export function createEngine(state) {
+  const runs = new Map()
+
+  function start(taskId, agent) {
+    if (runs.has(taskId)) return
+    if (!agent) return
+    const controller = new AbortController()
+    const run = { taskId, agent, controller, workers: new Set() }
+    runs.set(taskId, run)
+    loop(state, run)
+      .catch((error) => fail(state, run, error))
+      .finally(() => runs.delete(taskId))
+  }
+
+  function stop(taskId) {
+    const run = runs.get(taskId)
+    if (run) run.controller.abort()
+  }
+
+  function pause(taskId) {
+    const run = runs.get(taskId)
+    if (run) run.controller.abort()
+    void state.storePromise.then(async (store) => {
+      const task = store.getTask(taskId)
+      if (!task) return
+      for (const node of store.listNodes(taskId)) {
+        if (node.kind === 'intent' && node.state === 'running') {
+          await store.putNode({ ...node, state: 'queued', updatedAt: nowIso() })
+        }
+      }
+      await store.putTask({ ...task, state: 'paused', updatedAt: nowIso() })
+    }).catch(() => {})
+  }
+
+  async function finalize(taskId, nextState, reason) {
+    const store = await state.storePromise
+    const task = store.getTask(taskId)
+    if (!task) return null
+    if (task.reportPath && ['done', 'stopped', 'failed'].includes(task.state)) return task.reportPath
+    await finish(state, store, task, nextState, reason, null)
+    return store.getTask(taskId)?.reportPath ?? null
+  }
+
+  function running(taskId) {
+    return runs.has(taskId)
+  }
+
+  function shutdown() {
+    for (const run of runs.values()) run.controller.abort()
+    runs.clear()
+  }
+
+  return { start, stop, running, pause, finalize, shutdown }
+}
+
+async function loop(state, run) {
+  const store = await state.storePromise
+  const initial = store.getTask(run.taskId)
+  if (!initial) return
+  const deadline = initial.budget.maxWallclockMs > 0
+    ? Date.parse(initial.createdAt) + initial.budget.maxWallclockMs
+    : Number.POSITIVE_INFINITY
+  const noProgressLimit = Number.isFinite(state.settings?.noProgressRounds)
+    ? state.settings.noProgressRounds
+    : 3
+  let noProgress = 0
+
+  for (;;) {
+    const task = store.getTask(run.taskId)
+    if (!task || task.state !== 'running' || run.controller.signal.aborted) return
+    if (Date.now() > deadline) {
+      await finish(state, store, task, 'done', 'wallclock', run.agent)
+      return
+    }
+
+    const queued = store.listNodes(task.id)
+      .filter((node) => node.kind === 'intent' && node.state === 'queued')
+      .sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)))
+    const limit = Math.max(1, Math.min(16, task.budget.workers || 1))
+    while (run.workers.size < limit && queued.length > 0) {
+      const intent = queued.shift()
+      dispatchWorker(state, store, run, task, intent)
+    }
+    if (run.workers.size > 0) {
+      await Promise.race([...run.workers, delay(HEARTBEAT_MS)])
+      continue
+    }
+
+    // Frontier is empty: wake the planner for the next wave.
+    if (task.rounds >= task.budget.maxRounds) {
+      await finish(state, store, task, 'done', 'max_rounds', run.agent)
+      return
+    }
+    const intentCount = store.listNodes(task.id).filter((node) => node.kind === 'intent').length
+    if (intentCount >= task.budget.maxIntents) {
+      await finish(state, store, task, 'done', 'max_intents', run.agent)
+      return
+    }
+
+    const profile = state.profiles[task.profile] ?? {}
+    const before = progressSignature(state, store, task, profile)
+    await store.putTask({ ...task, rounds: task.rounds + 1, updatedAt: nowIso() })
+    await recordActivity(store, task.id, 'planner', `round ${task.rounds + 1} start`)
+    await activatePlan(state, run, task, profile, store)
+    await recordActivity(store, task.id, 'planner', `round ${task.rounds + 1} end`)
+    const current = store.getTask(run.taskId)
+    if (!current) return
+    if (state.settings?.digest !== false) {
+      await compactTask(store, current, { threshold: state.settings?.digestThreshold }).catch(() => {})
+    }
+    if (goalsProven(store, task.id)) {
+      await finish(state, store, current, 'done', 'goals_proven', run.agent)
+      return
+    }
+
+    const after = progressSignature(state, store, current, profile)
+    if (after === before) {
+      noProgress += 1
+      if (noProgress >= noProgressLimit) {
+        await finish(state, store, current, 'done', 'no_progress', run.agent)
+        return
+      }
+    } else {
+      noProgress = 0
+    }
+  }
+}
+
+/**
+ * Spawn one worker for a queued intent, as a direct child of the task session.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} run - engine run.
+ * @param {object} task - task record.
+ * @param {object} intent - queued intent.
+ * @returns {void}
+ */
+function dispatchWorker(state, store, run, task, intent) {
+  const profile = state.profiles[task.profile] ?? {}
+  const claimed = {
+    ...intent,
+    state: 'running',
+    payload: { ...intent.payload, claimedBy: run.taskId, heartbeatAt: nowIso() },
+    updatedAt: nowIso(),
+  }
+  const job = (async () => {
+    try {
+      await store.putNode(claimed)
+      await recordActivity(store, task.id, 'worker', `dispatch ${intent.id}`, intent.id)
+      const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(WORKER_TIMEOUT_MS)])
+      const activation = await state.ctx.subagents.startActivation({
+        provider: 'spawn',
+        label: 'explore-worker',
+        prompt: [{ type: 'text', text: workerPrompt(profile, task, claimed) }],
+        parent: run.agent,
+        signal,
+        delivery: 'caller',
+        maxDepth: ACTIVATION_MAX_DEPTH,
+      })
+      await activation.result
+      await recordActivity(store, task.id, 'worker', `finished ${intent.id}`, intent.id)
+      const settled = store.getNode(intent.id)
+      if (settled && settled.state === 'running') {
+        await store.putNode({
+          ...settled,
+          state: 'failed',
+          payload: { ...settled.payload, note: 'worker finished without finish_work' },
+          updatedAt: nowIso(),
+        })
+      }
+    } catch (error) {
+      await recordActivity(store, task.id, 'worker', `failed ${intent.id}: ${error?.message ?? error}`, intent.id)
+      const failed = store.getNode(intent.id)
+      if (failed && failed.state === 'running') {
+        await store.putNode({
+          ...failed,
+          state: 'failed',
+          payload: { ...failed.payload, note: `worker error: ${error?.message ?? error}` },
+          updatedAt: nowIso(),
+        })
+      }
+    }
+  })()
+  let tracked
+  tracked = job.finally(() => run.workers.delete(tracked))
+  run.workers.add(tracked)
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Append one bounded activity record for observability.
+ * @param {object} store - kernel store.
+ * @param {string} taskId - task id.
+ * @param {string} kind - planner/worker/engine.
+ * @param {string} text - short description.
+ * @param {string} [intentId] - related intent.
+ * @returns {Promise<void>} completion.
+ */
+async function recordActivity(store, taskId, kind, text, intentId) {
+  try {
+    if (store.listActivities(taskId).length >= 400) return
+    await store.putActivity({
+      id: newId('act'),
+      taskId,
+      intentId: intentId ?? null,
+      kind,
+      text,
+      createdAt: nowIso(),
+    })
+  } catch {
+    // Activity is diagnostic; never block the exploration loop.
+  }
+}
+
+function progressSignature(state, store, task, profile) {
+  const nodes = store.listNodes(task.id)
+  const counts = {
+    facts: nodes.filter((node) => node.kind === 'fact').length,
+    findings: nodes.filter((node) => node.kind === 'finding').length,
+    entities: store.listEntities(task.id).length,
+    proven: nodes.filter((node) => node.kind === 'goal' && node.state === 'proven').length,
+    digests: nodes.filter((node) => node.kind === 'digest').length,
+    covered: snapshotOf(store, task, profile).coverage?.covered ?? 0,
+  }
+  return JSON.stringify(counts)
+}
+
+async function activatePlan(state, run, task, profile, store) {
+  const subagents = state.ctx.subagents
+  if (!subagents) throw new Error('subagents service is unavailable')
+  const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(STEP_TIMEOUT_MS)])
+  const activation = await subagents.startActivation({
+    provider: 'spawn',
+    label: 'explore-planner',
+    prompt: [{ type: 'text', text: plannerPrompt(profile, task, overviewOf(store, task)) }],
+    parent: run.agent,
+    signal,
+    delivery: 'caller',
+    maxDepth: ACTIVATION_MAX_DEPTH,
+  })
+  await activation.result
+}
+
+async function activate(state, run, role, prompt) {
+  const subagents = state.ctx.subagents
+  if (!subagents) throw new Error('subagents service is unavailable')
+  const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(STEP_TIMEOUT_MS)])
+  const activation = await subagents.startActivation({
+    provider: 'spawn',
+    label: `explore-${role}`,
+    prompt: [{ type: 'text', text: prompt }],
+    parent: run.agent,
+    signal,
+    delivery: 'caller',
+    maxDepth: ACTIVATION_MAX_DEPTH,
+  })
+  await activation.result
+}
+
+function overviewOf(store, task) {
+  const nodes = store.listNodes(task.id)
+  const pick = (kind) => nodes.filter((node) => node.kind === kind)
+  const digests = pick('digest').filter((node) => node.state === 'active')
+  const digestIds = new Set(digests.map((node) => node.id))
+  const hidden = new Set()
+  for (const edge of store.listEdges(task.id)) {
+    if (edge.relation === 'covers' && digestIds.has(edge.from)) hidden.add(edge.to)
+  }
+  const visible = (kind) => pick(kind).filter((node) => !hidden.has(node.id))
+  return {
+    task: {
+      id: task.id,
+      target: task.target,
+      profile: task.profile,
+      state: task.state,
+      rounds: task.rounds,
+      budget: task.budget,
+    },
+    goals: pick('goal').map((node) => ({ id: node.id, state: node.state, text: node.payload?.text })),
+    todo: task.todo,
+    counts: {
+      intents: pick('intent').length,
+      facts: pick('fact').length,
+      findings: pick('finding').length,
+      hints: pick('hint').length,
+      digests: digests.length,
+      hidden: hidden.size,
+      entities: store.listEntities(task.id).length,
+    },
+    digests: digests.map((node) => ({
+      id: node.id,
+      summary: node.payload?.summary,
+      members: node.payload?.counts ?? null,
+    })),
+    recentFacts: visible('fact').slice(-8).map((node) => ({ id: node.id, summary: node.payload?.summary })),
+    recentFindings: visible('finding').slice(-8).map((node) => ({ id: node.id, title: node.payload?.title })),
+    hints: pick('hint').map((node) => node.payload?.text),
+  }
+}
+
+function progressOf(store, taskId) {
+  const nodes = store.listNodes(taskId)
+  return {
+    facts: nodes.filter((node) => node.kind === 'fact').length,
+    findings: nodes.filter((node) => node.kind === 'finding').length,
+    entities: store.listEntities(taskId).length,
+  }
+}
+
+function goalsProven(store, taskId) {
+  const goals = store.listNodes(taskId).filter((node) => node.kind === 'goal')
+  return goals.length > 0 && goals.every((goal) => goal.state === 'proven')
+}
+
+async function finish(state, store, task, nextState, reason, agent) {
+  if (!task) return
+
+  // Any claim still open when the task settles must not linger: running claims
+  // fail/stop, and planned-but-never-dispatched intents stop with the task.
+  const runningState = nextState === 'done' ? 'failed' : 'stopped'
+  for (const node of store.listNodes(task.id)) {
+    if (node.kind !== 'intent') continue
+    if (node.state === 'running') {
+      await store.putNode({
+        ...node,
+        state: runningState,
+        payload: { ...node.payload, note: `task ${nextState}: ${reason}` },
+        updatedAt: nowIso(),
+      })
+    } else if (node.state === 'queued') {
+      await store.putNode({
+        ...node,
+        state: 'stopped',
+        payload: { ...node.payload, note: `task ${nextState} before dispatch: ${reason}` },
+        updatedAt: nowIso(),
+      })
+    }
+  }
+
+  let updated = { ...task, state: nextState, stoppedReason: reason, updatedAt: nowIso() }
+  let reportPath = null
+
+  if (state.settings?.digest !== false) {
+    await compactTask(store, task, { threshold: state.settings?.digestThreshold }).catch(() => {})
+  }
+
+  try {
+    const profile = state.profiles?.[task.profile]
+    if (profile?.report) {
+      const snapshot = { ...snapshotOf(store, task, profile), nodes: store.listNodes(task.id) }
+      const markdown = profile.report({ ...task, state: nextState, stoppedReason: reason }, snapshot)
+      const dir = state.settings?.reportDir || defaultReportDir()
+      await mkdir(dir, { recursive: true })
+      reportPath = path.join(dir, `${task.id}.md`)
+      await writeFile(reportPath, `${markdown}\n`, 'utf8')
+      updated.reportPath = reportPath
+    }
+  } catch {
+    // The task still settles; a report failure is reported through nothing else.
+  }
+
+  await store.putTask(updated)
+
+  if (agent) {
+    const nodes = store.listNodes(task.id)
+    const findings = nodes.filter((node) => node.kind === 'finding').length
+    const facts = nodes.filter((node) => node.kind === 'fact').length
+    try {
+      agent.inject({
+        content: [{
+          type: 'text',
+          text: `（探索引擎）任务 ${task.id} 已结束：状态 ${nextState}，原因 ${reason}；`
+            + `${facts} 条事实、${findings} 条发现。`
+            + (reportPath ? `报告：${reportPath}` : '')
+            + '需要细节时用 explore_overview 或 /explore status。',
+        }],
+        source: { kind: 'explore', form: 'task-finished' },
+      })
+    } catch {
+      // Context injection is best-effort; the task record is authoritative.
+    }
+  }
+}
+
+/**
+ * Default report directory, outside the audited workspace.
+ * @returns {string} absolute directory.
+ */
+function defaultReportDir() {
+  return path.join(os.homedir(), '.dsh', 'storages', 'dsh_explore_reports')
+}
+
+async function fail(state, run, error) {
+  try {
+    const store = await state.storePromise
+    const task = store.getTask(run.taskId)
+    if (!task || ['done', 'stopped', 'failed'].includes(task.state)) return
+    await finish(state, store, task, 'failed', `engine error: ${error?.message ?? error}`, null)
+  } catch {
+    // Storage itself failed; nothing left to record.
+  }
+}

@@ -1,0 +1,6 @@
+id,name,email,role,tenant
+1,admin,admin@example.test,admin,t1
+2,alice,alice@example.test,user,t1
+3,bob,bob@example.test,user,t2
+4,carol,carol@example.test,user,t2
+5,dave,dave@example.test,user,t3

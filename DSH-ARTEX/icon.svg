@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Exploration Engine">
+  <rect width="64" height="64" rx="14" fill="#0f2b46"/>
+  <g stroke="#6cc4ff" stroke-width="2.2" fill="none" opacity="0.85" stroke-linecap="round">
+    <path d="M20 43 L32 21"/>
+    <path d="M32 21 L45 41"/>
+    <path d="M20 43 L45 41"/>
+  </g>
+  <circle cx="20" cy="43" r="5" fill="#6cc4ff"/>
+  <circle cx="32" cy="21" r="5.4" fill="#ffd166"/>
+  <circle cx="45" cy="41" r="5" fill="#6cc4ff"/>
+  <circle cx="45" cy="41" r="9.5" fill="none" stroke="#6cc4ff" stroke-width="1.4" opacity="0.45"/>
+</svg>
