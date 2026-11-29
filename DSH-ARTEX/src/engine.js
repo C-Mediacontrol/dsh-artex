@@ -61,7 +61,9 @@ export function createEngine(state) {
           updatedAt: nowIso(),
         })
       } catch (error) {
-        runs.delete(taskId)
+        // Only drop this reservation: a failed write must not delete a
+        // replacement run that took over after this one was aborted.
+        if (runs.get(taskId) === run) runs.delete(taskId)
         throw error
       }
       loop(state, run)

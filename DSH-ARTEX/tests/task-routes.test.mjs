@@ -7,6 +7,7 @@ import { buildNode, buildTask } from '../src/model.js'
 const GOALS = '/dsh-explore/api/goals'
 const CONSTRAINTS = '/dsh-explore/api/constraints'
 const SCOPE = '/dsh-explore/api/scope'
+const TASKS = '/dsh-explore/api/tasks'
 
 const SAME_ORIGIN = Object.freeze({
   host: '127.0.0.1:5572',
@@ -43,19 +44,24 @@ function createFakeDomain() {
 /**
  * Fake Cordis context covering exactly what `apply` touches.
  * @param {object} domain - fake storage domain.
- * @returns {{ctx: object, routes: object[]}} context and registered routes.
+ * @param {object} [options] - per-test `agents`/`subagents` overrides.
+ * @returns {{ctx: object, routes: object[], cleanups: Function[]}} context, routes and effect disposers.
  */
-function createFakeContext(domain) {
+function createFakeContext(domain, options = {}) {
   const routes = []
+  const cleanups = []
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
     storageDomain: { open: async () => domain },
     tools: { register() {} },
     commands: { register() {} },
-    subagents: { startActivation: async () => ({ result: Promise.resolve() }) },
-    agents: { get: () => null },
+    subagents: options.subagents ?? { startActivation: async () => ({ result: Promise.resolve() }) },
+    agents: options.agents ?? { get: () => null },
     effect(fn) {
-      if (typeof fn === 'function') fn()
+      if (typeof fn === 'function') {
+        const cleanup = fn()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+      }
       return () => {}
     },
     inject(_deps, callback) {
@@ -74,14 +80,21 @@ function createFakeContext(domain) {
       callback(scoped)
     },
   }
-  return { ctx, routes }
+  return { ctx, routes, cleanups }
 }
 
-function setup() {
+function setup(options = {}) {
   const domain = createFakeDomain()
-  const { ctx, routes } = createFakeContext(domain)
+  const { ctx, routes, cleanups } = createFakeContext(domain, options)
   apply(ctx, { digest: false })
-  return { domain, routes }
+  return {
+    domain,
+    routes,
+    /** Run the plugin's registered effect disposers (engine shutdown, store close). */
+    dispose() {
+      for (const cleanup of cleanups.reverse()) cleanup()
+    },
+  }
 }
 
 function insertTask(domain, overrides = {}) {
@@ -152,6 +165,19 @@ async function post(routes, path, body, headerOverrides = {}) {
   return { status: response.statusCode, payload, raw: response.body }
 }
 
+/**
+ * Invoke one registered GET `resource` route through the Response API.
+ * @param {object[]} routes - routes captured during apply.
+ * @param {string} path - exact route path.
+ * @returns {Promise<{status: number, payload: object|null}>} parsed response.
+ */
+async function getJson(routes, path) {
+  const route = routes.find((item) => item.path === path)
+  assert.ok(route?.resource, `missing resource route ${path}`)
+  const response = await route.resource({ url: `http://127.0.0.1:5572${path}` })
+  return { status: response.status, payload: await response.json() }
+}
+
 test('POST /goals：200/400/403/404 与重复删除 409', async () => {
   const { domain, routes } = setup()
   const task = insertTask(domain)
@@ -197,6 +223,48 @@ test('POST /goals：200/400/403/404 与重复删除 409', async () => {
   assert.equal(deleted.status, 200)
   const again = await post(routes, GOALS, { taskId: task.id, action: 'delete', goalId: ok.payload.goal.id })
   assert.equal(again.status, 409)
+})
+
+test('POST /goals：run 存活时保留 running 镜像，不写 queued', async () => {
+  const agent = { id: 's1', session: { cwd: 'fixtures/chain-demo' }, inject() {} }
+  const suspended = []
+  const subagents = {
+    // A planner that never settles: the engine run stays alive for the test.
+    startActivation() {
+      const result = new Promise((resolve) => suspended.push(resolve))
+      return Promise.resolve({ result })
+    },
+  }
+  const { domain, routes, dispose } = setup({ agents: { get: () => agent }, subagents })
+  // Let the plugin's restart reconciliation run while the task table is still
+  // empty; otherwise it would pause a `running` task written by engine.start.
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const task = insertTask(domain)
+
+  const first = await post(routes, GOALS, { taskId: task.id, action: 'add', text: '启动引擎' })
+  assert.equal(first.status, 200)
+  assert.equal(first.payload.started, true)
+  const live = domain.table('tasks').get(task.id)
+  assert.equal(live.state, 'running')
+  assert.equal(live.queued, false)
+
+  // The suspended planner keeps the run registered, so engine.start rejects
+  // the duplicate. The goal must be accepted without rewriting the state.
+  const second = await post(routes, GOALS, {
+    taskId: task.id,
+    action: 'edit',
+    goalId: first.payload.goal.id,
+    text: '运行中补充目标',
+  })
+  assert.equal(second.status, 200)
+  assert.equal(second.payload.ok, true)
+  assert.equal(second.payload.started, false)
+  const unchanged = domain.table('tasks').get(task.id)
+  assert.equal(unchanged.state, 'running')
+  assert.equal(unchanged.queued, false)
+
+  dispose()
+  for (const resolve of suspended) resolve()
 })
 
 test('POST /goals 复活终态任务：重置窗口并扩预算', async () => {
@@ -315,4 +383,22 @@ test('POST /scope：200/400/403/404，add 建实体、delete 保留实体', asyn
   assert.deepEqual(removed.payload.scope, [])
   // Removing a scope entry keeps the entity itself.
   assert.ok(domain.table('entities').get(ok.payload.entityId))
+})
+
+test('GET /tasks：taskSummary 暴露 finishedAt', async () => {
+  const { domain, routes } = setup()
+  const finishedAt = new Date().toISOString()
+  const done = insertTask(domain, {
+    status: 'done',
+    state: 'done',
+    stoppedReason: 'max_rounds',
+    finishedAt,
+  })
+  const pending = insertTask(domain, { status: 'created', state: 'created', sessionId: 's2' })
+
+  const response = await getJson(routes, TASKS)
+  assert.equal(response.status, 200)
+  const summaries = new Map(response.payload.tasks.map((summary) => [summary.id, summary]))
+  assert.equal(summaries.get(done.id).finishedAt, finishedAt)
+  assert.equal(summaries.get(pending.id).finishedAt, null)
 })

@@ -71,6 +71,7 @@ function taskSummary(store, task) {
     stoppedReason: task.stoppedReason ?? null,
     reportPath: task.reportPath ?? null,
     createdAt: task.createdAt,
+    finishedAt: task.finishedAt ?? null,
     updatedAt: task.updatedAt,
     findings: nodes.filter((node) => node.kind === 'finding').length,
   }
@@ -578,7 +579,11 @@ async function applyGoalAction(state, store, body) {
   const current = await reviveTask(store, task)
   const agent = taskAgent(state.ctx, current)
   const started = agent ? await state.engine.start(current.id, agent) : false
-  if (!started) {
+  // Only a task with no live run waits in the queue. A run that is already
+  // executing (start rejected it as a duplicate) must keep the `running`
+  // mirror engine.start wrote, otherwise a goal added mid-run would rewrite
+  // the task as `queued` and lie about its state.
+  if (!started && !state.engine.running(current.id)) {
     const latest = store.getTask(current.id)
     if (latest && !isTerminal(latest) && !latest.paused) {
       await store.putTask({ ...latest, queued: true, state: 'queued', updatedAt: nowIso() })

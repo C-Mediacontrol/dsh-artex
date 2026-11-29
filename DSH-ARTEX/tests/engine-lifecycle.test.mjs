@@ -168,6 +168,45 @@ test('pause → resume：替换忽略 abort 的 zombie run，且不写矛盾镜�
   assert.ok(fake.calls.length >= 2)
 })
 
+test('start 写入失败只清理自己的 run，不误删接管的新 run', async () => {
+  const { store, fake, engine } = harness()
+  // A suspended planner keeps the replacement run registered for inspection.
+  fake.auto = false
+  const task = makeTask(store, { budget: budget() })
+
+  let release
+  let gated = false
+  const originalPutTask = store.putTask
+  store.putTask = async (row) => {
+    // Fail only the first reservation write, and only while it is in flight.
+    if (!gated && row.state === 'running') {
+      gated = true
+      await new Promise((resolve) => { release = resolve })
+      throw new Error('simulated write failure')
+    }
+    return originalPutTask(row)
+  }
+
+  const first = engine.start(task.id, makeAgent())
+  await waitFor(() => typeof release === 'function', 'gated reservation write')
+  assert.equal(engine.running(task.id), true)
+
+  // Abort the reservation without persisting a pause, so a replacement run is
+  // admitted (the same path resume takes for a zombie run).
+  engine.stop(task.id)
+  assert.equal(await engine.start(task.id, makeAgent()), true)
+  assert.equal(engine.running(task.id), true)
+
+  release()
+  assert.equal(await first, false)
+  // The failed reservation settles late; identity-guarded cleanup must not
+  // delete the replacement run that now owns the task id.
+  assert.equal(engine.running(task.id), true)
+
+  engine.shutdown()
+  fake.releaseAll()
+})
+
 test('stop：中止运行并落 done（user）', async () => {
   const { store, fake, engine, state } = harness()
   fake.auto = false
@@ -256,6 +295,7 @@ test('复活 timeout：刷新 startedAt 后至少进入一轮 planner', async ()
     rounds: 4,
     startedAt: oldStart,
     finishedAt: new Date(Date.now() - 59000).toISOString(),
+    reportPath: 'C:/reports/old-timeout.md',
     budget: budget({ maxRounds: 4, maxIntents: 10, maxWallclockMs: 1000 }),
   })
 
@@ -268,6 +308,8 @@ test('复活 timeout：刷新 startedAt 后至少进入一轮 planner', async ()
   assert.equal(revived.queued, false)
   assert.equal(revived.finishedAt, null)
   assert.equal(revived.stoppedReason, null)
+  // A revived task must not advertise the previous window's report.
+  assert.equal(revived.reportPath, null)
   // A timeout is not a budget exhaustion: the round cap stays as configured.
   assert.equal(revived.budget.maxRounds, 4)
   assert.ok(Date.parse(revived.startedAt) > Date.parse(oldStart))

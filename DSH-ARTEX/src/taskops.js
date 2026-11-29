@@ -93,6 +93,7 @@ export async function reviveTask(store, task) {
     startedAt: now,
     finishedAt: null,
     stoppedReason: null,
+    reportPath: null,
     budget,
     updatedAt: now,
   }
