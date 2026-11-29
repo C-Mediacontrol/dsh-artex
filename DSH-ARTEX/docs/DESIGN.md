@@ -609,3 +609,16 @@ DSH-ARTEX/
 | 插件版本 | `@local/dsh-explore@0.4.0`，`include:dsh-explore` 已挂载 |
 
 ---
+
+---
+
+### 17.15 v0.6.0 保真交付（10 tab）
+
+- **数据层**：任务派生状态、目标/约束/scope、origin 根节点、intent 8 态 + CAS、finding 双层（节点 + 9 业务态）、独立复测（5 态 + verdict）、审批记录（决策 4 态 + 执行 6 态）。
+- **会话**：main/planner/worker/verifier/system 台账；sessionQuery 真实 transcript；steer/kill；意图 pause/resume/cancel(soft/hard)/rerun。
+- **产物**：scope 口径覆盖与覆盖图、播报节点分页、findings-only 报告、md-single/md-zip/csv/json 导出。
+- **UI**：full-bleed 三行头、状态徽标、10 个二级 tab、表格/Sheet/分页/相对时间；默认会话 tab。
+- **测试**：
+pm test 213 例；client.js 以 
+ode --check + headless 渲染自查。
+- **保留差异**：流量证据、任务继承、6 类渗透资产、LLM 故障转移链、principal 鉴权未实现；写路由为 JSON/Origin 跨站缓解。

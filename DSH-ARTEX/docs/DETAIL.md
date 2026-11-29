@@ -50,12 +50,22 @@
 
 ## 当前状态
 
-M4：任务存储、引擎闭环、planner→worker 层级、并发 claim 锁、面板、报告、两个 profile 均已实现。
+v0.6.0（ARTEX 任务详情保真改造）：
+
+- 10 个 tab：会话、总览、探索链路、播报板、发现、复测、测试资产、资产覆盖图、拦截审批、报告；
+- 任务派生状态（created/queued/running/paused/done/failed/timeout）、目标/约束/scope、origin 根节点；
+- intent 8 态 + CAS；finding 双层（节点 confirmed/dismissed + 业务 9 处置态）；独立复测（status 5 + verdict 3）；审批记录（决策 4 态 + 执行 6 态）与高危 confirmed 闸门；
+- 会话台账 + 真实 transcript（`sessionQuery`）+ steer/kill + 意图暂停/删除/重跑；
+- scope 口径覆盖、覆盖图、播报节点分页、findings-only 报告与 md-single/md-zip/csv/json 导出；
+- UI：full-bleed 三行头、状态徽标、表格/Sheet/分页/相对时间、10 tab 切换。
 
 ## 限制
 
 - 不做 MITM 流量录制、不兼容 Postgres、不含渗透专用工具；
 - 并行 worker 由引擎按 `workers` 并发派发，不再依赖 planner 的工具调用批次；
-- 暂停会中止当前 activation 并把在跑意图置为 `paused`（不再退回 `queued`）；`/explore resume` 会把 `paused` 意图重开为 `open` 再领取。宿主重启后运行中的任务标记为 `paused`（原因 `interrupted by restart`），同样用 `/explore resume` 继续；
+- 暂停会中止当前 activation 并把在跑意图置为 `paused`；`/explore resume` 会把 `paused` 意图重开为 `open` 再领取。宿主重启后运行中的任务标记为 `paused`（原因 `interrupted by restart`），同样用 `/explore resume` 继续；
 - 面板轮询 2s，不推送；
-- token 预算已从配置面移除（宿主暂无 usage 计量），只保留墙钟与轮次/意图/并发预算。
+- token 预算已从配置面移除（宿主暂无 usage 计量），只保留墙钟与轮次/意图/并发预算；
+- 流量证据（HTTP 报文）、任务继承、6 类渗透资产、LLM 故障转移链未实现；资产用 profile 的 entity kind；
+- 写路由目前是 JSON/Origin 跨站缓解，不是 principal 身份认证；
+- 10 个 tab 的像素级视觉验收需在 GUI 刷新后人工完成。
