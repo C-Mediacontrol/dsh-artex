@@ -611,17 +611,35 @@ window.__ModuleLoader__.load({
         sweep(-1)
       }
 
-      const maxCount = Math.max(1, ...columns.map((ids) => ids.length))
-      const midline = ((maxCount - 1) * ROW_H) / 2
+      // ARTEX's layered layout can put one very wide layer into a single
+      // column: a round that yields dozens of facts becomes a 5000px-tall
+      // strip. Wrap a tall layer into sub-columns instead, so the chain keeps
+      // a readable width/height ratio without hiding any node.
+      const MAX_ROWS = 12
+      const layerCols = columns.map((ids) => Math.max(1, Math.ceil(ids.length / MAX_ROWS)))
+      const layerX = []
+      let layerCursor = 0
+      for (const count of layerCols) {
+        layerX.push(layerCursor)
+        layerCursor += count
+      }
+      const rowCount = Math.min(MAX_ROWS, Math.max(1, ...columns.map((ids) => ids.length)))
+      const midline = ((rowCount - 1) * ROW_H) / 2
       const positions = new Map()
       columns.forEach((ids, column) => {
-        const startY = midline - ((ids.length - 1) * ROW_H) / 2
-        ids.forEach((id, position) => {
-          positions.set(id, { x: 80 + column * COL_W, y: 40 + startY + position * ROW_H })
+        ids.forEach((id, index) => {
+          const sub = Math.floor(index / MAX_ROWS)
+          const row = index % MAX_ROWS
+          const rowsHere = Math.min(MAX_ROWS, ids.length - sub * MAX_ROWS)
+          const startY = midline - ((rowsHere - 1) * ROW_H) / 2
+          positions.set(id, {
+            x: 80 + (layerX[column] + sub) * COL_W,
+            y: 40 + startY + row * ROW_H,
+          })
         })
       })
-      const width = 80 + maxLayer * COL_W + CARD_W + 80
-      const height = Math.max(560, 40 + maxCount * ROW_H + 80)
+      const width = 80 + layerCursor * COL_W + CARD_W + 80
+      const height = Math.max(560, 40 + rowCount * ROW_H + 80)
       return { positions, width, height }
     }
 
