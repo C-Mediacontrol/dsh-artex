@@ -7,6 +7,15 @@ import { addGoalNode, reviveTask } from './taskops.js'
 import { snapshotOf } from './snapshot.js'
 import { buildEntity, nowIso } from './model.js'
 import { isTerminal } from './task-status.js'
+import {
+  FINDING_SEVERITIES,
+  FINDING_STATUSES,
+  getFinding,
+  isFindingSeverity,
+  isFindingStatus,
+  listFindings,
+  setFindingStatus,
+} from './findings.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
 
@@ -268,6 +277,35 @@ export function apply(ctx, config) {
       },
     }), 'dsh-explore: task list route')
 
+    // ── findings: one exact path for read and status writes ──────────────
+    // `webServer.register` rejects a duplicate `(kind, path)`, so GET and PATCH
+    // share this one handler: a `resource` route would occupy the path too.
+    // The PATCH branch reuses the same origin/content-type gate as the POST
+    // routes below.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/findings',
+      handler: async (request, response) => {
+        try {
+          if (request.method === 'GET' || request.method === 'HEAD') {
+            const url = new URL(request.url, 'http://127.0.0.1')
+            sendJson(response, 200, readFindings(await state.storePromise, url))
+            return
+          }
+          if (request.method === 'PATCH') {
+            await serveJsonWrite(request, response, 'PATCH', async (body) => (
+              applyFindingStatus(await state.storePromise, body)
+            ))
+            return
+          }
+          response.setHeader('allow', 'GET, HEAD, PATCH')
+          sendJson(response, 405, { error: 'method not allowed' })
+        } catch (error) {
+          sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: findings route')
+
     // ── task-detail write routes ─────────────────────────────────────────
     // The webserver serves `resource` routes for GET/HEAD only, so these
     // mutations use `handler` routes and read the JSON body themselves.
@@ -408,6 +446,42 @@ function assertWriteOrigin(request) {
 }
 
 /**
+ * Serve one JSON write exchange: method check, origin/content-type gate, body
+ * parse and JSON response. Shared by the POST routes and the findings PATCH,
+ * which must share one exact path with its GET read.
+ * @param {import('node:http').IncomingMessage} request - request.
+ * @param {import('node:http').ServerResponse} response - response.
+ * @param {string} method - the only accepted HTTP method.
+ * @param {(body: object) => Promise<object>} handle - body handler.
+ * @returns {Promise<void>} resolves once a response has been written.
+ */
+async function serveJsonWrite(request, response, method, handle) {
+  if (request.method !== method) {
+    response.setHeader('allow', method)
+    sendJson(response, 405, { error: 'method not allowed' })
+    return
+  }
+  try {
+    assertWriteOrigin(request)
+  } catch (error) {
+    sendJson(response, Number(error?.status) || 403, { error: String(error?.message ?? error) })
+    return
+  }
+  let body
+  try {
+    body = await readJsonBody(request)
+  } catch (error) {
+    sendJson(response, Number(error?.status) || 400, { error: String(error?.message ?? error) })
+    return
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    sendJson(response, 400, { error: 'body must be a JSON object' })
+    return
+  }
+  sendJson(response, 200, await handle(body))
+}
+
+/**
  * Register one POST-only JSON route.
  * @param {object} scoped - webserver-scoped context.
  * @param {string} path - exact route path.
@@ -421,29 +495,7 @@ function registerJsonPost(scoped, path, label, handle) {
     path,
     handler: async (request, response) => {
       try {
-        if (request.method !== 'POST') {
-          response.setHeader('allow', 'POST')
-          sendJson(response, 405, { error: 'method not allowed' })
-          return
-        }
-        try {
-          assertWriteOrigin(request)
-        } catch (error) {
-          sendJson(response, Number(error?.status) || 403, { error: String(error?.message ?? error) })
-          return
-        }
-        let body
-        try {
-          body = await readJsonBody(request)
-        } catch (error) {
-          sendJson(response, Number(error?.status) || 400, { error: String(error?.message ?? error) })
-          return
-        }
-        if (!body || typeof body !== 'object' || Array.isArray(body)) {
-          sendJson(response, 400, { error: 'body must be a JSON object' })
-          return
-        }
-        sendJson(response, 200, await handle(body))
+        await serveJsonWrite(request, response, 'POST', handle)
       } catch (error) {
         sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
       }
@@ -478,6 +530,70 @@ function requireAction(value, allowed) {
     throw httpError(400, `action must be one of ${allowed.join(', ')}`)
   }
   return action
+}
+
+/**
+ * Read one findings query into its JSON payload.
+ *
+ * `id` selects the detail view (the row already carries `report`); otherwise
+ * `taskId` is required and `status`/`severity` narrow the list. Both filters are
+ * validated against the shared vocabulary so a typo is a 400 rather than a
+ * silently empty list.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL.
+ * @returns {{finding: object}|{findings: object[]}} payload.
+ */
+function readFindings(store, url) {
+  const id = (url.searchParams.get('id') ?? '').trim()
+  if (id) {
+    const finding = getFinding(store, id)
+    if (!finding) throw httpError(404, `unknown finding ${id}`)
+    return { finding }
+  }
+  const taskId = (url.searchParams.get('taskId') ?? '').trim()
+  if (!taskId) throw httpError(400, 'taskId is required')
+  const status = (url.searchParams.get('status') ?? '').trim()
+  const severity = (url.searchParams.get('severity') ?? '').trim()
+  if (status && !isFindingStatus(status)) {
+    throw httpError(400, `status must be one of ${FINDING_STATUSES.join(', ')}`)
+  }
+  if (severity && !isFindingSeverity(severity)) {
+    throw httpError(400, `severity must be one of ${FINDING_SEVERITIES.join(', ')}`)
+  }
+  // The Markdown `report` belongs to the detail view only (spec §3); the list
+  // stays bounded even after report generation fills it in.
+  const findings = listFindings(store, taskId, { status, severity }).map((finding) => {
+    const { report: _report, ...rest } = finding
+    return rest
+  })
+  return { findings }
+}
+
+/**
+ * Apply one findings PATCH body. Only the business status is mutable in this
+ * task, so any other field is rejected rather than silently ignored; severity
+ * and name arrive with the approval work.
+ * @param {object} store - kernel store.
+ * @param {object} body - `{id, status}`.
+ * @returns {Promise<object>} `{ok, finding}`.
+ */
+async function applyFindingStatus(store, body) {
+  const id = typeof body.id === 'string' ? body.id.trim() : ''
+  if (!id) throw httpError(400, 'id is required')
+  const unexpected = Object.keys(body).filter((key) => key !== 'id' && key !== 'status')
+  if (unexpected.length > 0) {
+    throw httpError(400, `only id and status may be changed; unexpected: ${unexpected.join(', ')}`)
+  }
+  const status = typeof body.status === 'string' ? body.status.trim() : ''
+  if (!status) throw httpError(400, 'status is required')
+  try {
+    const finding = await setFindingStatus(store, id, status, 'human')
+    return { ok: true, finding }
+  } catch (error) {
+    if (error?.code === 'invalid_status') throw httpError(400, String(error.message))
+    if (error?.code === 'unknown_finding') throw httpError(404, String(error.message))
+    throw error
+  }
 }
 
 /**

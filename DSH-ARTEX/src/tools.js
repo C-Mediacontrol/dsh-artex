@@ -1,5 +1,6 @@
 /** Model-facing kernel tools: five-node exploration graph, domain-neutral. */
 import { buildEntity, buildNode, clampInt, isObservationFact, newId, nowIso } from './model.js'
+import { putFinding } from './findings.js'
 import { addGoalNode, createTask } from './taskops.js'
 import { isTerminal } from './task-status.js'
 
@@ -698,7 +699,7 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
 
     {
       name: 'explore_record_finding',
-      description: 'Worker-only: record one defect or risk as a finding node owned by the current intent.',
+      description: 'Worker-only: record one defect or risk as a confirmed finding node plus its business row.',
       parameters: objectSchema({
         taskId: str('Task id.'),
         intentId: str('Intent node id.'),
@@ -733,7 +734,9 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
         const node = buildNode({
           taskId: task.id,
           kind: 'finding',
-          state: 'done',
+          // A finding node is `confirmed` or `dismissed` (spec §2.2); the nine
+          // handling states live on the business row below.
+          state: 'confirmed',
           ownerIntentId: intent.id,
           payload: {
             title: args.title,
@@ -742,7 +745,23 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
             entityIds,
           },
         })
+        // The row is keyed by the same id; the payload keeps the join key too so
+        // a reader holding only the node can find its business row.
+        node.payload = { ...node.payload, findingId: node.id }
         await store.putNode(node)
+        // Node first, row second: a failed row write leaves a valid legacy
+        // finding that findings.js still reads by synthesizing `pending`.
+        await putFinding(store, {
+          id: node.id,
+          nodeId: node.id,
+          taskId: task.id,
+          name: args.title,
+          severity,
+          summary: '',
+          evidence: args.evidence ?? '',
+          assetIds: entityIds,
+          worker: exec?.agent?.id ?? null,
+        })
         await store.putEdge({
           id: newId('edge'),
           taskId: task.id,

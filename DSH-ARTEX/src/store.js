@@ -100,6 +100,7 @@ function createStore(domain) {
   const entities = domain.table('entities')
   const edges = domain.table('edges')
   const activities = domain.table('activities')
+  const findings = domain.table('findings')
   // One queue per store: every compareAndSetIntent (any intent id) is serialized,
   // so a read-check-write pair never interleaves with another CAS in this process.
   const enqueueIntentCas = createSerialQueue()
@@ -218,6 +219,22 @@ function createStore(domain) {
         .map(([, value]) => value)
         .filter((activity) => activity.taskId === taskId)
         .filter((activity) => (intentId ? activity.intentId === intentId : true))
+    },
+
+    // ── findings (business layer) ───────────────────────────────────────
+    // The graph keeps the `finding` node; this table carries the 9-state
+    // business row keyed by the same id (`findingId === node.id`). Neither
+    // read path writes: a node without a row is synthesized by findings.js.
+    putFindingRow(row) {
+      return findings.put(row.id, row)
+    },
+    getFindingRow(id) {
+      return findings.get(id)
+    },
+    listFindingRows(taskId) {
+      return [...findings.entries()]
+        .map(([, value]) => value)
+        .filter((row) => row.taskId === taskId)
     },
   }
 
