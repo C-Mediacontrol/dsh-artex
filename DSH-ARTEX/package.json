@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-explore",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "private": true,
   "type": "module",
   "description": "Domain-neutral autonomous exploration engine for DeepSeek Harness.",
