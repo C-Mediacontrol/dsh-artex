@@ -7898,36 +7898,14 @@ window.__ModuleLoader__.load({
 
     function ExploreView(props) {
       const { sessionId } = props
-      const rootRef = React.useRef(null)
-      const [immersive, setImmersive] = React.useState(false)
-      // The host may keep a conversation view mounted while another view is
-      // active; only the visible one may claim the composer overlay.
+      // The host renders one conversation.view at a time; mounting this view
+      // means it owns the conversation area. Claim the body marker on mount and
+      // release it on unmount, so the composer rule is independent of where the
+      // host nests the view.
       React.useEffect(() => {
-        const node = rootRef.current
-        if (!node || typeof window === 'undefined') return undefined
-        let frame = 0
-        const raf = typeof window.requestAnimationFrame === 'function'
-          ? window.requestAnimationFrame.bind(window)
-          : (callback) => window.setTimeout(callback, 0)
-        const cancel = typeof window.cancelAnimationFrame === 'function'
-          ? window.cancelAnimationFrame.bind(window)
-          : window.clearTimeout.bind(window)
-        const sync = () => {
-          cancel(frame)
-          frame = raf(() => {
-            const visible = node.isConnected && node.getClientRects().length > 0
-            setImmersive((current) => (current === visible ? current : visible))
-          })
-        }
-        sync()
-        const observer = new MutationObserver(sync)
-        observer.observe(document.body, { subtree: true, attributes: true })
-        window.addEventListener('resize', sync)
-        return () => {
-          cancel(frame)
-          observer.disconnect()
-          window.removeEventListener('resize', sync)
-        }
+        if (typeof document === 'undefined') return undefined
+        document.body.setAttribute('data-dsh-explore-immersive', '1')
+        return () => document.body.removeAttribute('data-dsh-explore-immersive')
       }, [])
       const { snap, error, reload: reloadSnapshot } = useSnapshot(sessionId)
       const { meta: taskMeta, metaError, reload: reloadTaskMeta } = useTaskMeta(snap?.task?.id ?? '')
@@ -8036,11 +8014,9 @@ window.__ModuleLoader__.load({
       const pendingApprovals = pendingApprovalOverride ?? pendingApprovalsOf(snap)
       const activeTabMeta = TABS.find((tab) => tab.id === activeTab) ?? TABS[0]
       return h('div', {
-        ref: rootRef,
         className: 'dsh-explore-seat',
-        ...(immersive
-          ? { 'data-conversation-composer-overlay': '', 'data-immersive': '1' }
-          : {}),
+        'data-conversation-composer-overlay': '',
+        'data-immersive': '1',
         style: { height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', color: ink, fontSize: '12px', boxSizing: 'border-box' },
       },
         // ── Full-bleed sticky detail header: identity, progress, tabs ──────
