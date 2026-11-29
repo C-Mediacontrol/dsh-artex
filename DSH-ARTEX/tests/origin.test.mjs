@@ -104,7 +104,7 @@ test('origin 不计入 snapshot 的事实计数与列表；空任务 counts.fact
   assert.deepEqual(snapshot.facts.map((fact) => fact.summary), ['真实观察'])
 })
 
-test('两个 profile 的报告事实统计排除 origin，不输出 origin summary', async () => {
+test('两个 profile 的报告事实统计排除 origin，origin 不进事实摘要', async () => {
   const store = createMemoryStore()
   const originSummary = 'ONLY-ORIGIN-SUMMARY-42'
   const created = await createTask(store, creationSpec({ description: originSummary }))
@@ -117,8 +117,11 @@ test('两个 profile 的报告事实统计排除 origin，不输出 origin summa
   const docReport = docResearchProfile.report(created.task, snapshot)
   assert.match(codeReport, /事实：0/)
   assert.match(docReport, /事实：0/)
-  assert.equal(codeReport.includes(originSummary), false)
-  assert.equal(docReport.includes(originSummary), false)
+  // Task 8 titles the report with the task description, which is the same text
+  // the origin node carries, so the summary may legitimately appear in the
+  // title. It must never be counted or listed as a fact.
+  assert.equal(codeReport.includes('## 事实摘要'), false)
+  assert.equal(docReport.includes('## 事实摘要'), false)
 
   await store.putNode(buildNode({
     taskId: created.task.id,

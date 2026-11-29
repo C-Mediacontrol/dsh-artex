@@ -2,7 +2,7 @@
  * Documentation-research profile: proves the kernel carries a second,
  * non-security domain without any new mechanism.
  */
-import { isObservationFact } from '../model.js'
+import { renderTaskReport } from '../report.js'
 
 export const docResearchProfile = {
   id: 'doc-research',
@@ -90,42 +90,22 @@ export const docResearchProfile = {
 
   /**
    * Render the closing report for one finished task.
+   *
+   * Same findings-only contract as the code-audit profile: only `finding`
+   * nodes enter the `## 发现` section, ordered by severity, confirmed by
+   * default and `options.includeAll` for every finding node.
    * @param {object} task - task record.
-   * @param {object} snapshot - nodes/entities of the task.
+   * @param {object} snapshot - nodes/entities/coverage of the task.
+   * @param {{includeAll?: boolean}} [options] - report options.
    * @returns {string} markdown report.
    */
-  report(task, snapshot) {
-    const findings = snapshot.nodes?.filter((node) => node.kind === 'finding') ?? []
-    const facts = snapshot.nodes?.filter(isObservationFact) ?? []
-    const rank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
-    const sorted = findings.slice().sort((left, right) => {
-      const bySeverity = (rank[left.payload?.severity] ?? 5) - (rank[right.payload?.severity] ?? 5)
-      if (bySeverity !== 0) return bySeverity
-      return String(left.createdAt).localeCompare(String(right.createdAt))
+  report(task, snapshot, options = {}) {
+    return renderTaskReport({
+      title: '调研报告',
+      profile: docResearchProfile,
+      task,
+      snapshot,
+      includeAll: options?.includeAll === true,
     })
-    const lines = [
-      `# 文档调研报告：${task.target}`,
-      '',
-      `- 任务：${task.id}`,
-      `- 状态：${task.state}${task.stoppedReason ? `（${task.stoppedReason}）` : ''}`,
-      `- 轮次：${task.rounds}`,
-      `- 生成时间：${new Date().toISOString()}`,
-      `- 已覆盖文档：${snapshot.coverage?.covered ?? 0} / ${snapshot.coverage?.total ?? 0}`,
-      `- 事实：${facts.length}`,
-      `- 发现：${findings.length}`,
-      '',
-      '## 发现',
-      '',
-    ]
-    if (sorted.length === 0) lines.push('本次未记录发现。')
-    else {
-      for (const finding of sorted) {
-        const payload = finding.payload ?? {}
-        lines.push(`### [${payload.severity ?? 'info'}] ${payload.title ?? finding.id}`)
-        if (payload.evidence) lines.push('', '```', String(payload.evidence), '```')
-        lines.push('')
-      }
-    }
-    return lines.join('\n')
   },
 }

@@ -3,7 +3,7 @@
  * domain-neutral. Entities are repository objects, the coverage unit is a
  * file, and findings are defects or risks in reviewed code.
  */
-import { isObservationFact } from '../model.js'
+import { renderTaskReport } from '../report.js'
 
 export const codeAuditProfile = {
   id: 'code-audit',
@@ -95,55 +95,23 @@ export const codeAuditProfile = {
 
   /**
    * Render the closing report for one finished task.
+   *
+   * Findings only: the `## 发现` section is fed exclusively by `finding` nodes,
+   * sorted by severity (critical → info). A finding enters the section when its
+   * graph state is `confirmed`; `options.includeAll` opens it to every finding
+   * node. Facts remain a count/short summary, never findings.
    * @param {object} task - task record.
-   * @param {object} snapshot - nodes/entities of the task.
+   * @param {object} snapshot - nodes/entities/coverage of the task.
+   * @param {{includeAll?: boolean}} [options] - report options.
    * @returns {string} markdown report.
    */
-  report(task, snapshot) {
-    const facts = (snapshot.nodes ?? []).filter(isObservationFact)
-    const findings = snapshot.nodes.filter((node) => node.kind === 'finding')
-    const rank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }
-    const sorted = findings.slice().sort((left, right) => {
-      const bySeverity = (rank[left.payload?.severity] ?? 5) - (rank[right.payload?.severity] ?? 5)
-      if (bySeverity !== 0) return bySeverity
-      return String(left.createdAt).localeCompare(String(right.createdAt))
+  report(task, snapshot, options = {}) {
+    return renderTaskReport({
+      title: '审计报告',
+      profile: codeAuditProfile,
+      task,
+      snapshot,
+      includeAll: options?.includeAll === true,
     })
-    const covered = snapshot.coverage?.covered ?? 0
-    const total = snapshot.coverage?.total ?? 0
-    const lines = [
-      `# 代码库审计报告：${task.target}`,
-      '',
-      `- 任务：${task.id}`,
-      `- 状态：${task.state}${task.stoppedReason ? `（${task.stoppedReason}）` : ''}`,
-      `- 轮次：${task.rounds}`,
-      `- 生成时间：${new Date().toISOString()}`,
-      `- 覆盖：${covered} / ${total} ${snapshot.coverage?.unit ?? 'file'}`,
-      `- 实体：${snapshot.counts?.entities ?? 0}`,
-      `- 事实：${facts.length}`,
-      `- 发现：${findings.length}`,
-      '',
-      '## 发现',
-      '',
-    ]
-    if (sorted.length === 0) {
-      lines.push('本次未记录发现。')
-    } else {
-      for (const finding of sorted) {
-        const payload = finding.payload ?? {}
-        lines.push(`### [${payload.severity ?? 'info'}] ${payload.title ?? finding.id}`)
-        if (payload.summary && payload.summary !== payload.title) lines.push('', String(payload.summary))
-        if (payload.evidence) lines.push('', '```', String(payload.evidence), '```')
-        lines.push('')
-      }
-    }
-    if (facts.length > 0) {
-      lines.push('## 事实摘要', '')
-      for (const fact of facts.slice(0, 15)) {
-        lines.push(`- ${fact.payload?.summary ?? fact.id}`)
-      }
-      if (facts.length > 15) lines.push(`- …共 ${facts.length} 条`)
-      lines.push('')
-    }
-    return lines.join('\n')
   },
 }

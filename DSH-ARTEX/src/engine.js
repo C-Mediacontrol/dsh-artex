@@ -8,6 +8,7 @@ import { snapshotOf } from './snapshot.js'
 import { plannerPrompt, verifierPrompt, workerPrompt } from './prompts.js'
 import { compactTask } from './digest.js'
 import { getFinding } from './findings.js'
+import { findingViews } from './report.js'
 import { RetestError, finishRetest, startRetest as startRetestRecord } from './retests.js'
 import { isTerminal } from './task-status.js'
 
@@ -653,14 +654,17 @@ async function waitForWorkers(workers) {
  * Append one bounded activity record for observability.
  *
  * `sessionRef` is the host child session id of the activation the row belongs
- * to; `phase` marks the planner start/end pair. Older rows have neither, and
- * the session ledger reports those as `unknown` rather than guessing.
+ * to; `phase` marks the planner start/end pair. A planner `end` also carries
+ * the settle disposition (`outcome`) and the failure text (`error`), so the
+ * session ledger can distinguish a successful round from a failed/stopped one
+ * instead of treating every end as `done`. Older rows have neither, and the
+ * session ledger reports those as `unknown`/task-derived rather than guessing.
  * @param {object} store - kernel store.
  * @param {string} taskId - task id.
  * @param {string} kind - planner/worker/engine.
  * @param {string} text - short description.
  * @param {string} [intentId] - related intent.
- * @param {{sessionRef?: string|null, phase?: 'start'|'end'}} [options] - session identity.
+ * @param {{sessionRef?: string|null, phase?: 'start'|'end', outcome?: 'done'|'failed'|'stopped', error?: string|null}} [options] - session identity and settle disposition.
  * @returns {Promise<object|null>} the stored activity, or null when skipped.
  */
 async function recordActivity(store, taskId, kind, text, intentId, options = {}) {
@@ -676,6 +680,10 @@ async function recordActivity(store, taskId, kind, text, intentId, options = {})
       createdAt: nowIso(),
     }
     if (options.phase === 'start' || options.phase === 'end') activity.phase = options.phase
+    if (options.outcome === 'done' || options.outcome === 'failed' || options.outcome === 'stopped') {
+      activity.outcome = options.outcome
+    }
+    if (typeof options.error === 'string' && options.error !== '') activity.error = options.error
     await store.putActivity(activity)
     return activity
   } catch {
@@ -703,8 +711,12 @@ function progressSignature(state, store, task, profile) {
  * The child identity is recorded on two activities (a `start` and an `end`
  * phase sharing one `sessionRef`) so the sessions ledger can show a planner
  * row while the round is still running and close it when the activation
- * settles. A dispatch failure has no child id, so it is recorded without a
- * ref and the ledger labels the attempt `unknown` instead of inventing one.
+ * settles. The `end` row also records how the activation settled (`done`,
+ * `failed`, `stopped`), because an abort or an error writes the same end row as
+ * a successful round; the ledger needs that disposition to avoid reporting
+ * every finished planner as `done`. A dispatch failure has no child id, so it
+ * is recorded without a ref and the ledger labels the attempt `unknown`
+ * instead of inventing one.
  * @param {object} state - plugin state.
  * @param {object} run - engine run.
  * @param {object} task - task record (already advanced to this round).
@@ -739,12 +751,35 @@ async function activatePlan(state, run, task, profile, store) {
     sessionRef: childId,
     phase: 'start',
   })
+  // Settle disposition: a result resolves for every outcome, and an aborted or
+  // failed one must not be shown as a successful round.
+  let outcome = 'done'
+  let failure = null
   try {
-    await activation.result
+    const result = await activation.result
+    const stopReason = result?.stopReason ?? 'completed'
+    if (stopReason === 'aborted') {
+      outcome = 'stopped'
+      failure = `planner round ${round} stopped`
+    } else if (stopReason !== 'completed') {
+      outcome = 'failed'
+      failure = `planner round ${round} ended with ${stopReason}`
+    }
+  } catch (error) {
+    const timedOut = signal.reason?.name === 'TimeoutError'
+    outcome = run.controller.signal.aborted ? 'stopped' : 'failed'
+    failure = outcome === 'stopped'
+      ? `planner round ${round} stopped`
+      : timedOut
+        ? `planner round ${round} timed out`
+        : `planner round ${round} failed: ${error?.message ?? error}`
+    throw error
   } finally {
     await recordActivity(store, task.id, 'planner', `round ${round} end`, null, {
       sessionRef: childId,
       phase: 'end',
+      outcome,
+      error: failure,
     })
   }
 }
@@ -866,7 +901,14 @@ async function finish(state, store, task, nextState, reason, agent, { force = fa
   try {
     const profile = state.profiles?.[task.profile]
     if (profile?.report) {
-      const snapshot = { ...snapshotOf(store, task, profile), nodes: store.listNodes(task.id) }
+      const snapshot = {
+        ...snapshotOf(store, task, profile),
+        nodes: store.listNodes(task.id),
+        // Findings-only report: the entity inventory feeds the per-kind asset
+        // counts and the business views carry the nine-state status.
+        entities: store.listEntities(task.id),
+        findingViews: findingViews(store, task.id),
+      }
       const markdown = profile.report(
         { ...task, status, state: status, paused: false, queued: false, stoppedReason: reason },
         snapshot,

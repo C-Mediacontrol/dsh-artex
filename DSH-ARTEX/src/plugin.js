@@ -39,6 +39,16 @@ import {
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
 import { assetCoverageIndex, coverageGraph, entityKindOrder, taskCoverage } from './coverage.js'
+import { NODES_PAGE_DEFAULT_SIZE, NODES_PAGE_MAX_SIZE, nodesPage } from './nodes-page.js'
+import {
+  findingBundle,
+  findingViews,
+  renderFindingsCsv,
+  renderFindingsJson,
+  renderFindingsMarkdown,
+  reportFindingViews,
+} from './report.js'
+import { createZip } from './zip.js'
 
 /** Cordis plugin name. */
 export const name = 'dsh-explore'
@@ -63,13 +73,45 @@ const PROFILES = { 'code-audit': codeAuditProfile, 'doc-research': docResearchPr
  * Render a task's report from the current graph.
  * @param {object} store - kernel store.
  * @param {object} task - task record.
+ * @param {{includeAll?: boolean}} [options] - report options.
  * @returns {string} markdown.
  */
-function markdownFor(store, task) {
+function markdownFor(store, task, options = {}) {
   const profile = PROFILES[task.profile]
   if (!profile) return ''
-  const snapshot = { ...snapshotOf(store, task, profile), nodes: store.listNodes(task.id) }
-  return profile.report(task, snapshot)
+  const snapshot = {
+    ...snapshotOf(store, task, profile),
+    // The report renders only finding nodes, but it still needs the entity
+    // inventory for the per-kind asset counts and the business layer for the
+    // nine-state status shown next to each finding.
+    nodes: store.listNodes(task.id),
+    entities: store.listEntities(task.id),
+    findingViews: findingViews(store, task.id),
+  }
+  return profile.report(task, snapshot, { includeAll: options.includeAll === true })
+}
+
+/**
+ * Whether one query value asks for `includeAll`.
+ * @param {string|null} value - raw query value.
+ * @returns {boolean} true for `1`/`true`/`yes`/`on`.
+ */
+function queryFlag(value) {
+  if (value == null || value === '') return false
+  return ['1', 'true', 'yes', 'on'].includes(String(value).trim().toLowerCase())
+}
+
+/**
+ * Resolve the task named by a report query: `taskId` first, then `sessionId`.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL.
+ * @returns {object|undefined} task record.
+ */
+function taskFromReportQuery(store, url) {
+  const taskId = (url.searchParams.get('taskId') ?? '').trim()
+  if (taskId) return store.getTask(taskId)
+  const sessionId = (url.searchParams.get('sessionId') ?? '').trim()
+  return sessionId ? store.taskForSession(sessionId) : undefined
 }
 
 /**
@@ -105,37 +147,6 @@ function taskSummary(store, task) {
     updatedAt: task.updatedAt,
     findings: nodes.filter((node) => node.kind === 'finding').length,
   }
-}
-
-/**
- * CSV-escape one cell.
- * @param {unknown} value - cell value.
- * @returns {string} quoted cell.
- */
-function csvCell(value) {
-  return `"${String(value ?? '').replace(/"/g, '""')}"`
-}
-
-/**
- * Export findings as CSV.
- * @param {object} store - kernel store.
- * @param {object} task - task record.
- * @returns {string} CSV text.
- */
-function findingsCsv(store, task) {
-  const rows = [['id', 'severity', 'title', 'summary', 'evidence', 'createdAt'].map(csvCell).join(',')]
-  for (const finding of store.listNodes(task.id).filter((node) => node.kind === 'finding')) {
-    const payload = finding.payload ?? {}
-    rows.push([
-      finding.id,
-      payload.severity ?? 'info',
-      payload.title ?? '',
-      payload.summary ?? '',
-      payload.evidence ?? '',
-      finding.createdAt,
-    ].map(csvCell).join(','))
-  }
-  return rows.join('\n')
 }
 
 /**
@@ -244,52 +255,177 @@ export function apply(ctx, config) {
       },
     }), 'dsh-explore: snapshot route')
 
+    // ── report: live Markdown snapshot + findings CSV/JSON ────────────────
+    // The report is a projection, not a stored artifact: any task state can be
+    // rendered. `includeAll` opens the finding section to unconfirmed nodes.
     scoped.effect(() => scoped.webServer.register({
       kind: 'exact',
       path: '/dsh-explore/api/report',
       resource: async (request) => {
         try {
           const url = new URL(request.url, 'http://127.0.0.1')
-          const sessionId = url.searchParams.get('sessionId') ?? ''
-          const format = (url.searchParams.get('format') ?? 'md').toLowerCase()
+          const format = (url.searchParams.get('format') ?? 'md').trim().toLowerCase()
+          const includeAll = queryFlag(url.searchParams.get('includeAll'))
           const store = await state.storePromise
-          const task = store.taskForSession(sessionId)
+          const task = taskFromReportQuery(store, url)
           if (!task) {
             return new Response(JSON.stringify({ error: 'no task for this session' }), {
               status: 404,
               headers: { 'content-type': 'application/json; charset=utf-8' },
             })
           }
+          if (format === 'md') {
+            return new Response(markdownFor(store, task, { includeAll }), {
+              status: 200,
+              headers: {
+                'content-type': 'text/markdown; charset=utf-8',
+                'cache-control': 'no-store',
+              },
+            })
+          }
           if (format === 'csv') {
-            return new Response(findingsCsv(store, task), {
+            const views = reportFindingViews(findingViews(store, task.id), includeAll)
+            return new Response(renderFindingsCsv(views), {
               status: 200,
               headers: {
                 'content-type': 'text/csv; charset=utf-8',
                 'content-disposition': `attachment; filename="${task.id}-findings.csv"`,
+                'cache-control': 'no-store',
               },
             })
           }
           if (format === 'json') {
+            const views = reportFindingViews(findingViews(store, task.id), includeAll)
             return new Response(JSON.stringify({
               task: taskSummary(store, task),
-              findings: store.listNodes(task.id).filter((node) => node.kind === 'finding'),
+              generatedAt: nowIso(),
+              findings: views,
             }, null, 2), {
               status: 200,
-              headers: { 'content-type': 'application/json; charset=utf-8' },
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+              },
             })
           }
-          return new Response(markdownFor(store, task), {
-            status: 200,
-            headers: { 'content-type': 'text/markdown; charset=utf-8' },
+          return new Response(JSON.stringify({ error: `unsupported format: ${format}` }), {
+            status: 400,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
           })
         } catch (error) {
           return new Response(JSON.stringify({ error: String(error?.message ?? error) }), {
-            status: 500,
+            status: Number(error?.status) || 500,
             headers: { 'content-type': 'application/json; charset=utf-8' },
           })
         }
       },
     }), 'dsh-explore: report route')
+
+    // ── findings export: four formats, zero dependencies ──────────────────
+    // `md-single`, `md-zip`, `csv` and `json` all read the same business-layer
+    // projection, so a row keeps its nine-state status and report in every
+    // format. The export is task-scoped; an unknown task is a 404.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/findings/export',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          const taskId = (url.searchParams.get('taskId') ?? '').trim()
+          if (!taskId) {
+            return jsonResponse(400, { error: 'taskId is required' })
+          }
+          const format = (url.searchParams.get('format') ?? 'md-single').trim().toLowerCase()
+          const store = await state.storePromise
+          const task = store.getTask(taskId)
+          if (!task) return jsonResponse(404, { error: `unknown task ${taskId}` })
+          const views = findingViews(store, task.id)
+          if (format === 'md-single') {
+            return new Response(renderFindingsMarkdown(task, views), {
+              status: 200,
+              headers: {
+                'content-type': 'text/markdown; charset=utf-8',
+                'content-disposition': `attachment; filename="${task.id}-findings.md"`,
+                'cache-control': 'no-store',
+              },
+            })
+          }
+          if (format === 'md-zip') {
+            const bundle = findingBundle(task, views)
+            const archive = createZip(bundle.entries)
+            return new Response(archive, {
+              status: 200,
+              headers: {
+                'content-type': 'application/zip',
+                'content-disposition': `attachment; filename="${task.id}-findings.zip"`,
+                'cache-control': 'no-store',
+              },
+            })
+          }
+          if (format === 'csv') {
+            return new Response(renderFindingsCsv(views), {
+              status: 200,
+              headers: {
+                'content-type': 'text/csv; charset=utf-8',
+                'content-disposition': `attachment; filename="${task.id}-findings.csv"`,
+                'cache-control': 'no-store',
+              },
+            })
+          }
+          if (format === 'json') {
+            return new Response(renderFindingsJson(views), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'content-disposition': `attachment; filename="${task.id}-findings.json"`,
+                'cache-control': 'no-store',
+              },
+            })
+          }
+          return jsonResponse(400, { error: `unsupported format: ${format}` })
+        } catch (error) {
+          return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: findings export route')
+
+    // ── broadcast board: paged exploration nodes ──────────────────────────
+    // One page carries everything a broadcast row needs: the nodes, the edges
+    // touching them, the far-end node summaries (`refs`) and the anchor targets
+    // resolved to asset labels (`assets`). `origin` is kept: it is the start of
+    // the broadcast, not hidden context.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/nodes',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          const store = await state.storePromise
+          const taskId = (url.searchParams.get('taskId') ?? '').trim()
+          const sessionId = (url.searchParams.get('sessionId') ?? '').trim()
+          const task = taskId ? store.getTask(taskId) : (sessionId ? store.taskForSession(sessionId) : undefined)
+          if (!taskId && !sessionId) throw httpError(400, 'taskId is required')
+          if (!task) throw httpError(404, `unknown task ${taskId || sessionId}`)
+          const page = queryInt(url.searchParams.get('page'), 1, 1, Number.MAX_SAFE_INTEGER)
+          const size = queryInt(
+            url.searchParams.get('size'),
+            NODES_PAGE_DEFAULT_SIZE,
+            1,
+            NODES_PAGE_MAX_SIZE,
+          )
+          return jsonResponse(200, nodesPage(store, task.id, {
+            page,
+            size,
+            kind: url.searchParams.get('kind') ?? '',
+            state: url.searchParams.get('state') ?? '',
+            q: url.searchParams.get('q') ?? '',
+            order: url.searchParams.get('order') ?? 'desc',
+          }))
+        } catch (error) {
+          return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: nodes route')
 
     scoped.effect(() => scoped.webServer.register({
       kind: 'exact',
