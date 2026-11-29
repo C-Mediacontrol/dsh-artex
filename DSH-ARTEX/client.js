@@ -4410,7 +4410,7 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: {
           flex: '1 1 auto',
-          height: 'calc(100dvh - 235px)',
+          height: 'calc(100dvh - 420px)',
           minHeight: '420px',
           minWidth: 0,
           overflow: 'hidden',
@@ -4504,7 +4504,7 @@ window.__ModuleLoader__.load({
             minHeight: 0,
             overflow: 'auto',
             overscrollBehavior: 'contain',
-            padding: rendered ? '12px 16px 18px' : '12px 14px',
+            padding: rendered ? '12px 16px 140px' : '12px 14px 140px',
             boxSizing: 'border-box',
           },
         }, rendered
@@ -5783,7 +5783,7 @@ window.__ModuleLoader__.load({
           // The two panes below own their scrolling. A viewport-relative height
           // keeps the page itself still, so reading a worker transcript never
           // drags the session list along with it.
-          height: 'calc(100dvh - 235px)',
+          height: 'calc(100dvh - 420px)',
           minHeight: '420px',
           minWidth: 0,
           overflow: 'hidden',
@@ -5852,7 +5852,7 @@ window.__ModuleLoader__.load({
           flex: 1,
           minHeight: 0,
           overflow: 'auto',
-          padding: '4px 6px 8px',
+          padding: '4px 6px 140px',
           display: 'flex',
           flexDirection: 'column',
           gap: '2px',
@@ -5881,7 +5881,7 @@ window.__ModuleLoader__.load({
           flex: 1,
           minHeight: 0,
           overflow: 'auto',
-          padding: '10px 12px',
+          padding: '10px 12px 140px',
           display: 'flex',
           flexDirection: 'column',
           gap: '8px',
@@ -6998,7 +6998,7 @@ window.__ModuleLoader__.load({
             flex: 1,
             minHeight: 0,
             overflow: 'auto',
-            padding: '8px 10px',
+            padding: '8px 10px 140px',
             display: 'flex',
             flexDirection: 'column',
             gap: '6px',
@@ -7027,7 +7027,7 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: {
           flex: '1 1 auto',
-          height: 'calc(100dvh - 235px)',
+          height: 'calc(100dvh - 420px)',
           minHeight: '420px',
           minWidth: 0,
           overflow: 'hidden',
@@ -7073,7 +7073,7 @@ window.__ModuleLoader__.load({
           flex: 1,
           minHeight: 0,
           overflow: 'auto',
-          padding: '6px',
+          padding: '6px 6px 140px',
           display: 'flex',
           flexDirection: 'column',
           gap: '4px',
