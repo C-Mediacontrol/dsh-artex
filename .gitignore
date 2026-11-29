@@ -32,3 +32,4 @@ $RECYCLE.BIN/
 
 # 会话凭据（含登录 cookies + XSRF-TOKEN，禁止入库）——所有 *tokens.json
 **/*tokens.json
+DSH-ARTEX/.superpowers/
