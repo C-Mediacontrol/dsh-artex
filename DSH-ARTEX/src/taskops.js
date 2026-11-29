@@ -150,6 +150,34 @@ async function registerScopeEntities(store, task, scope) {
 }
 
 /**
+ * Materialize scope entities gradually, after the task exists and the caller
+ * has returned. Task creation must not wait on hundreds of durable writes;
+ * coverage already reads `task.scope`, and the asset list fills in as batches
+ * land. Batches yield to the event loop so the planner and UI stay responsive.
+ * @param {object} store - kernel store.
+ * @param {object} task - created task.
+ * @param {Array<{kind: string, key: string}>} scope - canonical scope rows.
+ * @returns {void}
+ */
+function seedScopeInBackground(store, task, scope) {
+  const BATCH = 10
+  void (async () => {
+    const known = new Set(
+      store.listEntities(task.id).map((entity) => `${entity.kind}${SCOPE_SEPARATOR}${entity.key}`),
+    )
+    for (let index = 0; index < scope.length; index += BATCH) {
+      for (const row of scope.slice(index, index + BATCH)) {
+        const identity = `${row.kind}${SCOPE_SEPARATOR}${row.key}`
+        if (known.has(identity)) continue
+        known.add(identity)
+        await store.putEntity(buildEntity({ taskId: task.id, kind: row.kind, key: row.key }))
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+  })().catch(() => {})
+}
+
+/**
  * Create one task with its origin root, initial goals, hints and spawns edges.
  *
  * The scope is resolved first (`profile.scopeFor(target)` unless the caller
@@ -185,6 +213,8 @@ export async function createTask(store, spec) {
     } catch {
       // The task still starts; workers materialize entities later.
     }
+  } else {
+    seedScopeInBackground(store, task, scope)
   }
 
   // Every task gets exactly one root fact (spec §2.2/D10). The summary falls
