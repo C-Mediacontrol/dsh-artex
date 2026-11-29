@@ -374,6 +374,12 @@ export function registerTools({ ctx, settings, storePromise, profiles, engine })
       output: textOutput(),
       async execute(args, exec) {
         const store = await storePromise
+        // A verifier is bound to one retest row and reviews an existing
+        // finding; starting a new exploration task would escape that scope.
+        // Refuse before any task/session bookkeeping is written.
+        if (isVerifierSession(store, exec)) {
+          return dump({ started: false, error: 'verifier sessions may not start exploration tasks' })
+        }
         const sessionId = exec.agent?.id
         if (!sessionId) return dump({ started: false, error: 'no calling agent' })
         if (store.taskForSession(sessionId)) {

@@ -5,6 +5,7 @@ import { apply } from '../src/plugin.js'
 import { buildNode, buildTask } from '../src/model.js'
 import { createMemoryStore } from '../src/store.js'
 import { createEngine } from '../src/engine.js'
+import { registerTools } from '../src/tools.js'
 import {
   INTENT_CONTROL_ACTIONS,
   canControlIntent,
@@ -156,11 +157,12 @@ function insertEdge(domain, overrides) {
 }
 
 async function post(routes, path, body, headerOverrides = {}) {
-  const route = routes.find((item) => item.path === path)
+  const route = routes.find((item) => item.path === path.split('?')[0])
   assert.ok(route?.handler, `missing handler route ${path}`)
 
   const request = new EventEmitter()
   request.method = 'POST'
+  request.url = path
   request.headers = { ...SAME_ORIGIN, ...headerOverrides }
 
   const response = {
@@ -790,33 +792,113 @@ test('GET /sessions/events：归一化分页；缺服务或读取失败降级 un
       ]
     },
   }
-  const { routes } = await setup({ sessionQuery })
+  const { domain, routes } = await setup({ sessionQuery })
+  const task = insertTask(domain)
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-1' },
+  })
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-broken' },
+  })
+  const base = `${EVENTS}?taskId=${encodeURIComponent(task.id)}`
 
-  const first = await getJson(routes, `${EVENTS}?ref=child-1&limit=2`)
+  const first = await getJson(routes, `${base}&ref=child-1&limit=2`)
   assert.equal(first.status, 200)
   assert.equal(first.payload.unavailable, false)
   assert.deepEqual(first.payload.events.map((row) => row.kind), ['text', 'tool_result'])
   assert.equal(first.payload.nextBefore, 2)
   assert.equal(first.payload.hasMore, true)
 
-  const second = await getJson(routes, `${EVENTS}?ref=child-1&before=2&limit=2`)
+  const second = await getJson(routes, `${base}&ref=child-1&before=2&limit=2`)
   assert.deepEqual(second.payload.events.map((row) => row.kind), ['tool_use'])
   assert.equal(second.payload.hasMore, false)
   assert.deepEqual(calls, ['child-1', 'child-1'])
 
-  assert.equal((await getJson(routes, EVENTS)).status, 400)
-  assert.equal((await getJson(routes, `${EVENTS}?ref=child-1&before=abc`)).status, 400)
-  assert.equal((await getJson(routes, `${EVENTS}?ref=child-1&limit=0`)).status, 200)
+  assert.equal((await getJson(routes, `${EVENTS}?ref=child-1`)).status, 400)
+  assert.equal((await getJson(routes, `${EVENTS}?taskId=task_missing&ref=child-1`)).status, 404)
+  assert.equal((await getJson(routes, `${EVENTS}?taskId=${task.id}`)).status, 400)
+  assert.equal((await getJson(routes, `${base}&ref=child-1&before=abc`)).status, 400)
+  assert.equal((await getJson(routes, `${base}&ref=child-1&limit=0`)).status, 200)
 
-  const broken = await getJson(routes, `${EVENTS}?ref=child-broken`)
+  const broken = await getJson(routes, `${base}&ref=child-broken`)
   assert.equal(broken.status, 200)
   assert.deepEqual(broken.payload, { events: [], unavailable: true })
 
-  // No sessionQuery service at all: the same explicit degraded payload.
+  // No sessionQuery service at all: the same explicit degraded payload, but
+  // only after the ref resolved inside the named task.
   const bare = await setup()
-  const degraded = await getJson(bare.routes, `${EVENTS}?ref=child-1`)
+  const bareTask = insertTask(bare.domain)
+  insertNode(bare.domain, {
+    taskId: bareTask.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-1' },
+  })
+  const degraded = await getJson(
+    bare.routes,
+    `${EVENTS}?taskId=${bareTask.id}&ref=child-1`,
+  )
   assert.equal(degraded.status, 200)
   assert.deepEqual(degraded.payload, { events: [], unavailable: true })
+})
+
+test('GET /sessions/events：读取成功但为空是空日志，不是 unavailable', async () => {
+  const sessionQuery = {
+    async listEvents() {
+      return []
+    },
+    async readSession() {
+      return { events: [] }
+    },
+  }
+  const { domain, routes } = await setup({ sessionQuery })
+  const task = insertTask(domain)
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'done',
+    payload: { workerSessionRef: 'child-empty' },
+  })
+
+  const empty = await getJson(routes, `${EVENTS}?taskId=${task.id}&ref=child-empty`)
+  assert.equal(empty.status, 200)
+  assert.deepEqual(empty.payload.events, [])
+  assert.equal(empty.payload.unavailable, false)
+  assert.equal(empty.payload.total, 0)
+  assert.equal(empty.payload.hasMore, false)
+
+  // The index read failed but the full-log read succeeded with no events: the
+  // snapshot is a successful read, so the transcript is empty and available.
+  const onlySnapshot = await setup({
+    sessionQuery: {
+      async listEvents() {
+        throw new Error('index unavailable')
+      },
+      async readSession() {
+        return { events: [] }
+      },
+    },
+  })
+  const snapshotTask = insertTask(onlySnapshot.domain)
+  insertNode(onlySnapshot.domain, {
+    taskId: snapshotTask.id,
+    kind: 'intent',
+    state: 'done',
+    payload: { workerSessionRef: 'child-empty' },
+  })
+  const fromSnapshot = await getJson(
+    onlySnapshot.routes,
+    `${EVENTS}?taskId=${snapshotTask.id}&ref=child-empty`,
+  )
+  assert.equal(fromSnapshot.status, 200)
+  assert.deepEqual(fromSnapshot.payload.events, [])
+  assert.equal(fromSnapshot.payload.unavailable, false)
 })
 
 test('GET /sessions/events：轻量 listEvents 时用 readSession 补全真实 payload', async () => {
@@ -849,8 +931,15 @@ test('GET /sessions/events：轻量 listEvents 时用 readSession 补全真实 p
       }
     },
   }
-  const { routes } = await setup({ sessionQuery })
-  const response = await getJson(routes, `${EVENTS}?ref=child-1`)
+  const { domain, routes } = await setup({ sessionQuery })
+  const task = insertTask(domain)
+  insertNode(domain, {
+    taskId: task.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-1' },
+  })
+  const response = await getJson(routes, `${EVENTS}?taskId=${task.id}&ref=child-1`)
   assert.equal(response.status, 200)
   assert.deepEqual(calls, [['listEvents', 'child-1'], ['readSession', 'child-1']])
   assert.equal(response.payload.unavailable, false)
@@ -871,10 +960,89 @@ test('GET /sessions/events：轻量 listEvents 时用 readSession 补全真实 p
       },
     },
   })
-  const fallback = await getJson(degraded.routes, `${EVENTS}?ref=child-1`)
+  const fallbackTask = insertTask(degraded.domain)
+  insertNode(degraded.domain, {
+    taskId: fallbackTask.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-1' },
+  })
+  const fallback = await getJson(
+    degraded.routes,
+    `${EVENTS}?taskId=${fallbackTask.id}&ref=child-1`,
+  )
   assert.equal(fallback.status, 200)
   assert.equal(fallback.payload.unavailable, false)
   assert.deepEqual(fallback.payload.events.map((row) => row.kind), ['tool_result', 'tool_use'])
+})
+
+test('sessions 路由按 taskId 隔离 ref：跨任务注入 404，main 仍拒绝 steer', async () => {
+  const agent = makeAgent('s1')
+  const subagents = {
+    async sendMessage() {
+      return 'msg_ok'
+    },
+    interrupt() {},
+  }
+  const { domain, routes } = await setup({
+    agents: { get: () => agent },
+    subagents,
+    sessionQuery: {
+      async listEvents() {
+        return []
+      },
+    },
+  })
+  const taskA = insertTask(domain)
+  const taskB = insertTask(domain)
+  insertNode(domain, {
+    taskId: taskA.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-a' },
+  })
+  insertNode(domain, {
+    taskId: taskB.id,
+    kind: 'intent',
+    state: 'running',
+    payload: { workerSessionRef: 'child-b' },
+  })
+
+  // The ref is addressable through its own task.
+  assert.equal((await getJson(routes, `${EVENTS}?taskId=${taskA.id}&ref=child-a`)).status, 200)
+  // ... and invisible through another task: read, steer and kill all 404.
+  assert.equal((await getJson(routes, `${EVENTS}?taskId=${taskA.id}&ref=child-b`)).status, 404)
+  assert.equal(
+    (await post(routes, MESSAGE, { taskId: taskA.id, ref: 'child-b', message: 'x' })).status,
+    404,
+  )
+  assert.equal((await post(routes, INTERRUPT, { taskId: taskA.id, ref: 'child-b' })).status, 404)
+  // The very same ref still works through the task that recorded it.
+  assert.equal(
+    (await post(routes, MESSAGE, { taskId: taskB.id, ref: 'child-b', message: 'x' })).status,
+    200,
+  )
+
+  // taskId is mandatory for all three routes (body or query); an unknown task
+  // is a 404 and never a ledger scan across tasks.
+  assert.equal((await getJson(routes, `${EVENTS}?ref=child-a`)).status, 400)
+  assert.equal((await post(routes, MESSAGE, { ref: 'child-a', message: 'x' })).status, 400)
+  assert.equal((await post(routes, INTERRUPT, { ref: 'child-a' })).status, 400)
+  assert.equal(
+    (await post(routes, MESSAGE, { taskId: 'task_missing', ref: 'child-a', message: 'x' })).status,
+    404,
+  )
+  // The query spelling is accepted for the POST bodies as well.
+  assert.equal(
+    (await post(routes, `${MESSAGE}?taskId=${taskA.id}`, { ref: 'child-a', message: 'x' })).status,
+    200,
+  )
+  // A ref naming the task's own main session is in the ledger but remains
+  // un-steerable.
+  assert.equal(
+    (await post(routes, MESSAGE, { taskId: taskA.id, ref: taskA.sessionId, message: 'x' })).status,
+    400,
+  )
 })
 
 // ── POST /sessions/message ──────────────────────────────────────────────
@@ -903,7 +1071,7 @@ test('POST /sessions/message：steer 参数、状态门禁与错误码', async (
     payload: { summary: 'finished', workerSessionRef: 'child-done' },
   })
 
-  const ok = await post(routes, MESSAGE, { ref: 'child-live', message: '先看鉴权分支' })
+  const ok = await post(routes, MESSAGE, { taskId: task.id, ref: 'child-live', message: '先看鉴权分支' })
   assert.equal(ok.status, 200)
   assert.equal(ok.payload.ok, true)
   assert.equal(ok.payload.ref, 'child-live')
@@ -918,18 +1086,35 @@ test('POST /sessions/message：steer 参数、状态门禁与错误码', async (
   assert.equal(options.signal.aborted, false)
 
   // The task session cannot be steered through itself.
-  assert.equal((await post(routes, MESSAGE, { ref: 's1', message: 'x' })).status, 400)
-  assert.equal((await post(routes, MESSAGE, { ref: 'child-missing', message: 'x' })).status, 404)
-  assert.equal((await post(routes, MESSAGE, { ref: 'child-done', message: 'x' })).status, 409)
-  assert.equal((await post(routes, MESSAGE, { ref: 'child-live' })).status, 400)
-  assert.equal((await post(routes, MESSAGE, { ref: 'child-live', message: '  ' })).status, 400)
-  assert.equal((await post(routes, MESSAGE, { ref: 'child-live', message: 'x', extra: 1 })).status, 400)
+  assert.equal((await post(routes, MESSAGE, { taskId: task.id, ref: 's1', message: 'x' })).status, 400)
   assert.equal(
-    (await post(routes, MESSAGE, { ref: 'child-live', message: 'x' }, { 'sec-fetch-site': 'cross-site' })).status,
+    (await post(routes, MESSAGE, { taskId: task.id, ref: 'child-missing', message: 'x' })).status,
+    404,
+  )
+  assert.equal((await post(routes, MESSAGE, { taskId: task.id, ref: 'child-done', message: 'x' })).status, 409)
+  assert.equal((await post(routes, MESSAGE, { taskId: task.id, ref: 'child-live' })).status, 400)
+  assert.equal(
+    (await post(routes, MESSAGE, { taskId: task.id, ref: 'child-live', message: '  ' })).status,
+    400,
+  )
+  assert.equal(
+    (await post(routes, MESSAGE, { taskId: task.id, ref: 'child-live', message: 'x', extra: 1 })).status,
+    400,
+  )
+  assert.equal(
+    (await post(routes, MESSAGE, {
+      taskId: task.id,
+      ref: 'child-live',
+      message: 'x',
+    }, { 'sec-fetch-site': 'cross-site' })).status,
     403,
   )
   assert.equal(
-    (await post(routes, MESSAGE, { ref: 'child-live', message: 'x' }, { 'content-type': 'text/plain' })).status,
+    (await post(routes, MESSAGE, {
+      taskId: task.id,
+      ref: 'child-live',
+      message: 'x',
+    }, { 'content-type': 'text/plain' })).status,
     403,
   )
   assert.equal((await post(routes, MESSAGE, '{')).status, 400)
@@ -944,7 +1129,7 @@ test('POST /sessions/message：任务会话不活跃时 409', async () => {
     state: 'running',
     payload: { workerSessionRef: 'child-live' },
   })
-  const response = await post(routes, MESSAGE, { ref: 'child-live', message: 'x' })
+  const response = await post(routes, MESSAGE, { taskId: task.id, ref: 'child-live', message: 'x' })
   assert.equal(response.status, 409)
   assert.match(response.payload.error, /not live/)
 })
@@ -973,24 +1158,73 @@ test('POST /sessions/interrupt：宿主 interrupt 参数、默认 reason 与门�
     payload: { workerSessionRef: 'child-stopped' },
   })
 
-  const ok = await post(routes, INTERRUPT, { ref: 'child-live', reason: '卡住了' })
+  const ok = await post(routes, INTERRUPT, { taskId: task.id, ref: 'child-live', reason: '卡住了' })
   assert.equal(ok.status, 200)
   assert.deepEqual(ok.payload, { ok: true, ref: 'child-live', reason: '卡住了' })
   assert.deepEqual(interrupts[0], ['child-live', { kind: 'user', reason: '卡住了' }])
 
-  const fallback = await post(routes, INTERRUPT, { ref: 'child-live' })
+  const fallback = await post(routes, INTERRUPT, { taskId: task.id, ref: 'child-live' })
   assert.equal(fallback.status, 200)
   assert.deepEqual(interrupts[1], ['child-live', { kind: 'user', reason: 'user' }])
 
-  assert.equal((await post(routes, INTERRUPT, { ref: 's1' })).status, 400)
-  assert.equal((await post(routes, INTERRUPT, { ref: 'child-missing' })).status, 404)
-  assert.equal((await post(routes, INTERRUPT, { ref: 'child-stopped' })).status, 409)
-  assert.equal((await post(routes, INTERRUPT, { ref: 'child-live', reason: 42 })).status, 400)
-  assert.equal((await post(routes, INTERRUPT, { ref: 'child-live', other: 1 })).status, 400)
+  assert.equal((await post(routes, INTERRUPT, { taskId: task.id, ref: 's1' })).status, 400)
+  assert.equal((await post(routes, INTERRUPT, { taskId: task.id, ref: 'child-missing' })).status, 404)
+  assert.equal((await post(routes, INTERRUPT, { taskId: task.id, ref: 'child-stopped' })).status, 409)
   assert.equal(
-    (await post(routes, INTERRUPT, { ref: 'child-live' }, { origin: 'http://evil.example' })).status,
+    (await post(routes, INTERRUPT, { taskId: task.id, ref: 'child-live', reason: 42 })).status,
+    400,
+  )
+  assert.equal((await post(routes, INTERRUPT, { taskId: task.id, ref: 'child-live', other: 1 })).status, 400)
+  assert.equal((await post(routes, INTERRUPT, { ref: 'child-live' })).status, 400)
+  assert.equal(
+    (await post(routes, INTERRUPT, { taskId: task.id, ref: 'child-live' }, { origin: 'http://evil.example' })).status,
     403,
   )
+})
+
+// ── explore_start verifier gate ─────────────────────────────────────────
+
+test('explore_start 拒绝 verifier 会话且不创建任务，其他会话不受影响', async () => {
+  const store = createMemoryStore()
+  const definitions = []
+  const state = {
+    ctx: { tools: { register(definition) { definitions.push(definition) } } },
+    settings: { maxRounds: 2, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+    storePromise: Promise.resolve(store),
+    profiles: { 'code-audit': PROFILE },
+    engine: { start: async () => false, running: () => false },
+  }
+  registerTools(state)
+  await store.putRetestRow({
+    id: 'retest-1',
+    findingId: 'finding-1',
+    status: 'running',
+    sessionRef: 'verifier-1',
+    verdict: '',
+    notes: '',
+    summary: '',
+    evidence: '',
+    error: '',
+  })
+  const start = definitions.find((definition) => definition.name === 'explore_start')
+  assert.ok(start)
+
+  const blocked = JSON.parse(await start.execute(
+    { target: 'fixtures/chain-demo' },
+    { agent: { id: 'verifier-1', session: {} } },
+  ))
+  assert.equal(blocked.started, false)
+  assert.match(blocked.error, /verifier sessions may not start exploration tasks/)
+  assert.equal(store.listTasks().length, 0)
+
+  // The gate is scoped to verifier sessions, not a blanket refusal.
+  const allowed = JSON.parse(await start.execute(
+    { target: 'fixtures/chain-demo' },
+    { agent: { id: 'worker-1', session: {} } },
+  ))
+  assert.equal(allowed.started, false) // the fake engine declines to start
+  assert.equal(typeof allowed.taskId, 'string')
+  assert.equal(store.listTasks().length, 1)
 })
 
 // ── POST /intents/control ───────────────────────────────────────────────

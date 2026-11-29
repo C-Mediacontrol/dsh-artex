@@ -35,6 +35,7 @@ import {
   controlIntent,
   listSessions,
   pageSessionEvents,
+  transcriptFrom,
 } from './sessions.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
@@ -640,7 +641,10 @@ export function apply(ctx, config) {
     // The ledger is a pure store projection (engine's live-run bit included),
     // so it is a `resource` route. The transcript reads the host session log
     // through `sessionQuery`; an absent/broken service degrades to an explicit
-    // `{events: [], unavailable: true}` instead of failing the tab.
+    // `{events: [], unavailable: true}` instead of failing the tab. Every
+    // ref-addressed route is task-scoped: the ref must be a row of *that*
+    // task's ledger, so a caller holding taskId A cannot read or steer a child
+    // session that only appears in task B's ledger.
     scoped.effect(() => scoped.webServer.register({
       kind: 'exact',
       path: '/dsh-explore/api/sessions',
@@ -667,6 +671,8 @@ export function apply(ctx, config) {
       resource: async (request) => {
         try {
           const url = new URL(request.url, 'http://127.0.0.1')
+          const taskId = (url.searchParams.get('taskId') ?? '').trim()
+          if (!taskId) throw httpError(400, 'taskId is required')
           const ref = (url.searchParams.get('ref') ?? '').trim()
           if (!ref) throw httpError(400, 'ref is required')
           const before = queryInt(url.searchParams.get('before'), 0, 0, Number.MAX_SAFE_INTEGER)
@@ -676,24 +682,27 @@ export function apply(ctx, config) {
             1,
             SESSION_EVENTS_MAX_LIMIT,
           )
-          const sessionQuery = state.ctx?.sessionQuery
-          if (typeof sessionQuery?.listEvents !== 'function') {
-            return jsonResponse(200, { events: [], unavailable: true })
+          const store = await state.storePromise
+          const found = sessionInTask(state, store, taskId, ref)
+          // The task's own main session is a real host log and stays readable;
+          // engine audit buckets are not host sessions.
+          if (!READABLE_SESSION_ROLES.has(found.session.role)) {
+            throw httpError(404, `unknown session ${ref} for task ${taskId}`)
           }
-          const events = await loadTranscript(sessionQuery, ref)
-          if (events === null) return jsonResponse(200, { events: [], unavailable: true })
-          return jsonResponse(200, pageSessionEvents(events, { before, limit }))
+          const transcript = await loadTranscript(state.ctx?.sessionQuery, ref)
+          if (transcript.unavailable) return jsonResponse(200, { events: [], unavailable: true })
+          return jsonResponse(200, pageSessionEvents(transcript.events, { before, limit }))
         } catch (error) {
           return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
         }
       },
     }), 'dsh-explore: session events route')
 
-    registerJsonPost(scoped, '/dsh-explore/api/sessions/message', 'session steer', async (body) => (
-      sendSessionMessage(state, body)
+    registerJsonPost(scoped, '/dsh-explore/api/sessions/message', 'session steer', async (body, url) => (
+      sendSessionMessage(state, body, url)
     ))
-    registerJsonPost(scoped, '/dsh-explore/api/sessions/interrupt', 'session interrupt', async (body) => (
-      interruptSession(state, body)
+    registerJsonPost(scoped, '/dsh-explore/api/sessions/interrupt', 'session interrupt', async (body, url) => (
+      interruptSession(state, body, url)
     ))
 
     // Per-intent pause/resume/cancel/rerun from the sessions tab (spec §2.6).
@@ -886,7 +895,9 @@ function assertWriteOrigin(request, options = {}) {
  * @param {import('node:http').IncomingMessage} request - request.
  * @param {import('node:http').ServerResponse} response - response.
  * @param {string} method - the only accepted HTTP method.
- * @param {(body: object) => Promise<object>} handle - body handler.
+ * @param {(body: object, url: URL) => Promise<object>} handle - body handler;
+ *   the request URL is passed so a route can accept the same selector from a
+ *   query parameter or the JSON body.
  * @param {number|((payload: object) => number)} [statusOf] - response status, or
  *   a resolver for handlers whose success status depends on the outcome (the
  *   retest POST answers 202 when it created a row and 200 when it returned the
@@ -916,7 +927,8 @@ async function serveJsonWrite(request, response, method, handle, statusOf = 200)
     sendJson(response, 400, { error: 'body must be a JSON object' })
     return
   }
-  const payload = await handle(body)
+  const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+  const payload = await handle(body, url)
   const status = typeof statusOf === 'function' ? statusOf(payload) : statusOf
   sendJson(response, status, payload)
 }
@@ -926,7 +938,7 @@ async function serveJsonWrite(request, response, method, handle, statusOf = 200)
  * @param {object} scoped - webserver-scoped context.
  * @param {string} path - exact route path.
  * @param {string} label - route label for the effect message.
- * @param {(body: object) => Promise<object>} handle - body handler.
+ * @param {(body: object, url: URL) => Promise<object>} handle - body handler.
  * @returns {void}
  */
 function registerJsonPost(scoped, path, label, handle) {
@@ -1289,79 +1301,90 @@ async function applyApprovalDecision(store, body) {
 }
 
 /**
- * Load one transcript, preferring payload-bearing records.
+ * Load one transcript and let `transcriptFrom` decide whether it is readable.
  *
  * `sessionQuery.listEvents` is the documented ledger read and is always tried
  * first, so a backend that only implements it still works. The shipped
  * implementation returns lightweight `{type, seq, time, surface}` records with
  * no tool/text payload, though; when that is all it gives us, the full-log read
  * (`sessionQuery.readSession`, also verified on this host) supplies the data
- * the tool folding needs. A listEvents failure falls back the same way, and a
- * total failure is the caller's `unavailable` degradation.
+ * the tool folding needs. Each read is captured as a nullable result (`null` =
+ * that read failed, an array = it succeeded, empty or not) and handed to the
+ * pure {@link transcriptFrom}, so availability never depends on record counts:
+ * a successful empty read is an empty transcript, not a missing log. Only when
+ * every read fails does the transcript become unavailable.
  * @param {object} sessionQuery - host session query service.
  * @param {string} ref - child session id.
- * @returns {Promise<object[]|null>} raw records, or null when every read failed.
+ * @returns {Promise<{events: object[], unavailable: boolean}>} transcript plus read state.
  */
 async function loadTranscript(sessionQuery, ref) {
-  let records = null
-  try {
-    const listed = await sessionQuery.listEvents(ref)
-    if (Array.isArray(listed)) records = listed
-  } catch {
-    // Fall through to the full-log read.
-  }
-  const hasPayload = records !== null && records.some((event) => (
-    event
-    && typeof event === 'object'
-    && ('data' in event || 'content' in event || 'input' in event || 'toolName' in event)
-  ))
-  if (hasPayload) return records
-  if (typeof sessionQuery?.readSession === 'function') {
+  let listed = null
+  if (typeof sessionQuery?.listEvents === 'function') {
     try {
-      const snapshot = await sessionQuery.readSession(ref)
-      const events = Array.isArray(snapshot) ? snapshot : snapshot?.events
-      if (Array.isArray(events) && events.length > 0) return events
+      const events = await sessionQuery.listEvents(ref)
+      if (Array.isArray(events)) listed = events
     } catch {
-      // Keep whatever the lightweight listing returned.
+      // `listed` stays null: this read failed, the snapshot may still answer.
     }
   }
-  return records
+  let snapshot = null
+  if (typeof sessionQuery?.readSession === 'function') {
+    try {
+      const read = await sessionQuery.readSession(ref)
+      const events = Array.isArray(read) ? read : read?.events
+      if (Array.isArray(events)) snapshot = events
+    } catch {
+      // `snapshot` stays null: this read failed too.
+    }
+  }
+  return transcriptFrom({ listed, snapshot })
 }
 
+/** Ledger roles that name a real host session the transcript route can read. */
+const READABLE_SESSION_ROLES = Object.freeze(new Set(['main', 'planner', 'worker']))
+
+/** Ledger roles the steer/kill routes may address; the main session is not. */
+const STEERABLE_SESSION_ROLES = Object.freeze(new Set(['planner', 'worker']))
+
 /**
- * Resolve one ledger ref back to its owning task and ledger row.
+ * Resolve one ledger ref inside one task's ledger.
  *
- * The steer/kill routes carry only a ref (no taskId), so ownership is resolved
- * by scanning the tasks' ledgers. A row without a recorded child id
- * (`refKnown: false`) can never be addressed this way.
+ * This is the per-task isolation point (review finding I-3): a ref is only
+ * addressable through the task that recorded it, never through another task's
+ * id. A row without a recorded child id (`refKnown: false`) names no host
+ * session and can never match.
  * @param {object} state - plugin state.
  * @param {object} store - kernel store.
+ * @param {string} taskId - owning task id from the query/body.
  * @param {string} ref - host child session id.
- * @returns {{task: object, session: object}|null} located session, or null.
+ * @returns {{task: object, session: object}} located task and ledger row.
  */
-function findSessionForRef(state, store, ref) {
-  for (const task of store.listTasks()) {
-    const ledger = listSessions(store, task, { running: state.engine.running(task.id) })
-    const session = ledger.sessions.find((row) => row.refKnown && row.ref === ref)
-    if (session) return { task, session }
-  }
-  return null
+function sessionInTask(state, store, taskId, ref) {
+  const task = requireTask(store, taskId)
+  const ledger = listSessions(store, task, { running: state.engine.running(task.id) })
+  const session = ledger.sessions.find((row) => row.refKnown && row.ref === ref)
+  if (!session) throw httpError(404, `unknown session ${ref} for task ${task.id}`)
+  return { task, session }
 }
 
 /**
  * Resolve one steer/kill target and enforce the shared preconditions: the ref
- * belongs to a task, it is not the task session itself, and its child session
- * is still `running` or `paused` (spec §2.6).
+ * belongs to the named task's ledger, it is a planner/worker row (the task
+ * session itself is refused explicitly), and its child session is still
+ * `running` or `paused` (spec §2.6).
  * @param {object} state - plugin state.
  * @param {object} store - kernel store.
+ * @param {string} taskId - owning task id.
  * @param {string} ref - host child session id.
  * @returns {{task: object, session: object, agent: object|null}} located target.
  */
-function steerableSession(state, store, ref) {
-  const found = findSessionForRef(state, store, ref)
-  if (!found) throw httpError(404, `unknown session ${ref}`)
+function steerableSession(state, store, taskId, ref) {
+  const found = sessionInTask(state, store, taskId, ref)
   if (found.session.role === 'main') {
     throw httpError(400, 'the task session cannot be steered or interrupted through itself')
+  }
+  if (!STEERABLE_SESSION_ROLES.has(found.session.role)) {
+    throw httpError(404, `unknown session ${ref} for task ${found.task.id}`)
   }
   if (found.session.status !== 'running' && found.session.status !== 'paused') {
     throw httpError(409, `session ${ref} is ${found.session.status}, not running or paused`)
@@ -1370,24 +1393,44 @@ function steerableSession(state, store, ref) {
 }
 
 /**
+ * Resolve the required `taskId` of a ref-addressed write from the JSON body,
+ * falling back to the request query so both contract spellings work.
+ * @param {object} body - parsed JSON body.
+ * @param {URL} url - request URL.
+ * @returns {string} non-empty task id.
+ */
+function requireTaskId(body, url) {
+  if (body.taskId !== undefined && typeof body.taskId !== 'string') {
+    throw httpError(400, 'taskId must be a string')
+  }
+  const fromBody = typeof body.taskId === 'string' ? body.taskId.trim() : ''
+  const fromQuery = (url?.searchParams?.get('taskId') ?? '').trim()
+  const taskId = fromBody || fromQuery
+  if (!taskId) throw httpError(400, 'taskId is required')
+  return taskId
+}
+
+/**
  * Apply one steer body. Delivery is model-authored text to another member of
  * the task's subagent tree, so the sender is always the task session agent.
  * @param {object} state - plugin state.
- * @param {object} body - `{ref, message}`.
+ * @param {object} body - `{taskId, ref, message}`.
+ * @param {URL} url - request URL (query fallback for `taskId`).
  * @returns {Promise<object>} `{ok, ref, messageId}`.
  */
-async function sendSessionMessage(state, body) {
-  const unexpected = Object.keys(body).filter((key) => key !== 'ref' && key !== 'message')
+async function sendSessionMessage(state, body, url) {
+  const unexpected = Object.keys(body).filter((key) => !['taskId', 'ref', 'message'].includes(key))
   if (unexpected.length > 0) {
-    throw httpError(400, `only ref and message may be supplied; unexpected: ${unexpected.join(', ')}`)
+    throw httpError(400, `only taskId, ref and message may be supplied; unexpected: ${unexpected.join(', ')}`)
   }
+  const taskId = requireTaskId(body, url)
   const ref = typeof body.ref === 'string' ? body.ref.trim() : ''
   if (!ref) throw httpError(400, 'ref is required')
   const text = typeof body.message === 'string' ? body.message : ''
   if (text.trim() === '') throw httpError(400, 'message is required')
 
   const store = await state.storePromise
-  const target = steerableSession(state, store, ref)
+  const target = steerableSession(state, store, taskId, ref)
   if (!target.agent) throw httpError(409, 'task session is not live')
   const subagents = state.ctx?.subagents
   if (typeof subagents?.sendMessage !== 'function') {
@@ -1413,14 +1456,16 @@ async function sendSessionMessage(state, body) {
  * trusted user operation is `{kind: 'user'}`, and `reason` rides along for
  * audit/diagnostics.
  * @param {object} state - plugin state.
- * @param {object} body - `{ref, reason?}`.
+ * @param {object} body - `{taskId, ref, reason?}`.
+ * @param {URL} url - request URL (query fallback for `taskId`).
  * @returns {Promise<object>} `{ok, ref, reason}`.
  */
-async function interruptSession(state, body) {
-  const unexpected = Object.keys(body).filter((key) => key !== 'ref' && key !== 'reason')
+async function interruptSession(state, body, url) {
+  const unexpected = Object.keys(body).filter((key) => !['taskId', 'ref', 'reason'].includes(key))
   if (unexpected.length > 0) {
-    throw httpError(400, `only ref and reason may be supplied; unexpected: ${unexpected.join(', ')}`)
+    throw httpError(400, `only taskId, ref and reason may be supplied; unexpected: ${unexpected.join(', ')}`)
   }
+  const taskId = requireTaskId(body, url)
   const ref = typeof body.ref === 'string' ? body.ref.trim() : ''
   if (!ref) throw httpError(400, 'ref is required')
   if (body.reason !== undefined && typeof body.reason !== 'string') {
@@ -1430,7 +1475,7 @@ async function interruptSession(state, body) {
     ? body.reason.trim()
     : 'user'
   const store = await state.storePromise
-  steerableSession(state, store, ref)
+  steerableSession(state, store, taskId, ref)
   const subagents = state.ctx?.subagents
   if (typeof subagents?.interrupt !== 'function') {
     throw httpError(503, 'subagents service is unavailable')
