@@ -9,11 +9,11 @@ export const docResearchProfile = {
   title: '文档/资料调研',
 
   entityKinds: {
-    corpus: { label: '资料集' },
-    doc: { label: '文档', parent: 'corpus' },
-    section: { label: '章节', parent: 'doc' },
-    topic: { label: '主题' },
-    claim: { label: '论点', parent: 'topic' },
+    corpus: { label: '资料集', icon: 'archive', order: 0 },
+    doc: { label: '文档', icon: 'file', order: 1, parent: 'corpus' },
+    section: { label: '章节', icon: 'hash', order: 2, parent: 'doc' },
+    topic: { label: '主题', icon: 'box', order: 3 },
+    claim: { label: '论点', icon: 'quote', order: 4, parent: 'topic' },
   },
 
   coverageUnit: 'doc',
@@ -30,6 +30,45 @@ export const docResearchProfile = {
     if (kind === 'topic' || kind === 'claim') return value.replace(/\s+/g, ' ').toLowerCase()
     const stripped = value.replace(/^\.\//, '').replace(/\/$/, '')
     return stripped === '' ? '.' : stripped
+  },
+
+  /**
+   * Resolve one entity's containing entity for the coverage graph.
+   *
+   * A stored `parentId` wins (explicit containment written by a caller). A
+   * document nests under its `attrs.corpus`; a section nests under its
+   * document when the key is `<docKey>#<heading>` and under the previous
+   * heading level when the heading path itself uses `/` (`doc.md#1/2` →
+   * `doc.md#1`); a claim nests under its `attrs.topic`.
+   * @param {object} entity - entity record.
+   * @returns {string|{kind: string, key: string}|null} parent entity id,
+   *   parent descriptor, or null.
+   */
+  parentOf(entity) {
+    if (!entity || typeof entity !== 'object') return null
+    if (typeof entity.parentId === 'string' && entity.parentId !== '') return entity.parentId
+    const key = String(entity.key ?? '')
+    if (entity.kind === 'doc') {
+      const corpus = typeof entity.attrs?.corpus === 'string' ? entity.attrs.corpus.trim() : ''
+      return corpus === '' ? null : { kind: 'corpus', key: corpus }
+    }
+    if (entity.kind === 'section') {
+      const hash = key.indexOf('#')
+      if (hash > 0) {
+        const docKey = key.slice(0, hash)
+        const heading = key.slice(hash + 1)
+        const slash = heading.lastIndexOf('/')
+        if (slash > 0) return { kind: 'section', key: `${docKey}#${heading.slice(0, slash)}` }
+        return { kind: 'doc', key: docKey }
+      }
+      const docKey = typeof entity.attrs?.doc === 'string' ? entity.attrs.doc.trim() : ''
+      return docKey === '' ? null : { kind: 'doc', key: docKey }
+    }
+    if (entity.kind === 'claim') {
+      const topic = typeof entity.attrs?.topic === 'string' ? entity.attrs.topic.trim() : ''
+      return topic === '' ? null : { kind: 'topic', key: topic }
+    }
+    return null
   },
 
   prompts: {

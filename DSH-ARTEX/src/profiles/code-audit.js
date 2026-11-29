@@ -9,15 +9,19 @@ export const codeAuditProfile = {
   id: 'code-audit',
   title: '代码库审计',
 
-  /** Entity vocabulary; `parent` names the kind a normalized key nests under. */
+  /**
+   * Entity vocabulary; `parent` names the kind a normalized key nests under,
+   * `order` fixes the group order of the asset/coverage views and `icon` is a
+   * short semantic name the UI maps onto its own glyph.
+   */
   entityKinds: {
-    repo: { label: '仓库' },
-    dir: { label: '目录', parent: 'repo' },
-    file: { label: '文件', parent: 'dir' },
-    module: { label: '模块' },
-    symbol: { label: '符号', parent: 'file' },
-    dependency: { label: '依赖' },
-    config: { label: '配置' },
+    repo: { label: '仓库', icon: 'archive', order: 0 },
+    dir: { label: '目录', icon: 'folder', order: 1, parent: 'repo' },
+    file: { label: '文件', icon: 'file', order: 2, parent: 'dir' },
+    module: { label: '模块', icon: 'box', order: 3, parent: 'file' },
+    symbol: { label: '符号', icon: 'hash', order: 4, parent: 'file' },
+    dependency: { label: '依赖', icon: 'link', order: 5 },
+    config: { label: '配置', icon: 'gear', order: 6 },
   },
 
   coverageUnit: 'file',
@@ -34,6 +38,42 @@ export const codeAuditProfile = {
     if (kind === 'dependency') return value.replace(/\s+/g, '')
     const stripped = value.replace(/^\.\//, '').replace(/\/$/, '')
     return stripped === '' ? '.' : stripped
+  },
+
+  /**
+   * Resolve one entity's containing entity for the coverage graph.
+   *
+   * A stored `parentId` wins (explicit containment written by a caller), then
+   * the key path: a file nests under its directory, a directory under its
+   * parent directory (root-level entries under `.`), a module/symbol under its
+   * `attrs.file` or a `<file>#<symbol>` key. Returning `null` means the entity
+   * is a root of its kind.
+   * @param {object} entity - entity record.
+   * @returns {string|{kind: string, key: string}|null} parent entity id,
+   *   parent descriptor, or null.
+   */
+  parentOf(entity) {
+    if (!entity || typeof entity !== 'object') return null
+    if (typeof entity.parentId === 'string' && entity.parentId !== '') return entity.parentId
+    const key = String(entity.key ?? '')
+    if (entity.kind === 'dir') {
+      if (key === '' || key === '.') return null
+      const slash = key.lastIndexOf('/')
+      return { kind: 'dir', key: slash === -1 ? '.' : (key.slice(0, slash) || '.') }
+    }
+    if (entity.kind === 'file') {
+      const slash = key.lastIndexOf('/')
+      return { kind: 'dir', key: slash === -1 ? '.' : (key.slice(0, slash) || '.') }
+    }
+    if (entity.kind === 'module' || entity.kind === 'symbol') {
+      const file = typeof entity.attrs?.file === 'string' ? entity.attrs.file.trim() : ''
+      if (file !== '') return { kind: 'file', key: file }
+      if (entity.kind === 'symbol') {
+        const hash = key.indexOf('#')
+        if (hash > 0) return { kind: 'file', key: key.slice(0, hash) }
+      }
+    }
+    return null
   },
 
   prompts: {

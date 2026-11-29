@@ -38,6 +38,7 @@ import {
 } from './sessions.js'
 import { codeAuditProfile } from './profiles/code-audit.js'
 import { docResearchProfile } from './profiles/doc-research.js'
+import { assetCoverageIndex, coverageGraph, entityKindOrder, taskCoverage } from './coverage.js'
 
 /** Cordis plugin name. */
 export const name = 'dsh-explore'
@@ -316,6 +317,65 @@ export function apply(ctx, config) {
       },
     }), 'dsh-explore: task list route')
 
+    // ── assets: scope-backed inventory (GET) and scope registration (POST) ─
+    // `webServer.register` rejects a duplicate `(kind, path)`, so the read and
+    // the write share this one `handler` route; the POST branch reuses the same
+    // origin/content-type gate as the other write routes.
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/assets',
+      handler: async (request, response) => {
+        try {
+          if (request.method === 'GET' || request.method === 'HEAD') {
+            const url = new URL(request.url, 'http://127.0.0.1')
+            sendJson(response, 200, readAssets(await state.storePromise, url))
+            return
+          }
+          if (request.method === 'POST') {
+            await serveJsonWrite(request, response, 'POST', async (body) => (
+              applyAssetAction(state, await state.storePromise, body)
+            ))
+            return
+          }
+          response.setHeader('allow', 'GET, HEAD, POST')
+          sendJson(response, 405, { error: 'method not allowed' })
+        } catch (error) {
+          sendJson(response, Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: assets route')
+
+    // ── coverage: ARTEX-style denominator/numerator and the graph data ─────
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/coverage',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          const store = await state.storePromise
+          const { task, profile } = taskContextFromQuery(store, url)
+          return jsonResponse(200, taskCoverage(store, task, profile))
+        } catch (error) {
+          return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: coverage route')
+
+    scoped.effect(() => scoped.webServer.register({
+      kind: 'exact',
+      path: '/dsh-explore/api/coverage-graph',
+      resource: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://127.0.0.1')
+          const store = await state.storePromise
+          const { task, profile } = taskContextFromQuery(store, url)
+          return jsonResponse(200, coverageGraph(store, task, profile))
+        } catch (error) {
+          return jsonResponse(Number(error?.status) || 500, { error: String(error?.message ?? error) })
+        }
+      },
+    }), 'dsh-explore: coverage graph route')
+
     // ── findings: one exact path for read and status writes ──────────────
     // `webServer.register` rejects a duplicate `(kind, path)`, so GET and PATCH
     // share this one handler: a `resource` route would occupy the path too.
@@ -530,6 +590,9 @@ export function apply(ctx, config) {
 
 /** Largest JSON body accepted by a task-detail write route. */
 const MAX_BODY_BYTES = 256 * 1024
+
+/** Coverage filters accepted by `GET /dsh-explore/api/assets`. */
+const ASSET_COVERAGE_FILTERS = Object.freeze(['covered', 'uncovered', 'out-of-scope'])
 
 /**
  * Build an error carrying the HTTP status the route should answer.
@@ -749,6 +812,36 @@ function requireTask(store, taskId) {
 }
 
 /**
+ * Resolve the task and profile named by a read query's `taskId`.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL.
+ * @returns {{task: object, profile: object|null}} resolved task and profile.
+ */
+function taskContextFromQuery(store, url) {
+  const taskId = (url.searchParams.get('taskId') ?? '').trim()
+  const task = requireTask(store, taskId)
+  return { task, profile: PROFILES[task.profile] ?? null }
+}
+
+/**
+ * Compare two entity rows by profile kind order, kind name, key and id.
+ * @param {object|null} profile - active profile.
+ * @param {object} left - asset row.
+ * @param {object} right - asset row.
+ * @returns {number} sort delta.
+ */
+function compareAssetRows(profile, left, right) {
+  const byOrder = entityKindOrder(profile, left.kind) - entityKindOrder(profile, right.kind)
+  if (byOrder !== 0) return byOrder
+  for (const field of ['kind', 'key', 'id']) {
+    const a = String(left[field] ?? '')
+    const b = String(right[field] ?? '')
+    if (a !== b) return a < b ? -1 : 1
+  }
+  return 0
+}
+
+/**
  * Validate one action value.
  * @param {unknown} value - body action.
  * @param {string[]} allowed - accepted actions.
@@ -801,6 +894,77 @@ function readFindings(store, url) {
     return rest
   })
   return { findings }
+}
+
+/**
+ * Read one assets query into its JSON payload.
+ *
+ * The list is the task-scoped entity table enriched with the coverage facts the
+ * 测试资产 tab needs: how many anchors point at it, whether it is inside the
+ * declared scope, and the resulting three-way coverage state. `kind` is
+ * validated against the profile vocabulary and `coverage` against the shared
+ * filter vocabulary, so a typo is a 400 rather than a silently empty list.
+ * @param {object} store - kernel store.
+ * @param {URL} url - request URL.
+ * @returns {{assets: object[], total: number}} payload.
+ */
+function readAssets(store, url) {
+  const { task, profile } = taskContextFromQuery(store, url)
+  const kindFilter = (url.searchParams.get('kind') ?? '').trim()
+  const coverageFilter = (url.searchParams.get('coverage') ?? '').trim()
+  const knownKinds = Object.keys(profile?.entityKinds ?? {})
+  if (kindFilter && knownKinds.length > 0 && !knownKinds.includes(kindFilter)) {
+    throw httpError(400, `kind must be one of ${knownKinds.join(', ')}`)
+  }
+  if (coverageFilter && !ASSET_COVERAGE_FILTERS.includes(coverageFilter)) {
+    throw httpError(400, `coverage must be one of ${ASSET_COVERAGE_FILTERS.join(', ')}`)
+  }
+
+  const { inScope, tested, anchors } = assetCoverageIndex(store, task)
+  const assets = store.listEntities(task.id)
+    .filter((entity) => (kindFilter === '' ? true : entity.kind === kindFilter))
+    .map((entity) => {
+      const scoped = inScope.has(entity.id)
+      const covered = tested.has(entity.id)
+      return {
+        id: entity.id,
+        kind: entity.kind,
+        key: entity.key,
+        label: String(entity.key ?? entity.id),
+        attrs: entity.attrs ?? {},
+        anchors: anchors.get(entity.id) ?? 0,
+        inScope: scoped,
+        tested: covered,
+        coverage: !scoped ? 'out-of-scope' : covered ? 'covered' : 'uncovered',
+        createdAt: entity.createdAt ?? null,
+        updatedAt: entity.updatedAt ?? null,
+      }
+    })
+    .filter((asset) => (coverageFilter === '' ? true : asset.coverage === coverageFilter))
+    .sort((left, right) => compareAssetRows(profile, left, right))
+
+  return { assets, total: assets.length }
+}
+
+/**
+ * Apply one assets write body: `add` registers the range entry and ensures the
+ * entity exists, `remove` only unmaps the scope entry (the entity, its anchors
+ * and its history stay). Both delegate to the Task 1 scope implementation so the
+ * normalization/notification rules have a single owner.
+ * @param {object} state - plugin state.
+ * @param {object} store - kernel store.
+ * @param {object} body - `{taskId, action, kind, key}`.
+ * @returns {Promise<object>} JSON result.
+ */
+async function applyAssetAction(state, store, body) {
+  const action = requireAction(body.action, ['add', 'remove'])
+  const result = await applyScopeAction(state, store, {
+    taskId: body.taskId,
+    action: action === 'add' ? 'add' : 'delete',
+    kind: body.kind,
+    key: body.key,
+  })
+  return { ok: true, action, scope: result.scope, entityId: result.entityId }
 }
 
 /**

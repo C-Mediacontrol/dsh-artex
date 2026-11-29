@@ -1,0 +1,719 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { createMemoryStore } from '../src/store.js'
+import { buildEntity, buildNode, buildTask, newId } from '../src/model.js'
+import { assetCoverageIndex, coverageGraph, taskCoverage } from '../src/coverage.js'
+import { apply } from '../src/plugin.js'
+import { codeAuditProfile } from '../src/profiles/code-audit.js'
+import { docResearchProfile } from '../src/profiles/doc-research.js'
+
+const ASSETS = '/dsh-explore/api/assets'
+const COVERAGE = '/dsh-explore/api/coverage'
+const COVERAGE_GRAPH = '/dsh-explore/api/coverage-graph'
+const SAME_ORIGIN = Object.freeze({
+  host: '127.0.0.1:5572',
+  origin: 'http://127.0.0.1:5572',
+  'sec-fetch-site': 'same-origin',
+  'content-type': 'application/json',
+})
+
+function makeTask(overrides = {}) {
+  const task = buildTask({
+    sessionId: 's1',
+    profile: 'code-audit',
+    target: 'fixtures/demo',
+    budget: { maxRounds: 2, maxIntents: 5, maxWallclockMs: 60000, workers: 1 },
+  })
+  return { ...task, ...overrides }
+}
+
+async function seedEntity(store, taskId, kind, key, attrs = {}) {
+  const entity = buildEntity({ taskId, kind, key, attrs })
+  await store.putEntity(entity)
+  return entity
+}
+
+async function seedNode(store, taskId, kind, state, payload = {}) {
+  const node = buildNode({ taskId, kind, state, payload })
+  await store.putNode(node)
+  return node
+}
+
+async function seedAnchor(store, taskId, from, to) {
+  await store.putEdge({
+    id: newId('edge'),
+    taskId,
+    from,
+    to,
+    relation: 'anchors',
+    createdAt: new Date().toISOString(),
+  })
+}
+
+/** Minimal table-backed domain look-alike for `openStore`. */
+function createFakeDomain() {
+  const tables = new Map()
+  const table = (name) => {
+    if (!tables.has(name)) tables.set(name, new Map())
+    const rows = tables.get(name)
+    return {
+      put(key, value) {
+        rows.set(key, value)
+        return value
+      },
+      get(key) {
+        return rows.get(key)
+      },
+      entries() {
+        return [...rows.entries()]
+      },
+    }
+  }
+  return { table, close() {} }
+}
+
+/** Fake Cordis context covering exactly what `apply` touches. */
+function createFakeContext(domain) {
+  const routes = []
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    storageDomain: { open: async () => domain },
+    tools: { register() {} },
+    commands: { register() {} },
+    subagents: { startActivation: async () => ({ result: Promise.resolve() }) },
+    agents: { get: () => null },
+    effect(fn) {
+      if (typeof fn === 'function') fn()
+      return () => {}
+    },
+    inject(_deps, callback) {
+      callback({
+        effect(fn) {
+          if (typeof fn === 'function') fn()
+          return () => {}
+        },
+        webServer: {
+          register(route) {
+            routes.push(route)
+            return () => {}
+          },
+        },
+      })
+    },
+  }
+  return { ctx, routes }
+}
+
+function setup() {
+  const domain = createFakeDomain()
+  const { ctx, routes } = createFakeContext(domain)
+  apply(ctx, { digest: false })
+  return { domain, routes }
+}
+
+function insertTask(domain, overrides = {}) {
+  const task = makeTask(overrides)
+  domain.table('tasks').put(task.id, task)
+  return task
+}
+
+function insertEntity(domain, taskId, kind, key, attrs = {}) {
+  const entity = buildEntity({ taskId, kind, key, attrs })
+  domain.table('entities').put(entity.id, entity)
+  return entity
+}
+
+function insertNode(domain, taskId, kind, state, payload = {}) {
+  const node = buildNode({ taskId, kind, state, payload })
+  domain.table('nodes').put(node.id, node)
+  return node
+}
+
+function insertAnchor(domain, taskId, from, to) {
+  const edge = {
+    id: newId('edge'),
+    taskId,
+    from,
+    to,
+    relation: 'anchors',
+    createdAt: new Date().toISOString(),
+  }
+  domain.table('edges').put(edge.id, edge)
+  return edge
+}
+
+/**
+ * Invoke one registered route through either the Response API (`resource`) or
+ * a real event-shaped request (`handler`).
+ * @param {object[]} routes - routes captured during apply.
+ * @param {string} path - exact route path.
+ * @param {object} [options] - method, body and header overrides.
+ * @returns {Promise<{status: number, payload: object|null, body: string, headers: object}>} response.
+ */
+async function call(routes, path, options = {}) {
+  const routePath = path.split('?')[0]
+  const route = routes.find((item) => item.path === routePath)
+  assert.ok(route, `missing route ${routePath}`)
+  const method = options.method ?? 'GET'
+  const url = `http://127.0.0.1:5572${path}`
+
+  if (typeof route.resource === 'function') {
+    const response = await route.resource({ url, method })
+    return { status: response.status, payload: await response.json(), body: '', headers: {} }
+  }
+
+  const request = new EventEmitter()
+  request.method = method
+  request.url = url
+  request.headers = { ...SAME_ORIGIN, ...(options.headers ?? {}) }
+  const response = {
+    statusCode: 0,
+    headers: {},
+    body: '',
+    headersSent: false,
+    setHeader(name, value) {
+      response.headers[name.toLowerCase()] = value
+    },
+    writeHead(status, headers) {
+      response.statusCode = status
+      response.headersSent = true
+      Object.assign(response.headers, headers)
+    },
+    end(text) {
+      if (text !== undefined) response.body += String(text)
+    },
+  }
+
+  const pending = route.handler(request, response)
+  if (options.body !== undefined) {
+    request.emit('data', Buffer.from(
+      typeof options.body === 'string' ? options.body : JSON.stringify(options.body),
+    ))
+  }
+  request.emit('end')
+  await pending
+
+  let payload = null
+  try {
+    payload = response.body === '' ? null : JSON.parse(response.body)
+  } catch {
+    payload = null
+  }
+  return { status: response.statusCode, payload, body: response.body, headers: response.headers }
+}
+
+// ── taskCoverage: ARTEX denominator/numerator semantics ─────────────────────
+
+test('taskCoverage：分母=scope 命中实体，分子=fact 锚定', async () => {
+  const store = await createMemoryStore()
+  const task = { id: 't1', scope: [{ kind: 'file', key: 'a.js' }, { kind: 'file', key: 'b.js' }] }
+  await seedEntity(store, 't1', 'file', 'a.js')
+  await seedEntity(store, 't1', 'file', 'b.js')
+
+  const cov = taskCoverage(store, task, { coverageUnit: 'file' })
+  assert.equal(cov.scopeRows, 2)
+  assert.equal(cov.denominator, 2)
+  assert.equal(cov.tested, 0)
+  assert.equal(cov.pct, 0)
+  assert.equal(cov.implicit, 0)
+  assert.equal(cov.unit, 'file')
+  assert.deepEqual(cov.byKind.map((row) => row.kind), ['file'])
+})
+
+test('taskCoverage：只有 confirmed fact 计入分子，origin/open fact 与 finding 不算', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'b.js' },
+    { kind: 'file', key: 'c.js' },
+  ] })
+  const a = await seedEntity(store, task.id, 'file', 'a.js')
+  const b = await seedEntity(store, task.id, 'file', 'b.js')
+  const c = await seedEntity(store, task.id, 'file', 'c.js')
+
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  const origin = await seedNode(store, task.id, 'fact', 'origin')
+  const openFact = await seedNode(store, task.id, 'fact', 'open')
+  const finding = await seedNode(store, task.id, 'finding', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+  await seedAnchor(store, task.id, origin.id, b.id)
+  await seedAnchor(store, task.id, openFact.id, b.id)
+  await seedAnchor(store, task.id, finding.id, c.id)
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(cov.denominator, 3)
+  assert.equal(cov.tested, 1)
+  assert.equal(cov.pct, 0.333)
+
+  const index = assetCoverageIndex(store, task)
+  assert.deepEqual([...index.tested], [a.id])
+  assert.equal(index.anchors.get(a.id), 1)
+  assert.equal(index.anchors.get(b.id), 2)
+  assert.equal(index.anchors.get(c.id), 1)
+})
+
+test('taskCoverage：legacy done fact 经读归一计为 confirmed，同一实体多锚点只计一次', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [{ kind: 'file', key: 'a.js' }] })
+  const a = await seedEntity(store, task.id, 'file', 'a.js')
+  const legacy = await seedNode(store, task.id, 'fact', 'done')
+  const confirmed = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, legacy.id, a.id)
+  await seedAnchor(store, task.id, confirmed.id, a.id)
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(cov.denominator, 1)
+  assert.equal(cov.tested, 1)
+  assert.equal(cov.pct, 1)
+  assert.equal(assetCoverageIndex(store, task).anchors.get(a.id), 2)
+})
+
+test('taskCoverage：scopeRows=0 不 fallback 全量，denominator=0、pct=null', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [] })
+  const a = await seedEntity(store, task.id, 'file', 'a.js')
+  await seedEntity(store, task.id, 'file', 'b.js')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(cov.scopeRows, 0)
+  assert.equal(cov.denominator, 0)
+  assert.equal(cov.tested, 0)
+  assert.equal(cov.pct, null)
+  assert.equal(cov.implicit, 2)
+  assert.deepEqual(cov.byKind, [])
+})
+
+test('taskCoverage：scope 行没有对应实体时不计入分母，pct 仍为 null', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [{ kind: 'file', key: 'a.js' }, { kind: 'file', key: 'missing.js' }] })
+  const a = await seedEntity(store, task.id, 'file', 'a.js')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(cov.scopeRows, 2)
+  assert.equal(cov.denominator, 1)
+  assert.equal(cov.tested, 1)
+  assert.equal(cov.pct, 1)
+
+  const empty = taskCoverage(store, makeTask({ scope: [{ kind: 'file', key: 'missing.js' }] }), codeAuditProfile)
+  assert.equal(empty.scopeRows, 1)
+  assert.equal(empty.denominator, 0)
+  assert.equal(empty.pct, null)
+})
+
+test('taskCoverage：byKind 按 profile order 排序并带 label/icon/总数/已测', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [
+    { kind: 'dir', key: 'src' },
+    { kind: 'file', key: 'src/a.js' },
+    { kind: 'file', key: 'src/b.js' },
+    { kind: 'dependency', key: 'left-pad' },
+  ] })
+  const src = await seedEntity(store, task.id, 'dir', 'src')
+  const a = await seedEntity(store, task.id, 'file', 'src/a.js')
+  await seedEntity(store, task.id, 'file', 'src/b.js')
+  const dep = await seedEntity(store, task.id, 'dependency', 'left-pad')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+  await seedAnchor(store, task.id, fact.id, src.id)
+  await seedAnchor(store, task.id, fact.id, dep.id)
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(cov.denominator, 4)
+  assert.equal(cov.tested, 3)
+  assert.equal(cov.pct, 0.75)
+  assert.deepEqual(cov.byKind.map((row) => row.kind), ['dir', 'file', 'dependency'])
+  assert.deepEqual(cov.byKind.map((row) => row.label), ['目录', '文件', '依赖'])
+  const file = cov.byKind.find((row) => row.kind === 'file')
+  assert.equal(file.total, 2)
+  assert.equal(file.tested, 1)
+  assert.equal(file.pct, 0.5)
+  assert.equal(file.icon, 'file')
+  assert.equal(file.order, 2)
+})
+
+test('taskCoverage：implicit 只计 scope 外的已发现实体', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [{ kind: 'file', key: 'a.js' }] })
+  await seedEntity(store, task.id, 'file', 'a.js')
+  await seedEntity(store, task.id, 'file', 'b.js')
+  await seedEntity(store, task.id, 'dir', 'src')
+
+  const cov = taskCoverage(store, task, codeAuditProfile)
+  assert.equal(cov.denominator, 1)
+  assert.equal(cov.implicit, 2)
+})
+
+test('taskCoverage / coverageGraph：无任务时返回空口径而不抛错', async () => {
+  const store = await createMemoryStore()
+  const cov = taskCoverage(store, null, codeAuditProfile)
+  assert.deepEqual(cov, {
+    scopeRows: 0,
+    implicit: 0,
+    denominator: 0,
+    tested: 0,
+    pct: null,
+    byKind: [],
+    unit: 'file',
+  })
+  assert.deepEqual(coverageGraph(store, null, codeAuditProfile), { nodes: [], edges: [], groups: [] })
+})
+
+// ── coverageGraph: grouping, containment edges, folds ───────────────────────
+
+test('coverageGraph：按 kind 分组，parentOf 生成 contains 边并标记 inScope/tested', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [
+    { kind: 'dir', key: 'src' },
+    { kind: 'file', key: 'src/a.js' },
+  ] })
+  const root = await seedEntity(store, task.id, 'dir', '.')
+  const src = await seedEntity(store, task.id, 'dir', 'src')
+  const a = await seedEntity(store, task.id, 'file', 'src/a.js')
+  const b = await seedEntity(store, task.id, 'file', 'src/b.js')
+  const rootFile = await seedEntity(store, task.id, 'file', 'root.js')
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, a.id)
+  await seedAnchor(store, task.id, fact.id, b.id)
+
+  const graph = coverageGraph(store, task, codeAuditProfile)
+  assert.deepEqual(graph.groups.map((group) => group.kind), ['dir', 'file'])
+  const dirGroup = graph.groups.find((group) => group.kind === 'dir')
+  assert.equal(dirGroup.count, 2)
+  assert.equal(dirGroup.inScopeCount, 1)
+  const fileGroup = graph.groups.find((group) => group.kind === 'file')
+  assert.equal(fileGroup.count, 3)
+  assert.equal(fileGroup.inScopeCount, 1)
+  assert.equal(fileGroup.testedCount, 2)
+  assert.equal(fileGroup.folded, 0)
+  assert.equal(graph.nodes.length, 5)
+
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]))
+  assert.equal(byId.get(src.id).inScope, true)
+  assert.equal(byId.get(root.id).inScope, false)
+  assert.equal(byId.get(a.id).tested, true)
+  assert.equal(byId.get(b.id).inScope, false)
+  assert.equal(byId.get(b.id).tested, true)
+  assert.equal(byId.get(a.id).parentId, src.id)
+  assert.equal(byId.get(rootFile.id).parentId, root.id)
+  assert.equal(byId.get(root.id).parentId, null)
+
+  const edges = graph.edges.map((edge) => `${byId.get(edge.from).key}>${byId.get(edge.to).key}`).sort()
+  assert.deepEqual(edges, [
+    '.>root.js',
+    '.>src',
+    'src>src/a.js',
+    'src>src/b.js',
+  ])
+  assert.ok(graph.edges.every((edge) => edge.relation === 'contains'))
+})
+
+test('coverageGraph：同 kind 超过 20 个生成 fold 节点，边改指向 fold', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [{ kind: 'dir', key: 'src' }] })
+  const src = await seedEntity(store, task.id, 'dir', 'src')
+  const files = []
+  for (let index = 0; index < 25; index += 1) {
+    files.push(await seedEntity(store, task.id, 'file', `src/f${String(index).padStart(2, '0')}.js`))
+  }
+  const fact = await seedNode(store, task.id, 'fact', 'confirmed')
+  await seedAnchor(store, task.id, fact.id, files[24].id)
+  await seedAnchor(store, task.id, fact.id, files[0].id)
+
+  const graph = coverageGraph(store, task, codeAuditProfile)
+  const fold = graph.nodes.find((node) => node.kind === 'fold')
+  assert.ok(fold, 'missing fold node')
+  assert.equal(fold.id, 'fold:file')
+  assert.equal(fold.label, '还有 5 个文件')
+  assert.equal(fold.count, 5)
+  assert.equal(fold.members.length, 5)
+  assert.equal(fold.inScope, false)
+  assert.equal(fold.tested, true)
+  assert.equal(fold.anchorCount, 1)
+
+  const fileNodes = graph.nodes.filter((node) => node.kind === 'file')
+  assert.equal(fileNodes.length, 20)
+  assert.ok(!fileNodes.some((node) => node.id === files[24].id))
+  assert.ok(!graph.nodes.some((node) => node.id === files[24].id))
+  assert.ok(fold.members.includes(files[24].id))
+
+  const fileGroup = graph.groups.find((group) => group.kind === 'file')
+  assert.equal(fileGroup.count, 25)
+  assert.equal(fileGroup.folded, 5)
+  assert.equal(fileGroup.testedCount, 2)
+
+  const toFold = graph.edges.filter((edge) => edge.to === 'fold:file')
+  assert.equal(toFold.length, 1)
+  assert.equal(toFold[0].from, src.id)
+  assert.equal(graph.edges.length, 21)
+  assert.ok(graph.edges.every((edge) => edge.from === src.id))
+})
+
+test('coverageGraph：恰好 20 个同 kind 不折叠', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [{ kind: 'dir', key: 'src' }] })
+  await seedEntity(store, task.id, 'dir', 'src')
+  for (let index = 0; index < 20; index += 1) {
+    await seedEntity(store, task.id, 'file', `src/f${String(index).padStart(2, '0')}.js`)
+  }
+
+  const graph = coverageGraph(store, task, codeAuditProfile)
+  assert.equal(graph.nodes.filter((node) => node.kind === 'fold').length, 0)
+  assert.equal(graph.nodes.filter((node) => node.kind === 'file').length, 20)
+  assert.equal(graph.edges.length, 20)
+  assert.equal(graph.groups.find((group) => group.kind === 'file').folded, 0)
+})
+
+test('coverageGraph：profile 无 parentOf 时按 key 路径兜底（dir / doc 章节）', async () => {
+  const store = await createMemoryStore()
+  const task = makeTask({ scope: [] })
+  await seedEntity(store, task.id, 'dir', 'src')
+  await seedEntity(store, task.id, 'file', 'src/a.js')
+
+  const bare = {
+    coverageUnit: 'file',
+    entityKinds: {
+      dir: { label: '目录', order: 0 },
+      file: { label: '文件', order: 1, parent: 'dir' },
+    },
+  }
+  const graph = coverageGraph(store, task, bare)
+  assert.equal(graph.edges.length, 1)
+  assert.equal(graph.edges[0].relation, 'contains')
+
+  const docStore = await createMemoryStore()
+  const docTask = makeTask({ profile: 'doc-research', scope: [] })
+  await seedEntity(docStore, docTask.id, 'doc', 'guide.md')
+  await seedEntity(docStore, docTask.id, 'section', 'guide.md#1')
+  await seedEntity(docStore, docTask.id, 'section', 'guide.md#1/2')
+  const docGraph = coverageGraph(docStore, docTask, docResearchProfile)
+  assert.equal(docGraph.edges.length, 2)
+  const labels = docGraph.edges.map((edge) => {
+    const byId = new Map(docGraph.nodes.map((node) => [node.id, node]))
+    return `${byId.get(edge.from).key}>${byId.get(edge.to).key}`
+  }).sort()
+  assert.deepEqual(labels, ['guide.md#1>guide.md#1/2', 'guide.md>guide.md#1'])
+})
+
+test('profiles：entityKinds 带 label/icon/order，parentOf 返回容器描述', () => {
+  for (const profile of [codeAuditProfile, docResearchProfile]) {
+    for (const [kind, meta] of Object.entries(profile.entityKinds)) {
+      assert.equal(typeof meta.label, 'string', `${profile.id}/${kind} label`)
+      assert.equal(typeof meta.icon, 'string', `${profile.id}/${kind} icon`)
+      assert.equal(typeof meta.order, 'number', `${profile.id}/${kind} order`)
+    }
+  }
+  assert.deepEqual(codeAuditProfile.parentOf({ kind: 'file', key: 'src/a.js' }), { kind: 'dir', key: 'src' })
+  assert.deepEqual(codeAuditProfile.parentOf({ kind: 'file', key: 'a.js' }), { kind: 'dir', key: '.' })
+  assert.deepEqual(codeAuditProfile.parentOf({ kind: 'dir', key: 'src/lib' }), { kind: 'dir', key: 'src' })
+  assert.equal(codeAuditProfile.parentOf({ kind: 'dir', key: '.' }), null)
+  assert.deepEqual(
+    codeAuditProfile.parentOf({ kind: 'symbol', key: 'src/a.js#run' }),
+    { kind: 'file', key: 'src/a.js' },
+  )
+  assert.deepEqual(
+    docResearchProfile.parentOf({ kind: 'section', key: 'guide.md#1/2' }),
+    { kind: 'section', key: 'guide.md#1' },
+  )
+  assert.deepEqual(
+    docResearchProfile.parentOf({ kind: 'section', key: 'guide.md#2' }),
+    { kind: 'doc', key: 'guide.md' },
+  )
+  assert.deepEqual(
+    docResearchProfile.parentOf({ kind: 'doc', key: 'guide.md', attrs: { corpus: 'docs' } }),
+    { kind: 'corpus', key: 'docs' },
+  )
+})
+
+// ── routes: GET/POST assets, GET coverage, GET coverage-graph ───────────────
+
+test('GET /assets：200 列表带 anchors/inScope/updatedAt，kind/coverage 过滤与 400/404', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain, { scope: [
+    { kind: 'dir', key: 'src' },
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'b.js' },
+  ] })
+  const a = insertEntity(domain, task.id, 'file', 'a.js')
+  const b = insertEntity(domain, task.id, 'file', 'b.js')
+  insertEntity(domain, task.id, 'file', 'c.js')
+  insertEntity(domain, task.id, 'dir', 'src')
+  const fact = insertNode(domain, task.id, 'fact', 'confirmed')
+  insertAnchor(domain, task.id, fact.id, a.id)
+  insertAnchor(domain, task.id, fact.id, a.id)
+
+  const ok = await call(routes, `${ASSETS}?taskId=${task.id}`)
+  assert.equal(ok.status, 200)
+  assert.equal(ok.payload.total, 4)
+  const byKey = new Map(ok.payload.assets.map((asset) => [asset.key, asset]))
+  assert.equal(byKey.get('a.js').inScope, true)
+  assert.equal(byKey.get('a.js').tested, true)
+  assert.equal(byKey.get('a.js').coverage, 'covered')
+  assert.equal(byKey.get('a.js').anchors, 2)
+  assert.equal(byKey.get('b.js').coverage, 'uncovered')
+  assert.equal(byKey.get('c.js').coverage, 'out-of-scope')
+  assert.equal(byKey.get('src').coverage, 'uncovered')
+  assert.equal(typeof byKey.get('a.js').updatedAt, 'string')
+  assert.deepEqual(byKey.get('a.js').attrs, {})
+  // Profile order: dir(1) before file(2).
+  assert.equal(ok.payload.assets[0].kind, 'dir')
+
+  const filesOnly = await call(routes, `${ASSETS}?taskId=${task.id}&kind=file`)
+  assert.equal(filesOnly.status, 200)
+  assert.equal(filesOnly.payload.total, 3)
+  assert.ok(filesOnly.payload.assets.every((asset) => asset.kind === 'file'))
+
+  const covered = await call(routes, `${ASSETS}?taskId=${task.id}&coverage=covered`)
+  assert.equal(covered.payload.total, 1)
+  assert.equal(covered.payload.assets[0].key, 'a.js')
+
+  const uncovered = await call(routes, `${ASSETS}?taskId=${task.id}&coverage=uncovered`)
+  assert.equal(uncovered.payload.total, 2)
+  assert.deepEqual(uncovered.payload.assets.map((asset) => asset.key).sort(), ['b.js', 'src'])
+
+  const outside = await call(routes, `${ASSETS}?taskId=${task.id}&coverage=out-of-scope`)
+  assert.equal(outside.payload.total, 1)
+  assert.equal(outside.payload.assets[0].key, 'c.js')
+
+  assert.equal((await call(routes, ASSETS)).status, 400)
+  assert.equal((await call(routes, `${ASSETS}?taskId=task_missing`)).status, 404)
+  assert.equal((await call(routes, `${ASSETS}?taskId=${task.id}&kind=bogus`)).status, 400)
+  assert.equal((await call(routes, `${ASSETS}?taskId=${task.id}&coverage=bogus`)).status, 400)
+})
+
+test('POST /assets：add 登记 scope 并建实体，remove 只移出 scope 保留实体', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain)
+
+  const added = await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', kind: 'file', key: './src/x.js' },
+  })
+  assert.equal(added.status, 200)
+  assert.equal(added.payload.ok, true)
+  assert.equal(added.payload.action, 'add')
+  assert.deepEqual(added.payload.scope, [{ kind: 'file', key: 'src/x.js' }])
+  assert.ok(added.payload.entityId)
+  const entity = domain.table('entities').get(added.payload.entityId)
+  assert.equal(entity.key, 'src/x.js')
+
+  // Adding the same range twice is idempotent.
+  const again = await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', kind: 'file', key: 'src/x.js' },
+  })
+  assert.equal(again.status, 200)
+  assert.equal(again.payload.scope.length, 1)
+  assert.equal(again.payload.entityId, added.payload.entityId)
+
+  const listed = await call(routes, `${ASSETS}?taskId=${task.id}`)
+  assert.equal(listed.payload.assets[0].inScope, true)
+
+  const removed = await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'remove', kind: 'file', key: 'src/x.js' },
+  })
+  assert.equal(removed.status, 200)
+  assert.equal(removed.payload.action, 'remove')
+  assert.deepEqual(removed.payload.scope, [])
+  // Removing a range entry keeps the entity and its history.
+  assert.ok(domain.table('entities').get(added.payload.entityId))
+  const afterRemove = await call(routes, `${ASSETS}?taskId=${task.id}`)
+  assert.equal(afterRemove.payload.assets[0].inScope, false)
+  assert.equal(afterRemove.payload.assets[0].coverage, 'out-of-scope')
+
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'remove', kind: 'file', key: 'src/x.js' },
+  })).status, 404)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'delete', kind: 'file', key: 'x.js' },
+  })).status, 400)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', key: 'x.js' },
+  })).status, 400)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', kind: 'file' },
+  })).status, 400)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: 'task_missing', action: 'add', kind: 'file', key: 'x.js' },
+  })).status, 404)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: '{',
+  })).status, 400)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', kind: 'file', key: 'x.js' },
+    headers: { 'sec-fetch-site': 'cross-site' },
+  })).status, 403)
+  assert.equal((await call(routes, ASSETS, {
+    method: 'POST',
+    body: { taskId: task.id, action: 'add', kind: 'file', key: 'x.js' },
+    headers: { origin: 'http://evil.example' },
+  })).status, 403)
+
+  const notAllowed = await call(routes, ASSETS, { method: 'DELETE' })
+  assert.equal(notAllowed.status, 405)
+  assert.equal(notAllowed.headers.allow, 'GET, HEAD, POST')
+})
+
+test('GET /coverage 与 /coverage-graph：200 口径、400 缺参、404 未知任务', async () => {
+  const { domain, routes } = setup()
+  const task = insertTask(domain, { scope: [
+    { kind: 'file', key: 'a.js' },
+    { kind: 'file', key: 'b.js' },
+  ] })
+  const a = insertEntity(domain, task.id, 'file', 'a.js')
+  insertEntity(domain, task.id, 'file', 'b.js')
+  const fact = insertNode(domain, task.id, 'fact', 'confirmed')
+  insertAnchor(domain, task.id, fact.id, a.id)
+
+  const coverage = await call(routes, `${COVERAGE}?taskId=${task.id}`)
+  assert.equal(coverage.status, 200)
+  assert.deepEqual(coverage.payload, {
+    scopeRows: 2,
+    implicit: 0,
+    denominator: 2,
+    tested: 1,
+    pct: 0.5,
+    byKind: [{
+      kind: 'file',
+      label: '文件',
+      icon: 'file',
+      order: 2,
+      total: 2,
+      tested: 1,
+      pct: 0.5,
+    }],
+    unit: 'file',
+  })
+
+  const graph = await call(routes, `${COVERAGE_GRAPH}?taskId=${task.id}`)
+  assert.equal(graph.status, 200)
+  assert.equal(graph.payload.nodes.length, 2)
+  assert.deepEqual(graph.payload.edges, [])
+  assert.deepEqual(graph.payload.groups, [{
+    kind: 'file',
+    label: '文件',
+    icon: 'file',
+    order: 2,
+    count: 2,
+    inScopeCount: 2,
+    testedCount: 1,
+    folded: 0,
+  }])
+
+  assert.equal((await call(routes, COVERAGE)).status, 400)
+  assert.equal((await call(routes, COVERAGE_GRAPH)).status, 400)
+  assert.equal((await call(routes, `${COVERAGE}?taskId=task_missing`)).status, 404)
+  assert.equal((await call(routes, `${COVERAGE_GRAPH}?taskId=task_missing`)).status, 404)
+})
